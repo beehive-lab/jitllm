@@ -19,6 +19,7 @@ package org.beehive.jitllm.backend.tornado.layers;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
 import java.util.stream.IntStream;
 import org.beehive.jitllm.backend.tornado.TensorCoreSupport;
 import org.beehive.jitllm.backend.tornado.device.TornadoDevices;
@@ -39,6 +40,7 @@ import org.beehive.jitllm.backend.tornado.ops.Step;
 import org.beehive.jitllm.backend.tornado.ops.Target;
 import org.beehive.jitllm.backend.tornado.ops.WorkPlan;
 import org.beehive.jitllm.backend.tornado.ops.jit.JitLayerProjections;
+import org.beehive.jitllm.backend.tornado.ops.nativelib.apple.MlxPrefill;
 import org.beehive.jitllm.backend.tornado.ops.nativelib.nvidia.CublasLayerProjections;
 import org.beehive.jitllm.backend.tornado.plan.FusedOperandSupport;
 import org.beehive.jitllm.backend.tornado.plan.prepacking.WeightPrepacking;
@@ -91,6 +93,13 @@ public class Qwen35BatchPrefillLayers
 
     @Override
     public String describeProjections() {
+        if (mlx != null) {
+            return (mlx.runsAttention() ? "MLX GEMMs and attention (" : "MLX GEMMs (")
+                    + weights.dataType()
+                    + (mlx.form() == MlxPrefill.Projections.AFFINE
+                            ? " weights repacked to MLX's affine format)"
+                            : " weights decoded once to resident FP16 copies)");
+        }
         if (q8DirectGemms.isEmpty()
                 && dequantTasks.isEmpty()
                 && mmaTasks.isEmpty()
@@ -151,6 +160,12 @@ public class Qwen35BatchPrefillLayers
     private Qwen35LayerFrame frame() {
         return feedForward == null ? null : feedForward.frame();
     }
+
+    /**
+     * The projections and attention on Apple MLX ({@code --with-native-libraries} on Metal), or
+     * {@code null} when the Metal or tensor-core kernels run. Only for the dense feed-forward.
+     */
+    private final Qwen35MlxPrefill mlx;
 
     /** The layers this prefill builds, {@code [firstLayer, endLayer)}: one pipeline stage's. */
     private final int firstLayer;
@@ -981,6 +996,29 @@ public class Qwen35BatchPrefillLayers
                             + batchSize);
         }
         this.feedForward = feedForward;
+        Optional<MlxPrefill> mlxPrefill =
+                feedForward == null
+                        ? Qwen35MlxPrefill.resolve(
+                                state.executionPolicy(), weights.dataType(), config)
+                        : Optional.empty();
+        if (mlxPrefill.isPresent() && family.isNarrow()) {
+            // Its MLX buffers and weight copies are sized to the plan's rows.
+            throw PrefillFamily.decline("the qwen35 MLX prefill runs at the plan's width only");
+        }
+        this.mlx =
+                mlxPrefill
+                        .map(
+                                m ->
+                                        new Qwen35MlxPrefill(
+                                                m,
+                                                state,
+                                                weights,
+                                                config,
+                                                context,
+                                                batchSize,
+                                                firstLayer,
+                                                endLayer))
+                        .orElse(null);
         this.graphs =
                 IntStream.range(firstLayer, endLayer)
                         .mapToObj(this::buildLayer)
@@ -2017,6 +2055,9 @@ public class Qwen35BatchPrefillLayers
         layer.consumeFromDevice(predecessor, state.workspace.wrapXBatch);
         configureTransfers(layer, layerIndex, predecessor);
         transferLayerWeights(layer, layerIndex);
+        if (mlx != null) {
+            mlx.declare(layer, layerIndex);
+        }
 
         Qwen35LayerFrame frame = frame();
         if (frame != null) {
@@ -2100,6 +2141,10 @@ public class Qwen35BatchPrefillLayers
 
     /** The dense feed-forward of one layer, from the normalized chunk into {@code wrapXBatch}. */
     private void denseFeedForward(TaskGraph layer, int layerIndex) {
+        if (mlx != null) {
+            mlx.feedForward(layer, layerIndex);
+            return;
+        }
         TornadoTensor down = require(weights.w2Layered, layerIndex, "ffn_down");
         // Both representations this family's ffn_down comes in. The Q4_1 kernel below was written
         // and tested with the Q4_0 one, and then never reached: this condition asked for Q4_0 and
@@ -2363,12 +2408,8 @@ public class Qwen35BatchPrefillLayers
         return false;
     }
 
-    private void attentionBranch(TaskGraph layer, int layerIndex) {
-        final int headDim = config.numberOfHeadsKey();
-        final int kvDim = config.kvDim();
-        final int attnDim = config.attentionOutputInputDim();
-        final int kvLayer = config.keyValueLayerIndex(layerIndex);
-
+    /** Query/gate, key and value of the normed chunk on the Metal or tensor-core kernels. */
+    private void jitAttentionProjections(TaskGraph layer, int layerIndex, int kvDim) {
         matVecBatch(
                 layer,
                 layerIndex,
@@ -2402,7 +2443,19 @@ public class Qwen35BatchPrefillLayers
                 config.dim(),
                 kvDim,
                 false);
+    }
 
+    private void attentionBranch(TaskGraph layer, int layerIndex) {
+        final int headDim = config.numberOfHeadsKey();
+        final int kvDim = config.kvDim();
+        final int attnDim = config.attentionOutputInputDim();
+        final int kvLayer = config.keyValueLayerIndex(layerIndex);
+
+        if (mlx != null) {
+            mlx.attentionProjections(layer, layerIndex);
+        } else {
+            jitAttentionProjections(layer, layerIndex, kvDim);
+        }
         layer.task(
                 "attn_split_query_gate",
                 Qwen35BatchKernels::splitQueryGateBatch,
@@ -2478,7 +2531,9 @@ public class Qwen35BatchPrefillLayers
                     state.kvBlockStride);
         }
 
-        if (scoredAttention()) {
+        if (mlx != null && mlx.runsAttention()) {
+            mlx.attention(layer, layerIndex);
+        } else if (scoredAttention()) {
             // Each dot product once, kept in the state's score scratch for the two later passes.
             // The span stride is the context capacity the scratch was sized to. The warp form
             // computes each dot product with one warp (a 256-wide head over 128 lanes, on the
@@ -2587,6 +2642,10 @@ public class Qwen35BatchPrefillLayers
                 attnDim,
                 state.workspace.batchStartPosHolder);
 
+        if (mlx != null) {
+            mlx.attentionOutput(layer, layerIndex);
+            return;
+        }
         TornadoTensor attnOutput = require(weights.woLayered, layerIndex, "attn_output");
         if (attnOutput.dataType() == DataType.Q4_0 && mmaEligible(attnDim, config.dim())) {
             // The same three-task shape ffn_down and ssm_out use: a tensor-core store overwrites,
@@ -2650,15 +2709,14 @@ public class Qwen35BatchPrefillLayers
                 true);
     }
 
-    private void deltaNetBranch(TaskGraph layer, int layerIndex) {
+    /**
+     * The delta-net input projections of the normed chunk on the Metal or tensor-core kernels: the
+     * convolution input, the output gate, beta and alpha.
+     */
+    private void jitDeltaNetProjections(TaskGraph layer, int layerIndex) {
         final int convDim = config.deltaNetConvDim();
-        final int keyDim = config.deltaNetKeyDim();
         final int valueDim = config.deltaNetValueDim();
         final int valueHeads = config.numberOfValueHeads();
-        final int headK = config.headKeyDim();
-        final int headV = config.headValueDim();
-        final int recurrent = config.recurrentLayerIndex(layerIndex);
-
         matVecBatch(
                 layer,
                 layerIndex,
@@ -2724,6 +2782,22 @@ public class Qwen35BatchPrefillLayers
                     config.dim(),
                     valueHeads,
                     false);
+        }
+    }
+
+    private void deltaNetBranch(TaskGraph layer, int layerIndex) {
+        final int convDim = config.deltaNetConvDim();
+        final int keyDim = config.deltaNetKeyDim();
+        final int valueDim = config.deltaNetValueDim();
+        final int valueHeads = config.numberOfValueHeads();
+        final int headK = config.headKeyDim();
+        final int headV = config.headValueDim();
+        final int recurrent = config.recurrentLayerIndex(layerIndex);
+
+        if (mlx != null) {
+            mlx.deltaNetProjections(layer, layerIndex);
+        } else {
+            jitDeltaNetProjections(layer, layerIndex);
         }
 
         layer.task(
@@ -2885,6 +2959,10 @@ public class Qwen35BatchPrefillLayers
                 config.rmsNormEps(),
                 state.workspace.batchStartPosHolder);
 
+        if (mlx != null) {
+            mlx.deltaNetOutput(layer, layerIndex);
+            return;
+        }
         TornadoTensor ssmOut = require(weights.ssmOut, layerIndex, "ssm_out");
         if (ssmOut.dataType() == DataType.Q5_K && mmaEligible(valueDim, config.dim())) {
             // Same shape as ffn_down: convert the readout, project, then add the residual back,
@@ -2966,6 +3044,24 @@ public class Qwen35BatchPrefillLayers
         } else {
             tensors.add(weights.rms_att_weightLayered[layerIndex].asFloatArray());
             tensors.add(weights.rms_ffn_weightLayered[layerIndex].asFloatArray());
+        }
+        if (mlx != null) {
+            // MLX reads its own form of every projection (Qwen35MlxPrefill#declare); the decode
+            // graphs upload the model's.
+            if (config.isRecurrentLayer(layerIndex)) {
+                tensors.add(require(weights.ssmConv1d, layerIndex, "ssm_conv1d").asFloatArray());
+                tensors.add(require(weights.ssmDtBias, layerIndex, "ssm_dt.bias").asFloatArray());
+                tensors.add(require(weights.ssmA, layerIndex, "ssm_a").asFloatArray());
+                tensors.add(require(weights.ssmNorm, layerIndex, "ssm_norm").asFloatArray());
+            } else {
+                tensors.add(require(weights.attnQNorm, layerIndex, "attn_q_norm").asFloatArray());
+                tensors.add(require(weights.attnKNorm, layerIndex, "attn_k_norm").asFloatArray());
+                tensors.add(weights.freq_cis_realFlat.asFloatArray());
+                tensors.add(weights.freq_cis_imagFlat.asFloatArray());
+            }
+            state.workspace.prepacker.configureGraphInputs(
+                    layer, state.workspace.prepacking, tensors.toArray());
+            return;
         }
         if (feedForward != null) {
             tensors.addAll(feedForward.layerWeights(layerIndex));
@@ -3357,6 +3453,9 @@ public class Qwen35BatchPrefillLayers
             }
             if (frame() != null) {
                 frame().addWorkerGrids(scheduler, prefix, layer);
+            }
+            if (mlx != null) {
+                mlx.addGrids(scheduler, layer, prefix);
             }
             if (TENSOR_CORES && TensorCoreSupport.isTensorCoreCapableBackend()) {
                 scheduler.addWorkerGrid(prefix + "attn_rms_apply_fp16", fp16Convert);
