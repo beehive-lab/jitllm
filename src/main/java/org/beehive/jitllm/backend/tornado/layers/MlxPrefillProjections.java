@@ -303,7 +303,19 @@ public final class MlxPrefillProjections {
                 hidden,
                 residualScale,
                 layerWeights,
-                null);
+                cacheFor(mlx));
+    }
+
+    /**
+     * Where {@code mlx}'s affine repacks are kept: on disk ({@link MlxWeightCache#standard()}) for
+     * a Q4_K model, whose repack is too large to hold in host memory (about 15 GB for a 24B model)
+     * and whose decode binds the same matrices ({@link MlxDecodeProjections}); in memory (null)
+     * otherwise.
+     */
+    private static MlxWeightCache cacheFor(MlxPrefill mlx) {
+        return mlx.weights() == DataType.Q4_K && mlx.projections() == MlxPrefill.Projections.AFFINE
+                ? MlxWeightCache.standard()
+                : null;
     }
 
     /**
