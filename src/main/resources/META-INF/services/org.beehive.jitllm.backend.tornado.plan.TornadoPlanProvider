@@ -15,3 +15,4 @@ org.beehive.jitllm.backend.tornado.plan.Lfm2PlanProvider
 org.beehive.jitllm.backend.tornado.plan.GptOssPlanProvider
 org.beehive.jitllm.backend.tornado.plan.Qwen4ExpPlanProvider
 org.beehive.jitllm.backend.tornado.plan.Glm5NextPlanProvider
+org.beehive.jitllm.backend.tornado.plan.KimiLinearPlanProvider
