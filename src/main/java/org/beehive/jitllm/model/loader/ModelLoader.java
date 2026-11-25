@@ -169,7 +169,7 @@ public final class ModelLoader {
         int globalTensors = 0;
         for (GGUF.GGUFTensorInfo info : gguf.getTensorInfos().values()) {
             if (info.name().equals("rope_freqs.weight")) {
-                continue; // not materialized — every loader skips it
+                continue; // not materialized: folded into the host-built RoPE table
             }
             long elements = 1L;
             for (int d : info.dimensions()) {

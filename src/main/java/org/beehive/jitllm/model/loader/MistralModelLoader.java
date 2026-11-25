@@ -97,15 +97,13 @@ public class MistralModelLoader extends AbstractModelLoader<Mistral, MistralConf
     // @formatter:off
     @Override
     protected Pair<float[], float[]> precomputeRopeFrequencies(MistralConfiguration config) {
+        // rope_freqs.weight, when the file has it, carries the checkpoint's long-context scaling
+        // (Llama 3.1/3.2's "llama3" rope scaling); llama.cpp divides each pair's frequency by it.
         return RopeFrequencies.precomputeFreqsCis(
                 config.contextLength(),
                 config.dim() / config.numberOfHeads(),
                 config.ropeTheta(),
-                false,
-                1.0f,
-                1.0f,
-                1.0f,
-                config.contextLength());
+                ropeFrequencyFactors());
     }
 
     // @formatter:on

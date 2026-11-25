@@ -17,7 +17,10 @@
  */
 package org.beehive.jitllm.model.loader;
 
+import java.io.EOFException;
 import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.nio.channels.FileChannel;
 import java.util.HashMap;
 import java.util.Map;
@@ -26,6 +29,7 @@ import org.beehive.jitllm.backend.tornado.TornadoVMMasterPlan;
 import org.beehive.jitllm.backend.tornado.device.TornadoDevices;
 import org.beehive.jitllm.format.DataTypeMapping;
 import org.beehive.jitllm.format.GGMLTensorEntry;
+import org.beehive.jitllm.format.GGMLType;
 import org.beehive.jitllm.format.GGUF;
 import org.beehive.jitllm.inference.weights.Weights;
 import org.beehive.jitllm.model.Configuration;
@@ -266,6 +270,60 @@ public abstract class AbstractModelLoader<M extends Model, C extends Configurati
      * custom RoPE configurations.
      */
     protected abstract Pair<float[], float[]> precomputeRopeFrequencies(C config);
+
+    /**
+     * The file's per-pair RoPE frequency divisors ({@code rope_freqs.weight}), or {@code null} when
+     * it has none. llama.cpp's converter writes this tensor for Llama 3.1/3.2 checkpoints, whose
+     * "llama3" long-context scaling it encodes; without it the low-frequency pairs rotate as at
+     * pre-training (8192 positions) and attention past that length degenerates. The tensor loaders
+     * leave it out of the tensor map, so it is read here, once, to build the table.
+     */
+    protected float[] ropeFrequencyFactors() {
+        return readFloat32TensorDirect("rope_freqs.weight");
+    }
+
+    /**
+     * Reads a small F32 tensor's raw data directly from the GGUF file, bypassing the {@code
+     * tensorEntries} map. {@code null} when the file has no such tensor.
+     */
+    protected float[] readFloat32TensorDirect(String tensorName) {
+        GGUF.GGUFTensorInfo info = gguf.getTensorInfos().get(tensorName);
+        if (info == null) {
+            return null;
+        }
+        if (info.ggmlType() != GGMLType.F32) {
+            throw new UnsupportedOperationException(
+                    "Expected F32 tensor for " + tensorName + ", got " + info.ggmlType());
+        }
+
+        int numberOfElements = 1;
+        for (int dimension : info.dimensions()) {
+            numberOfElements *= dimension;
+        }
+
+        long byteOffset = gguf.getTensorDataOffset() + info.offset();
+        ByteBuffer buffer =
+                ByteBuffer.allocate(numberOfElements * Float.BYTES).order(ByteOrder.LITTLE_ENDIAN);
+        try {
+            while (buffer.hasRemaining()) {
+                if (gguf.getFileChannel().read(buffer, byteOffset + buffer.position()) < 0) {
+                    throw new EOFException("Unexpected end of file while reading " + tensorName);
+                }
+            }
+        } catch (IOException e) {
+            throw new ModelLoadException(
+                    DiagnosticCode.MODEL_MALFORMED.prefix()
+                            + "Failed to read "
+                            + tensorName
+                            + " from GGUF file",
+                    e);
+        }
+        buffer.flip();
+
+        float[] result = new float[numberOfElements];
+        buffer.asFloatBuffer().get(result);
+        return result;
+    }
 
     /**
      * Get token embeddings tensor entry. Default implementation can be overridden for different

@@ -146,8 +146,7 @@ public class Qwen35AttentionKernelParityTest {
     @Test
     public void thePartialRotationMatchesTheHost() {
         var freqs =
-                RopeFrequencies.precomputeFreqsCis(
-                        CONTEXT, ROTARY_DIM, ROPE_THETA, false, 0, 0, 0, 0);
+                RopeFrequencies.precomputeFreqsCis(CONTEXT, ROTARY_DIM, ROPE_THETA);
         float[] real = freqs.first();
         float[] imag = freqs.second();
 
@@ -200,8 +199,7 @@ public class Qwen35AttentionKernelParityTest {
     @Test
     public void theTailOfEachHeadIsNotRotated() {
         var freqs =
-                RopeFrequencies.precomputeFreqsCis(
-                        CONTEXT, ROTARY_DIM, ROPE_THETA, false, 0, 0, 0, 0);
+                RopeFrequencies.precomputeFreqsCis(CONTEXT, ROTARY_DIM, ROPE_THETA);
         float[] query = noise(QUERY_DIM, 1.0f);
         float[] key = noise(KV_DIM, 1.0f);
 

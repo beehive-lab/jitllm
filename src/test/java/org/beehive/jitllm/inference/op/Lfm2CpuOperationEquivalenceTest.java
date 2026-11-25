@@ -178,7 +178,7 @@ public class Lfm2CpuOperationEquivalenceTest {
         }
         f.outputNorm = normWeights(DIM);
         f.output = noise(VOCAB * DIM, 0.2f);
-        var freqs = RopeFrequencies.precomputeFreqsCis(CONTEXT, HEAD, THETA, false, 0, 0, 0, 0);
+        var freqs = RopeFrequencies.precomputeFreqsCis(CONTEXT, HEAD, THETA);
         f.freqReal = freqs.first();
         f.freqImag = freqs.second();
         return f;

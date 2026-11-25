@@ -147,7 +147,7 @@ public class DeepSeek2ModelLoader extends AbstractModelLoader<DeepSeek2, DeepSee
     @Override
     protected Pair<float[], float[]> precomputeRopeFrequencies(DeepSeek2Configuration config) {
         return RopeFrequencies.precomputeFreqsCis(
-                config.contextLength(), config.ropeDim(), config.ropeTheta(), false, 0, 0, 0, 0);
+                config.contextLength(), config.ropeDim(), config.ropeTheta());
     }
 
     @Override

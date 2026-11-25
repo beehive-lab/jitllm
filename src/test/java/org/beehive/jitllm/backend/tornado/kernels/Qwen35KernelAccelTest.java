@@ -666,7 +666,7 @@ public class Qwen35KernelAccelTest {
 
         var freqs =
                 org.beehive.jitllm.model.loader.RopeFrequencies.precomputeFreqsCis(
-                        64, rotaryDim, 1e7f, false, 0, 0, 0, 0);
+                        64, rotaryDim, 1e7f);
         float[] query = noise(queryDim, 1.0f);
         float[] key = noise(kvDim, 1.0f);
         FloatTensor hostQuery = new ArrayFloatTensor(query.clone());
