@@ -41,8 +41,8 @@ jobs:
             echo "::error::version must be X.Y.Z (got '$VERSION')."
             exit 1
           fi
-          # The RELEASE dependency: the only TornadoVM version pom.xml names. Development builds
-          # take theirs from the SDK at TORNADOVM_HOME.
+          # The only TornadoVM version pom.xml names: what releases and default builds resolve from
+          # Maven Central. -Dtornadovm.sdk builds (CI's develop jobs) take the SDK at TORNADOVM_HOME.
           CURRENT=$(sed -n 's:.*<tornadovm\.release\.version>\([0-9.]*\)</tornadovm\.release\.version>.*:\1:p' pom.xml | head -1)
           echo "Current release dependency: '${CURRENT:-none}' — target: $VERSION"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
@@ -101,14 +101,14 @@ jobs:
         id: cpr
         uses: peter-evans/create-pull-request@v6
         with:
-          commit-message: "Depend on TornadoVM release ${{ needs.resolve-version.outputs.version }} for releases"
+          commit-message: "Depend on TornadoVM release ${{ needs.resolve-version.outputs.version }}"
           branch: ${{ needs.resolve-version.outputs.branch }}
           delete-branch: true
-          title: "Depend on TornadoVM release ${{ needs.resolve-version.outputs.version }} for releases"
+          title: "Depend on TornadoVM release ${{ needs.resolve-version.outputs.version }}"
           body: |
             Automated: a new TornadoVM release was published.
 
-            Sets `tornadovm.release.version` (the dependency of `-P release` builds) to `${{ needs.resolve-version.outputs.version }}`. Development builds are not affected: they compile against the SDK at `TORNADOVM_HOME` (in CI, the TornadoVM `develop` commit the run resolved).
+            Sets `tornadovm.release.version` to `${{ needs.resolve-version.outputs.version }}`. That is the TornadoVM every default build resolves from Maven Central and runs from `target/tornadovm` (and every `-P release` build depends on), so this changes what users of `./mvnw package` and `./jitllm` run. Builds with `-Dtornadovm.sdk` (CI's develop jobs) are not affected: they compile against the SDK at `TORNADOVM_HOME`. CI's `build-maven-central` job runs the new release on every backend.
 
             Verified in CI with an empty local Maven repository: `mvn -P release clean package` against `tornado-api:${{ needs.resolve-version.outputs.version }}-jdk21` (JDK 21) and `tornado-api:${{ needs.resolve-version.outputs.version }}-jdk22plus` (JDK 25).
           labels: dependencies

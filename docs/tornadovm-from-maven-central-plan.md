@@ -155,9 +155,15 @@ Scripts and accelerator tests (done in step 4):
 
 Still to do:
 
-- CI: `.github/actions/setup-tornadovm` is no longer needed for build and unit tests; keep it
-  only for an SDK-mode job. `build-and-run.yml` runs the no-SDK build on JDK 21 and 25 with an
-  empty `TORNADOVM_HOME`. `bump-tornadovm-version.yml` now also moves the dev-build version.
+- CI (done in step 5): the existing jobs keep testing TornadoVM `develop` built from source;
+  `setup-tornadovm` now also exports `MAVEN_ARGS=-Dtornadovm.sdk`, so every build after it
+  compiles against that SDK and the launchers follow (without it they would silently have moved
+  to Maven Central's release). A new `build-maven-central` job runs with no SDK
+  (`TORNADOVM_HOME` empty) on Linux OpenCL and CUDA and macOS Metal, JDK 21 and 25: build and
+  unit tests, the staged layout (version matches the resolved artifact, an argfile and driver
+  jars per backend, `--enable-preview` only on JDK 21), and a Qwen3-0.6B run that must report
+  Maven Central and the expected backend, auto-detected on CUDA and Metal. The bump workflow's
+  PR text now says a bump changes what default builds run.
 - Skills: `build-n-run-engine` (no SDK step), `build-tornado` (only for SDK mode / HIP /
   unreleased APIs), integration-validation scripts.
 - Docs: README quick start, `docs/architecture/development.md`, `models-and-backends.md`,
@@ -208,7 +214,12 @@ Work on a new branch from `main` (for example `feat/tornadovm-from-central`).
    as slow as one built from the SDK (24.9 vs 24.7 tok/s decode, as `docs/native-image.md`
    documents). Not run: `regenerate-goldens.sh` (needs the pinned fixtures and would rewrite
    goldens), `perf-gate-run.sh` / `perf-ab-run.sh` and `benchmark_backends.sh` (CUDA machines).
-5. **CI** no-SDK jobs on JDK 21 and 25; one SDK-mode job.
+5. **CI** (done). `build-maven-central` added; the develop jobs pinned to their SDK through
+   `setup-tornadovm`. Checked locally: the YAML parses and the matrix expands to 6 cells; the new
+   job's steps run as the macOS Metal JDK 25 cell (980 tests, layout, auto-detected Metal) and
+   fail on a wrong JDK line, version or backend; an SDK job with `MAVEN_ARGS=-Dtornadovm.sdk`
+   still passes its launcher smoke test. Not run on GitHub yet: the first push runs it, and its
+   CUDA and OpenCL cells are the real-hardware check of step 7.
 6. **Docs and skills**, CHANGELOG entry.
 7. **Hardware validation** on Linux NVIDIA (CUDA) and Linux Intel/AMD (OpenCL), both JDK lines:
    auto-detection picks the right backend, outputs match the golden tests, throughput matches SDK
