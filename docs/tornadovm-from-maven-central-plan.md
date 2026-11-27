@@ -1,0 +1,187 @@
+# Plan: TornadoVM from Maven Central, no SDK required
+
+Goal: a user with a JDK (21, or 22 and newer) and their GPU vendor's driver can run
+
+```bash
+./mvnw package
+./jitllm --gpu --model model.gguf --prompt "..."
+```
+
+without installing a TornadoVM SDK or exporting `TORNADOVM_HOME`. The SDK stays available as an
+explicit override for TornadoVM developers and for the cases Maven Central cannot cover (HIP,
+unreleased TornadoVM APIs).
+
+## 1. Validation (done, 2026-11-27, Apple M-series, macOS)
+
+| Check | Result |
+|---|---|
+| TornadoVM on Central | `io.github.beehive-lab:*:8.2.0-jdk21` and `8.2.0-jdk22plus` both published: api, runtime, drivers-common, drivers-metal/opencl/cuda, tc-* (compiler), mlx, cublas, cudnn, clblast, nccl. |
+| Driver jars on Central since | **8.1.0** for drivers-metal and drivers-opencl (drivers-cuda since 7.0.1). jitllm already requires 8.1, so the floor does not move. |
+| Native libraries | None needed. 8.x drivers use the FFM API and bind directly to `libOpenCL`, `libcuda`/`libnvrtc`/`libnvidia-ml`, Metal/Foundation and MLX through `SymbolLookup`. No JNI libs, no Graal/JVMCI jars. The SDK's `lib/` and `graalJars/` are not used. |
+| `TORNADOVM_HOME` inside TornadoVM | Only `Tornado` reads it (or `tornado.home`, else `~/.tornadovm`) to load optional `etc/tornado.properties`; missing is tolerated. |
+| Compile + unit tests, no SDK | `env -u TORNADOVM_HOME ./mvnw -Prelease -Dmaven.javadoc.skip -Dgpg.skip package`: passes on JDK 25 and JDK 21, 1178 tests, 0 failures. |
+| Run, no SDK, JDK 25 | Qwen3-0.6B Q8_0 on Metal + MLX, Central `8.2.0-jdk22plus` jars on the module path: 154 tok/s decode, same as with the SDK. |
+| Run, no SDK, JDK 21 | Same with `8.2.0-jdk21` jars and `--enable-preview`: 153 tok/s decode. |
+| All drivers on the module path (macOS) | **Fails as a default.** OpenCL becomes driver 0 (Apple's OpenCL exists) and jitllm picks it; the CUDA driver throws `libcuda not found` as soon as backends are enumerated (`TornadoDeviceQuery`). |
+
+The JVM flags the SDK's `tornado-argfile` adds are short and fully reproducible: the module path,
+three `-Dtornado.load.*` properties, `--add-opens java.base/java.lang=<module>` per runtime and
+driver module, `--enable-native-access=tornado.runtime`, `--add-modules ...`, and on the jdk21 line
+`--enable-preview`.
+
+Not validated here (no hardware): CUDA and OpenCL on Linux, Windows, HIP.
+
+Prior art in this repo: the desktop app (`desktop/runtime/pom.xml`,
+`desktop/scripts/collect-runtime.sh`, `desktop/src-tauri/src/main.rs`) already runs SDK-less, with
+TornadoVM on the class path and drivers dropped per OS.
+
+**Conclusion: feasible.** Compile time is already solved by the `release` profile. The work is in
+making that the default, staging the runtime jars, and teaching the launchers to start TornadoVM
+without the SDK's argfile and `etc/tornado.backend`.
+
+## 2. Design
+
+### 2.1 Build (`pom.xml`) — done in step 1
+
+One switch, `-Dtornadovm.sdk`, picks the source; two property-activated profiles implement it
+(property activation, not `activeByDefault`, so `-P nccl` or `-P accel-tests` never turns the
+default off).
+
+- **`tornadovm-central`** (active unless `-Dtornadovm.sdk`): TornadoVM `${tornadovm.version}` as
+  `provided` dependencies (api, runtime, cublas, cudnn, mlx for javac; drivers-common/metal/
+  opencl/cuda for staging only). `tornadovm.version` follows the JDK profiles (`-jdk21` /
+  `-jdk22plus`). Compile and unit tests use the class path, as `-P release` did; surefire's
+  `classpathDependencyExcludes` keeps the drivers off the unit tests, so no test can start a
+  driver whose vendor library is missing. At `generate-resources` it stages:
+
+  ```text
+  target/tornadovm/
+    common/   tornado-api, tornado-runtime, tornado-drivers-common, tc-*
+    metal/    tornado-drivers-metal, tornado-mlx
+    cuda/     tornado-drivers-cuda, tornado-cublas, tornado-cudnn (+ tornado-nccl, -P nccl)
+    opencl/   tornado-drivers-opencl
+    metal.argfile  cuda.argfile  opencl.argfile
+    tornadovm.properties   (version, artifact version, JDK suffix, backends)
+  ```
+
+  Jars are copied without their version (`stripVersion`), so a TornadoVM bump or a switch of JDK
+  line overwrites them instead of leaving two copies of a module. Each argfile is filtered from
+  `src/main/tornadovm/<backend>.argfile`: module path `common` + that backend's directory
+  (written with forward slashes, which argfiles need on Windows), the `-Dtornado.load.*`
+  properties, add-opens, `--enable-native-access=tornado.runtime`, `--add-modules`, and
+  `--enable-preview` on the jdk21 line.
+- **`tornadovm-sdk`** (`-Dtornadovm.sdk`): today's behaviour — the SDK's modules on javac's and the
+  unit tests' module path, the `require-tornadovm-sdk` enforcer checks, nothing staged. Explicit
+  opt-in, not triggered by `TORNADOVM_HOME`, so a build that sets nothing is reproducible
+  (SDKMAN exports `TORNADOVM_HOME` for everyone who ever installed it).
+- `release`: its dependency copy is gone (it uses `tornadovm-central`'s); its enforcer also
+  refuses `-Dtornadovm.sdk`.
+- `nccl`: adds `tornado-nccl` (provided) and `,tornado.nccl` to the SDK module list and the CUDA
+  argfile.
+- `accel-tests`: `@${tornadovm.argfile}`, which is `target/tornadovm/${accel.backend}.argfile`
+  (metal on macOS through the `macos` profile, cuda elsewhere, `-Daccel.backend=` to override) or
+  the SDK's `tornado-argfile` with `-Dtornadovm.sdk`.
+- `ide` profile, `scripts/ide-setup.sh` and its test removed: IDEs now see the Maven
+  dependencies directly.
+- TornadoVM developers can still skip the SDK: `mvn install` in the TornadoVM repository, then
+  `./mvnw package -Dtornadovm.release.version=<dev version>` resolves it from `~/.m2`. Only
+  `-P release` keeps the X.Y.Z guard.
+
+### 2.2 Launchers (`jitllm`, `jitllm4j`)
+
+Both launchers change the same way; keep their behavior identical.
+
+1. Pick the TornadoVM source:
+   - SDK mode if the user asks: `--tornadovm-home PATH`, or `JITLLM_TORNADOVM=sdk` with
+     `TORNADOVM_HOME`. Unchanged behavior: SDK argfile + `etc/tornado.backend`.
+   - Otherwise, Maven mode: `target/tornadovm/`. If it is missing, say to run `./mvnw package`.
+2. Pick the backend in Maven mode (no `etc/tornado.backend` to read):
+   - `--metal` / `--cuda` / `--opencl` if given (the flags already exist; today they only rank
+     installed backends).
+   - Else: macOS → metal; Linux/Windows → cuda when `libcuda` loads (`ctypes.util.find_library`
+     / NVML probe), else opencl when `libOpenCL` loads; else a clear error.
+   - `--hip` in Maven mode: error explaining that HIP has no Central driver and needs an SDK.
+3. Start Java with `@target/tornadovm/<backend>.argfile` in place of the SDK argfile. Only one
+   driver is loaded, so the `tornado.*.priority` ranking is not needed in Maven mode.
+4. `tornadovm_version()` (used to gate `-Dtornado.mlx.async`) reads
+   `target/tornadovm/tornadovm.properties` in Maven mode.
+5. `--show-command` prints which mode and backend were chosen and why.
+
+Classpath vs module path: the launchers keep the module path (what the SDK does and what was
+validated). The class-path route the desktop app uses also works; issue #176's Graal loader
+conflict cannot recur on 8.x since there is no Graal, but that is a separate decision (see 2.5).
+
+### 2.3 Scripts, CI and tooling
+
+Each currently requires `TORNADOVM_HOME`; switch to the staged argfiles, keeping SDK mode where it
+is the point of the script.
+
+- `scripts/aot-cache.sh`, `perf-ab-run.sh`, `perf-gate-run.sh`, `regenerate-goldens.sh`,
+  `benchmark_backends.sh`, `native-image-metal/paired.sh`: use `target/tornadovm/<backend>.argfile`.
+- `scripts/native-image.sh`: reads TornadoVM modules from the SDK; point it at
+  `target/tornadovm/common` + `metal` (same jars). Verify with a native-image build on Metal.
+- `scripts/tornadovm-dev.sh`, `set-tornadovm-release.sh`: keep, scoped to SDK/developer mode.
+- `set_paths` / `set_paths.cmd`: drop `TORNADOVM_HOME/bin` from `PATH`; keep `JITLLM_ROOT`.
+- `src/main/java/.../bench/JitllmBench.java`, `examples/package-info.java`, accel tests
+  (`CancellationAccelTest`, `CancellationContinuationAccelTest`, `golden/TupleInfo`): update the
+  messages/assumptions that mention `TORNADOVM_HOME`.
+- `scripts/tests/test_launcher_flags.py`, `test_ide_setup.py`, `test_tornadovm_dev.py`: add Maven
+  mode cases (backend detection, argfile choice, `--hip` error, missing `target/tornadovm`);
+  delete the ide-setup tests with the script.
+- CI: `.github/actions/setup-tornadovm` is no longer needed for build and unit tests; keep it
+  only for an SDK-mode job. `build-and-run.yml` runs the no-SDK build on JDK 21 and 25 with an
+  empty `TORNADOVM_HOME`. `bump-tornadovm-version.yml` now also moves the dev-build version.
+- Skills: `build-n-run-engine` (no SDK step), `build-tornado` (only for SDK mode / HIP /
+  unreleased APIs), integration-validation scripts.
+- Docs: README quick start, `docs/architecture/development.md`, `models-and-backends.md`,
+  `native-image.md`, `RELEASE-AUTOMATION.md`, bug report template (ask for "Maven or SDK mode").
+
+### 2.4 Desktop app
+
+Already SDK-less. Optional alignment: make `desktop/scripts/collect-runtime.sh` copy
+`target/tornadovm/` instead of resolving its own POM, so there is one TornadoVM version in the
+repo (`desktop/runtime/pom.xml` currently pins `8.2.0-jdk22plus` separately).
+
+### 2.5 Out of scope (follow-up)
+
+Library consumers (LangChain4j, Quarkus, Spring AI) still need an SDK at run time, because the
+published jitllm POM declares TornadoVM `provided` (issue #176). With 8.x having no Graal, that
+rationale may no longer hold: publishing per-backend runtime artifacts (for example
+`jitllm-runtime-metal`) or documenting which `tornado-drivers-*` to add would make them SDK-less
+too. Separate design and PR.
+
+## 3. Implementation order
+
+Work on a new branch from `main` (for example `feat/tornadovm-from-central`).
+
+1. **pom.xml** (done): dependencies by default, runtime staging, per-backend argfile generation,
+   `tornadovm-sdk` profile, `accel-tests` switch, drop `ide`. Verified on macOS/Metal: no-SDK
+   `./mvnw package` on JDK 21 and 25 stages `target/tornadovm/` and passes the unit tests (980,
+   0 failures, same as `-Dtornadovm.sdk`); Qwen3-0.6B runs from `metal.argfile` on both JDKs
+   (157 and 164 tok/s decode); the enforcer guards and `-P nccl` work in both modes;
+   `-P accel-tests` starts from the argfile (its tests skip here: no model fixtures).
+2. **`jitllm` launcher** + Python tests. Gate: Metal smoke run with `TORNADOVM_HOME` unset;
+   `--show-command` output in both modes; tests pass.
+3. **`jitllm4j`** mirroring step 2.
+4. **Scripts and accel-tests**. Gate: `./mvnw verify -Paccel-tests` on Metal without an SDK.
+5. **CI** no-SDK jobs on JDK 21 and 25; one SDK-mode job.
+6. **Docs and skills**, CHANGELOG entry.
+7. **Hardware validation** on Linux NVIDIA (CUDA) and Linux Intel/AMD (OpenCL), both JDK lines:
+   auto-detection picks the right backend, outputs match the golden tests, throughput matches SDK
+   mode.
+8. Optional: desktop alignment (2.4).
+
+## 4. Risks and open points
+
+- **Backend auto-detection** is now jitllm's job, and a wrong pick is a hard failure (a driver
+  whose vendor library is missing throws at backend init). Mitigation: load one driver only,
+  probe the vendor library before choosing, and always allow `--cuda/--opencl/--metal`.
+- **Unreleased TornadoVM APIs**: when a jitllm branch needs TornadoVM `develop`, Central cannot
+  serve it. Use a locally installed TornadoVM (`mvn install`) or SDK mode.
+- **HIP** has no driver on Central: SDK mode only, until TornadoVM publishes one.
+- **Version pinning**: dev builds now follow `tornadovm.release.version` (8.2.0), not whatever SDK
+  is installed. That is the point, but the bump workflow becomes the only way to move it.
+- **Behavior change for current users** who have `TORNADOVM_HOME` set: with explicit opt-in they
+  silently move to the Central jars. Announce it in the CHANGELOG and print the mode in verbose
+  output.
+- **First build needs network** (or a warm `~/.m2`); about 3 MB of TornadoVM jars.
