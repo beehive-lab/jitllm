@@ -13,43 +13,52 @@ metadata:
 | Situation | Use this skill? |
 | --- | --- |
 | `target/` is missing, or older than the sources | yes |
-| You just switched JDK line or TornadoVM SDK | yes — always `clean` |
+| You just switched JDK line, or between Maven Central and an SDK | yes — always `clean` |
 | You only need to run an already-built jar | no |
-| `TORNADOVM_HOME` is unset or wrong | no — run `build-tornado` first |
+| You need TornadoVM `develop` (unreleased APIs) or HIP | run `build-tornado` first, then build with `-Dtornadovm.sdk` |
 
 ## Environment
 
 Two JDK lines are supported and they are not interchangeable. The build refuses anything
 else at `validate`, naming both.
 
-| Build JDK | Artifact | TornadoVM SDK it must run against |
+| Build JDK | Artifact | TornadoVM it builds and runs against |
 | --- | --- | --- |
-| 21 | `jitllm:<version>-jdk21` | a TornadoVM SDK built with `make BACKEND=...` (the jdk21 target) |
-| 22+ (CI: 25) | `jitllm:<version>-jdk22plus` | a TornadoVM SDK built with `make jdk22plus BACKEND=...` |
+| 21 | `jitllm:<version>-jdk21` | `tornado-*:<release>-jdk21` from Maven Central, or a jdk21 SDK (`make BACKEND=...`) |
+| 22+ (CI: 25) | `jitllm:<version>-jdk22plus` | `tornado-*:<release>-jdk22plus` from Maven Central, or a jdk22plus SDK (`make jdk22plus BACKEND=...`) |
 
-There is no flag: the JDK on `JAVA_HOME` selects the profile.
+There is no flag for the line: the JDK on `JAVA_HOME` selects the profile.
+
+**Where TornadoVM comes from.** By default, from Maven Central: `<release>` is
+`tornadovm.release.version` in `pom.xml`, the build stages it in `target/tornadovm` (one argfile per
+backend), and the launchers run it from there. No TornadoVM SDK and no `TORNADOVM_HOME` are needed;
+the GPU vendor's driver is. Build with `-Dtornadovm.sdk` to compile against the SDK at
+`TORNADOVM_HOME` instead (a TornadoVM `develop` build from `build-tornado`, or HIP); that build removes
+`target/tornadovm`, so the launchers then use the SDK.
 
 Each Bash tool call is a fresh shell, so export the environment in the **same** command as
 the build or run:
 
 ```bash
 export JAVA_HOME="$HOME/.sdkman/candidates/java/21.0.2-open"
+export PATH="$JAVA_HOME/bin:$PATH"
+java -version
+# only for -Dtornadovm.sdk builds:
 export TORNADOVM_HOME=/path/to/tornadovm-<version>-<backend>
-export PATH="$JAVA_HOME/bin:$TORNADOVM_HOME/bin:$PATH"
-java -version && tornado --devices
 ```
 
 Quote every path: some contain spaces.
 
-`TORNADOVM_HOME` is the SDK root, the directory that contains `bin/`, `etc/` and `share/java/tornado`.
-A build's `dist/` folder holds it one or two levels down; pointing at `dist/…` fails `validate` with
-"is not a TornadoVM SDK: it has no share/java/tornado".
+With an SDK, `TORNADOVM_HOME` is the SDK root, the directory that contains `bin/`, `etc/` and
+`share/java/tornado`. A build's `dist/` folder holds it one or two levels down; pointing at `dist/…`
+fails `validate` with "is not a TornadoVM SDK: it has no share/java/tornado".
 
 ## Build
 
 ```bash
 ./mvnw clean install                 # includes the Class A gates
 ./mvnw clean install -DskipTests     # artifact only
+./mvnw clean install -Dtornadovm.sdk # against the SDK at TORNADOVM_HOME
 make lint                            # Spotless check
 make format                          # Spotless apply
 ```
@@ -60,12 +69,14 @@ It cannot run inside a `git worktree` (its git library does not follow the workt
 file): run the check from a plain clone of the branch. New Java files start with the same
 Apache 2.0 header as the existing sources.
 
-Always `clean` when the JDK line changes. A `target/` left by the other line fails partway
+Always `clean` when the JDK line changes, or between Maven Central and an SDK. A `target/` left by the other line fails partway
 through with `UnsupportedClassVersionError`, and the message names a test class rather than
 the cause.
 
-Accelerator gates are opt-in and need a device, an SDK and the pinned fixtures under
-`$JITLLM_TEST_MODELS` or `~/.jitllm/test-models/`:
+Accelerator gates are opt-in and need a device and the pinned fixtures under
+`$JITLLM_TEST_MODELS` or `~/.jitllm/test-models/`. They start from
+`target/tornadovm/<accel.backend>.argfile` (Metal on macOS, CUDA elsewhere; `-Daccel.backend=opencl`
+to change), or with `-Dtornadovm.sdk` from the SDK's `tornado-argfile`:
 
 ```bash
 ./mvnw clean verify -Paccel-tests
@@ -75,6 +86,7 @@ Accelerator gates are opt-in and need a device, an SDK and the pinned fixtures u
 
 ```bash
 ./mvnw help:evaluate -Dexpression=project.version -q -DforceStdout   # must end -jdk21 or -jdk22plus
+cat target/tornadovm/tornadovm.properties                            # default builds: the staged TornadoVM
 ./jitllm --help
 ```
 
@@ -84,15 +96,17 @@ Accelerator gates are opt-in and need a device, an SDK and the pinned fixtures u
 ./jitllm run --gpu --model <model.gguf> --prompt "..." --max-new-tokens 128 --seed 42
 ```
 
-The backend comes from `$TORNADOVM_HOME/etc/tornado.backend`. `--opencl`, `--cuda`
-and `--metal` force one when the SDK has several; they error out if the SDK does
-not contain the requested backend, and are redundant on a single-backend SDK.
+With the staged TornadoVM (a default build), the backend is Metal on macOS, else CUDA where
+`libcuda` loads, else OpenCL; `--opencl`, `--cuda` and `--metal` pick one, and `--hip` needs an SDK.
+With an SDK (`-Dtornadovm.sdk` build, or `--tornadovm-sdk`), it comes from
+`$TORNADOVM_HOME/etc/tornado.backend`; the flags force one when the SDK has several and error out if
+it does not contain it.
 
-Both launchers take their JVM flags from `$TORNADOVM_HOME/tornado-argfile`. If it is
-missing, run `tornado --devices` once to regenerate it from the template. Never add JVMCI,
-module-path or preview flags by hand — they differ by TornadoVM version, JDK and backend,
-and the SDK is what knows them. `jitllm4j`, the single-file Java launcher, needs JDK 25
-to run itself.
+Both launchers take their JVM flags from a TornadoVM argfile: `target/tornadovm/<backend>.argfile`,
+or the SDK's `$TORNADOVM_HOME/tornado-argfile` (if missing, run `tornado --devices` once to
+regenerate it). Never add module-path, export or preview flags by hand — they differ by TornadoVM
+version, JDK and backend, and the argfile is what knows them. `jitllm4j`, the single-file Java
+launcher, needs JDK 25 to run itself.
 
 ### Prove what actually ran
 
@@ -107,7 +121,9 @@ JAVA_TOOL_OPTIONS="-Djitllm.metrics.format=json -Djitllm.metrics.output=file -Dj
     --prompt "What is the capital of France?" --max-new-tokens 64 --seed 42
 ```
 
-1. **The backend resolved** — with `-v`, the launcher prints `Detected TornadoVM backend: <name>` on stderr.
+1. **The TornadoVM and backend resolved** — with `-v`, the launcher prints on stderr
+   `TornadoVM <version> from Maven Central (...) - using <backend> (<why>)`, or with an SDK
+   `Detected TornadoVM backend: <name>`.
 2. **A plan was built** — `execution_path` in the metrics JSON is `LOWERED` or `LEGACY`. If
    it is absent, no accelerator plan was built and a CPU fallback looks identical to
    success.

@@ -132,13 +132,17 @@ as a numerical result nobody can attribute.
 
 `BackendId` is `CPU`, `CUDA`, `OPENCL` or `METAL`; a TornadoVM HIP device resolves to
 `BackendId.of("hip")`, which grants only the backend-neutral capabilities. CUDA, OpenCL, HIP
-and Metal are *TornadoVM* backends: capabilities of one jitllm backend, selected by which SDK is
-installed, not separate jitllm backends.
+and Metal are *TornadoVM* backends: capabilities of one jitllm backend, selected by which
+TornadoVM driver the JVM starts with, not separate jitllm backends.
 
-The launcher detects installed backends from `$TORNADOVM_HOME/etc/tornado.backend`. On a
-multi-backend SDK, `--cuda`/`--opencl`/`--hip`/`--metal` force one and set TornadoVM's own
-device-0 priority to match; on a single-backend SDK they are redundant but harmless. A
-backend the SDK does not contain is an error, not a fallback.
+With TornadoVM from Maven Central (a default build), the launcher starts one driver: Metal on
+macOS, CUDA where `libcuda` loads, otherwise OpenCL where `libOpenCL` loads, or the one
+`--cuda`/`--opencl`/`--metal` names. HIP has no driver on Maven Central and needs an SDK. With an
+SDK (`-Dtornadovm.sdk` builds, or `--tornadovm-sdk`), the launcher reads the installed backends
+from `$TORNADOVM_HOME/etc/tornado.backend`; on a multi-backend SDK, `--cuda`/`--opencl`/`--hip`/
+`--metal` force one and set TornadoVM's own device-0 priority to match, and on a single-backend
+SDK they are redundant but harmless. Either way a backend that is not available is an error, not
+a fallback. [development.md](development.md#running) has the details.
 
 ## Device capabilities
 
@@ -374,7 +378,7 @@ where the fixtures exist there. Two things about the toolchain are worth knowing
 they cost real time otherwise:
 
 - **`make metal` in TornadoVM is not Metal-only** — it expands to `--backend metal,opencl`.
-  Use `make BACKEND=metal`. On a multi-backend SDK, TornadoVM's backend tie-break can send
+  Use `make BACKEND=metal` (this matters for SDK builds only). On a multi-backend SDK, TornadoVM's backend tie-break can send
   a run to Apple's OpenCL, where a Qwen3 kernel will not compile and healthy numbers look
   like regressions.
 - Metal's single-token kernel selection differs from CUDA/OpenCL through

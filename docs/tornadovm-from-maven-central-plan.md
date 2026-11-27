@@ -164,10 +164,16 @@ Still to do:
   jars per backend, `--enable-preview` only on JDK 21), and a Qwen3-0.6B run that must report
   Maven Central and the expected backend, auto-detected on CUDA and Metal. The bump workflow's
   PR text now says a bump changes what default builds run.
-- Skills: `build-n-run-engine` (no SDK step), `build-tornado` (only for SDK mode / HIP /
-  unreleased APIs), integration-validation scripts.
-- Docs: README quick start, `docs/architecture/development.md`, `models-and-backends.md`,
-  `native-image.md`, `RELEASE-AUTOMATION.md`, bug report template (ask for "Maven or SDK mode").
+- Docs and skills (done in step 6): README (quick start option 3 is now a source build with no
+  SDK; backend detection; building from source with `-Dtornadovm.sdk` as the SDK route),
+  `docs/architecture/development.md` (where TornadoVM comes from, how the launchers choose, IDEs,
+  accel gates), `models-and-backends.md`, `native-image.md`, `RELEASE-AUTOMATION.md`,
+  `BATCHED_DECODE.md`, the bug report template (Maven Central or SDK, from `--verbose`), and the
+  `build-n-run-engine`, `build-tornado` and `jitllm-tornado-analysis` skills.
+  Not changed: the LangChain4j, Quarkus and Spring AI integration skills and their scripts. They
+  never build jitllm; they test the downstream projects, whose runtime still uses an SDK (2.5).
+  No hand-written CHANGELOG entry: `prepare-release.yml` writes it from merged PR titles, so the PR
+  title and description carry the change and the note for existing users.
 
 ### 2.4 Desktop app
 
@@ -177,8 +183,11 @@ repo (`desktop/runtime/pom.xml` currently pins `8.2.0-jdk22plus` separately).
 
 ### 2.5 Out of scope (follow-up)
 
-Library consumers (LangChain4j, Quarkus, Spring AI) still need an SDK at run time, because the
-published jitllm POM declares TornadoVM `provided` (issue #176). With 8.x having no Graal, that
+Library consumers can already run without an SDK by adding `tornado-runtime` and a
+`tornado-drivers-*` jar themselves (README, "Maven Central only"; the JBang script and the desktop
+app do this). The LangChain4j, Quarkus and Spring AI integrations, and their validation skills,
+still use an SDK at run time, because the published jitllm POM declares TornadoVM `provided`
+(issue #176). With 8.x having no Graal, that
 rationale may no longer hold: publishing per-backend runtime artifacts (for example
 `jitllm-runtime-metal`) or documenting which `tornado-drivers-*` to add would make them SDK-less
 too. Separate design and PR.
@@ -220,7 +229,7 @@ Work on a new branch from `main` (for example `feat/tornadovm-from-central`).
    fail on a wrong JDK line, version or backend; an SDK job with `MAVEN_ARGS=-Dtornadovm.sdk`
    still passes its launcher smoke test. Not run on GitHub yet: the first push runs it, and its
    CUDA and OpenCL cells are the real-hardware check of step 7.
-6. **Docs and skills**, CHANGELOG entry.
+6. **Docs and skills** (done; see 2.3). No CHANGELOG edit: release automation writes it from PR titles.
 7. **Hardware validation** on Linux NVIDIA (CUDA) and Linux Intel/AMD (OpenCL), both JDK lines:
    auto-detection picks the right backend, outputs match the golden tests, throughput matches SDK
    mode.

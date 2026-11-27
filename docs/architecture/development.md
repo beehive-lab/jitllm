@@ -26,12 +26,29 @@ The `-jdk22plus` artifact contains **no preview class file**, so it is not pinne
 version. The JDK 21 artifact necessarily does, because the foreign-memory API it uses is
 preview there.
 
-jitllm compiles against the TornadoVM SDK at `TORNADOVM_HOME` (8.1 or newer, on the JDK line
-of the build JDK); `pom.xml` names no development version. CI builds TornadoVM `develop` at the
-commit each run resolves. Releases (`-P release`) depend on `tornadovm.release.version` from
-Maven Central; raising it is a maintainer decision, not a CI tweak.
+TornadoVM comes from one of two places, chosen by one switch:
+
+| Build | TornadoVM | Launchers run |
+| --- | --- | --- |
+| default (`tornadovm-central` profile) | `tornadovm.release.version` from Maven Central, on the build JDK's line, as `provided` dependencies | the copy the build stages in `target/tornadovm` |
+| `-Dtornadovm.sdk` (`tornadovm-sdk` profile) | the SDK at `TORNADOVM_HOME` (8.1 or newer, same JDK line), as named modules on javac's module path | that SDK |
+
+No TornadoVM SDK is needed for the default: since 8.x TornadoVM's drivers reach the GPU through the
+vendor's own library (libOpenCL, libcuda, Metal) with the foreign-function API, so the published jars
+are all of it. The SDK is for a TornadoVM `develop` build whose APIs are not released yet, and for HIP,
+which has no driver on Maven Central. A `develop` build installed into `~/.m2` (`mvn install` in the
+TornadoVM tree) also works without an SDK: `-Dtornadovm.release.version=<its version>`.
+
+CI builds TornadoVM `develop` at the commit each run resolves and builds against it
+(`setup-tornadovm` adds `-Dtornadovm.sdk` to `MAVEN_ARGS`); its `build-maven-central` job checks the
+default build. Releases (`-P release`) always use Maven Central and refuse `-Dtornadovm.sdk`. Raising
+`tornadovm.release.version` is a maintainer decision, not a CI tweak, and changes what every default
+build runs.
 
 ## Building TornadoVM
+
+Only for `-Dtornadovm.sdk` builds: a TornadoVM `develop` commit, or HIP. `scripts/tornadovm-dev.sh`
+prepares one the way CI does; by hand:
 
 ```bash
 git clone --depth 1 --branch <tag> https://github.com/beehive-lab/TornadoVM.git
@@ -71,13 +88,17 @@ make format                          # Spotless apply
 make test-scripts                    # the Python tooling tests
 ```
 
-Accelerator gates are opt-in and need a device, an SDK and the pinned fixtures under
-`$JITLLM_TEST_MODELS` or `~/.jitllm/test-models/`:
+Accelerator gates are opt-in and need a device and the pinned fixtures under
+`$JITLLM_TEST_MODELS` or `~/.jitllm/test-models/`. The test JVM starts from
+`target/tornadovm/<accel.backend>.argfile` (Metal on macOS, CUDA elsewhere; `-Daccel.backend=opencl`
+to change it), or with `-Dtornadovm.sdk` from the SDK's `tornado-argfile`:
 
 ```bash
-export TORNADOVM_HOME=/path/to/sdk
 ./mvnw clean verify -Paccel-tests
 ```
+
+IDEs (IntelliJ IDEA, VS Code, Eclipse) import the Maven project as it is: in a default build TornadoVM
+is ordinary `provided` dependencies, so code insight sees what `./mvnw package` compiles against.
 
 Always `clean` when switching JDKs: a `target/` left by the other line fails with
 `UnsupportedClassVersionError` partway through the suite.
@@ -89,26 +110,44 @@ Always `clean` when switching JDKs: a `target/` left by the other line fails wit
 ```
 
 Both launchers — `jitllm` (Python) and `jitllm4j` (a single-file Java program,
-which needs JDK 25 to run itself) — start the JVM from `$TORNADOVM_HOME/tornado-argfile`.
-That file is the SDK's own record of how to launch it: module path, Graal and JVMCI
-arrangement, per-backend export lists, and the preview flag where the line needs one. All
-of that varies by TornadoVM version, JDK and installed backends, so it is read rather than
-reproduced. The launchers add only what the argfile does not supply: heap and direct-memory
-sizes, `jdk.incubator.vector`, the interpreter bytecode buffer size, the `tornado.*` and
-`jitllm.*` properties, and the backend priorities when an SDK has more than one backend.
+which needs JDK 25 to run itself) — start the JVM from a TornadoVM argument file, which records
+how to launch TornadoVM: module path, per-backend export lists, and the preview flag where the
+line needs one. All of that varies by TornadoVM version, JDK and backend, so it is read rather
+than reproduced. The launchers add only what the argfile does not supply: heap and
+direct-memory sizes, `jdk.incubator.vector`, the interpreter bytecode buffer size, the
+`tornado.*` and `jitllm.*` properties, and the backend priorities when an SDK has more than one
+backend.
+
+Which argument file:
+
+- `--tornadovm-sdk`: the SDK's `$TORNADOVM_HOME/tornado-argfile`.
+- Else, if the build staged `target/tornadovm` (a default build): `target/tornadovm/<backend>.argfile`,
+  even when `TORNADOVM_HOME` is set (SDKMAN sets it for everyone who installed TornadoVM). Each
+  names one driver only, because TornadoVM starts every driver on its module path and one whose
+  vendor library is missing fails the run. The backend: `--metal`/`--cuda`/`--opencl` if given;
+  else Metal on macOS, CUDA where `libcuda` loads, then OpenCL where `libOpenCL` loads. A CPU run
+  needs no driver library. `--hip` needs an SDK.
+- Else the SDK at `TORNADOVM_HOME`: a `-Dtornadovm.sdk` build removes `target/tornadovm`, so the
+  launchers follow the build. Neither present is an error that says to run `./mvnw package`.
+
+`-v` prints which, and why, e.g. `TornadoVM 8.2.0-jdk22plus from Maven Central (.../target/tornadovm)
+- using metal (auto-detected: macOS)`. Scripts that start the JVM themselves (`aot-cache.sh`,
+`native-image.sh`, `regenerate-goldens.sh`) apply the same rules through `scripts/tornadovm.sh`, with
+`JITLLM_BACKEND` to choose the staged backend. The staged argfiles also set
+`-Dtornado.home=~/.tornadovm`, TornadoVM's default without an SDK, so its kernel caches do not land
+in an SDK that `TORNADOVM_HOME` happens to name.
 
 The jar they run, `target/jitllm-<version>.jar`, is the same library jar that is published:
 jitllm's classes and service files only. TornadoVM and everything it depends on are
-`provided` and come from the SDK's module path, never from the jar, because a second copy on
-the class path collides with the SDK's modules in a container that has its own class loader
+`provided` and come from the argument file's module path, never from the jar, because a second
+copy on the class path collides with those modules in a container that has its own class loader
 (issue #176). The enforcer rule `ban-runtime-dependencies` fails the build on any compile- or
 runtime-scope dependency, and `scripts/check_library_jar.py` checks the built jar in CI.
 
-If `tornado-argfile` is missing, run `$TORNADOVM_HOME/bin/tornado --devices` once — the
-launcher regenerates it from `tornado-argfile.template`.
-
-The backend is detected from `$TORNADOVM_HOME/etc/tornado.backend`. `--cuda`, `--opencl`,
-`--hip` and `--metal` force one on a multi-backend SDK and error out if it is not installed.
+With an SDK, if `tornado-argfile` is missing, run `$TORNADOVM_HOME/bin/tornado --devices` once —
+the launcher regenerates it from `tornado-argfile.template`. The backend is detected from
+`$TORNADOVM_HOME/etc/tornado.backend`; `--cuda`, `--opencl`, `--hip` and `--metal` force one on a
+multi-backend SDK and error out if it is not installed.
 
 ## Adding a model family
 
