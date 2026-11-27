@@ -39,7 +39,7 @@ Serve it behind an **OpenAI-compatible API**, embed it in **LangChain4j** or **Q
 
 - 🚀 **High performance.** Prompt processing on par with llama.cpp, from 1B models on a laptop GPU to 70B models split across several: tensor-core and SIMD-group kernels, CUDA graphs, and weights kept in their quantized form on the device.
 - 🟦 **Pure Java, all the way down.** Transformer kernels are written in Java and accelerated by TornadoVM — no CUDA C, no hand-written JNI. Debug and build with the toolchain you already have.
-- 🌍 **Write once, run on any GPU.** NVIDIA (CUDA), Intel & AMD (OpenCL), Apple Silicon (Metal). Backend is auto-detected (Metal on macOS, CUDA where NVIDIA's driver is installed, otherwise OpenCL) — switch with a flag, not a rebuild.
+- 🌍 **Write once, run on any GPU.** NVIDIA (CUDA), Intel & AMD (OpenCL), Apple Silicon (Metal). Backend is auto-detected (Metal on macOS, CUDA where NVIDIA's driver and CUDA toolkit are installed, otherwise OpenCL) — switch with a flag, not a rebuild.
 - 🔌 **Drop-in for the Java AI stack.** Official [LangChain4j](https://docs.langchain4j.dev/integrations/language-models/jitllm) model provider and [Quarkus LangChain4j](https://docs.quarkiverse.io/quarkus-langchain4j/dev/jitllm-chat-model.html) inference engine.
 - ⚡ **Built to serve.** OpenAI-compatible HTTP server (`jitllm serve`) with streaming, batched prefill on tensor cores (CUDA) and SIMD-group matrices (Metal), CUDA graphs, and models split across several GPUs.
 - 🧩 **Vendor libraries where they pay off.** cuBLAS and cuDNN on NVIDIA and MLX on Apple silicon run as TornadoVM library tasks inside the same execution plan, and NCCL moves data between GPUs; without them jitllm uses its own kernels.
@@ -181,8 +181,9 @@ Per-backend support and multi-GPU splits: [models-and-backends.md](docs/architec
 ./jitllm bench -m model.gguf --gpu --pp 512 --tg 128            # llama-bench-style pp/tg table
 ```
 
-The backend is picked for the machine: Metal on macOS, CUDA where NVIDIA's driver library (`libcuda`) is
-installed, otherwise OpenCL. `--cuda`, `--opencl` or `--metal` picks one explicitly. HIP (AMD GPUs) needs a
+The backend is picked for the machine: Metal on macOS, CUDA where NVIDIA's driver library (`libcuda`) and
+the CUDA toolkit's NVRTC (which compiles TornadoVM's CUDA kernels) are installed, otherwise OpenCL; `-v`
+says which and why. `--cuda`, `--opencl` or `--metal` picks one explicitly. HIP (AMD GPUs) needs a
 TornadoVM SDK built with it (`--hip --tornadovm-sdk`, see [Building from source](#building-from-source)):
 TornadoVM compiles its kernels with hipRTC, so `ROCM_PATH` must name a ROCm 7 install, and the KV cache
 is FP32 (`--fp32-kv-cache`), as on OpenCL on a non-NVIDIA GPU. `-v` prints the run configuration, memory plan and

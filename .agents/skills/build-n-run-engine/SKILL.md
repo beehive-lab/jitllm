@@ -97,7 +97,7 @@ cat target/tornadovm/tornadovm.properties                            # default b
 ```
 
 With the staged TornadoVM (a default build), the backend is Metal on macOS, else CUDA where
-`libcuda` loads, else OpenCL; `--opencl`, `--cuda` and `--metal` pick one, and `--hip` needs an SDK.
+`libcuda` and NVRTC (CUDA toolkit) load, else OpenCL; `--opencl`, `--cuda` and `--metal` pick one, and `--hip` needs an SDK.
 With an SDK (`-Dtornadovm.sdk` build, or `--tornadovm-sdk`), it comes from
 `$TORNADOVM_HOME/etc/tornado.backend`; the flags force one when the SDK has several and error out if
 it does not contain it.

@@ -8,7 +8,8 @@ String version = "2026-04-11.1";
 // TornadoVM comes from one of two places:
 //  - target/tornadovm, which `./mvnw package` stages from Maven Central (the default build): no
 //    TornadoVM SDK and no TORNADOVM_HOME. The backend is Metal on macOS; elsewhere CUDA when the
-//    NVIDIA driver library (libcuda) is installed, otherwise OpenCL (libOpenCL).
+//    NVIDIA driver library (libcuda) and NVRTC (from the CUDA toolkit) are installed, otherwise
+//    OpenCL (libOpenCL).
 //  - A TornadoVM SDK at TORNADOVM_HOME, for a build made with -Dtornadovm.sdk (which stages
 //    nothing) or when --tornadovm-sdk asks for it. The backend comes from the SDK
 //    (TORNADOVM_HOME/etc/tornado.backend).
@@ -219,7 +220,8 @@ void printUsage() {
 
             Hardware:
               --gpu                   Enable GPU acceleration (backend auto-detected: Metal on
-                                      macOS, else CUDA where libcuda is installed, else OpenCL)
+                                      macOS, else CUDA where libcuda and NVRTC (CUDA toolkit)
+                                      are installed, else OpenCL)
               --opencl                Use the OpenCL backend
               --cuda                  Use the CUDA backend
               --hip                   Use the HIP backend (needs a TornadoVM SDK)
@@ -344,12 +346,62 @@ boolean vendorLibraryPresent(Backend backend) {
     return false;
 }
 
+// Where TornadoVM's CUDA driver looks for NVRTC (NVRTCAPI), which compiles its kernels: the system
+// library path, then these roots and subdirectories. NVRTC comes with the CUDA toolkit, not with the
+// driver, so a machine can have libcuda and still be unable to run the CUDA backend.
+List<String> NVRTC_SUBDIRECTORIES = List.of("lib64", "lib", "lib/x64", "bin", "bin/x64",
+    "lib/x86_64-linux-gnu", "lib/aarch64-linux-gnu");
+
+boolean nvrtcPresent() {
+    try {
+        SymbolLookup.libraryLookup("libnvrtc.so", Arena.global());
+        return true;
+    } catch (IllegalArgumentException e) {
+        // Not on the system library path; look where TornadoVM does.
+    }
+    var roots = new ArrayList<Path>();
+    for (var variable : List.of("CUDA_PATH", "CUDA_HOME", "CUDA_ROOT")) {
+        var value = System.getenv(variable);
+        if (value != null && !value.isBlank()) roots.add(Path.of(value));
+    }
+    roots.add(Path.of("/usr/local/cuda"));
+    roots.addAll(matching(Path.of("/usr/local"), "cuda-*"));
+    roots.add(Path.of("/usr"));
+    var programFiles = System.getenv("ProgramFiles");
+    if (programFiles != null) roots.addAll(matching(Path.of(programFiles, "NVIDIA GPU Computing Toolkit", "CUDA"), "v*"));
+    for (var root : roots) {
+        for (var sub : NVRTC_SUBDIRECTORIES) {
+            var dir = root.resolve(sub);
+            if (!matching(dir, "libnvrtc.so*").isEmpty() || !matching(dir, "nvrtc64_*.dll").isEmpty()) return true;
+        }
+    }
+    return false;
+}
+
+List<Path> matching(Path dir, String glob) {
+    var found = new ArrayList<Path>();
+    if (!Files.isDirectory(dir)) return found;
+    try (var stream = Files.newDirectoryStream(dir, glob)) {
+        stream.forEach(found::add);
+    } catch (IOException e) {
+        // Unreadable: nothing found here.
+    }
+    found.sort(Comparator.naturalOrder());
+    return found;
+}
+
+// Whether this machine has what that backend's TornadoVM driver needs: the vendor library, and for
+// CUDA also NVRTC.
+boolean backendAvailable(Backend backend) {
+    return vendorLibraryPresent(backend) && (backend != Backend.CUDA || nvrtcPresent());
+}
+
 // The backends this machine can run, in order of preference. Metal on macOS: Apple's OpenCL is
 // deprecated and its kernels have no verified FP16 key/value path. Elsewhere CUDA where the NVIDIA
-// driver library is installed, then OpenCL.
+// driver library and NVRTC (the CUDA toolkit's) are installed, then OpenCL.
 List<Backend> detectMachineBackends() {
     if (System.getProperty("os.name", "").startsWith("Mac")) return List.of(Backend.METAL);
-    return Stream.of(Backend.CUDA, Backend.OPENCL).filter(this::vendorLibraryPresent).toList();
+    return Stream.of(Backend.CUDA, Backend.OPENCL).filter(this::backendAvailable).toList();
 }
 
 record BackendChoice(Backend backend, String reason) {}
@@ -373,7 +425,12 @@ BackendChoice selectStagedBackend(Backend override, boolean useGpu, Path staged)
     }
     for (var b : detectMachineBackends()) {
         if (available.contains(b)) {
-            return new BackendChoice(b, "auto-detected: " + (b == Backend.METAL ? "macOS" : lower(b) + " driver library found"));
+            var reason = b == Backend.METAL ? "macOS" : lower(b) + " driver library found";
+            if (b == Backend.OPENCL && vendorLibraryPresent(Backend.CUDA) && !nvrtcPresent()) {
+                // The NVIDIA driver is there but not the CUDA toolkit: say why not CUDA.
+                reason += "; not CUDA: NVRTC (CUDA toolkit) not found";
+            }
+            return new BackendChoice(b, "auto-detected: " + reason);
         }
     }
     if (!useGpu) {
@@ -382,8 +439,8 @@ BackendChoice selectStagedBackend(Backend override, boolean useGpu, Path staged)
             if (available.contains(b)) return new BackendChoice(b, "CPU run; no GPU driver library found");
         }
     }
-    System.err.println("Error: found no GPU driver library for TornadoVM: neither CUDA (libcuda) nor OpenCL (libOpenCL).");
-    System.err.println("  Install your GPU vendor's driver, choose a backend with --cuda or --opencl, or run without --gpu on the CPU.");
+    System.err.println("Error: found no GPU driver library for TornadoVM: neither CUDA (libcuda, with NVRTC from the CUDA toolkit) nor OpenCL (libOpenCL).");
+    System.err.println("  Install your GPU vendor's driver (and the CUDA toolkit for CUDA), choose a backend with --cuda or --opencl, or run without --gpu on the CPU.");
     System.exit(1);
     return null;
 }

@@ -7,8 +7,10 @@
 #
 # Requires: a working device, the pinned model fixtures under $JITLLM_TEST_MODELS (or
 # ~/.jitllm/test-models), and TornadoVM: the copy ./mvnw package stages from Maven Central in
-# target/tornadovm, or with a -Dtornadovm.sdk build the SDK at TORNADOVM_HOME
-# (scripts/tornadovm.sh). JITLLM_BACKEND picks the staged backend; the goldens are recorded on CUDA.
+# target/tornadovm, or the SDK at TORNADOVM_HOME (scripts/tornadovm.sh). The script builds the way
+# target/ was last built: after a -Dtornadovm.sdk build (classes but no target/tornadovm) it keeps
+# the SDK; MAVEN_ARGS=-Dtornadovm.sdk asks for it from a clean tree. JITLLM_BACKEND picks the staged
+# backend; the goldens are recorded on CUDA.
 #
 set -euo pipefail
 
@@ -26,7 +28,13 @@ fi
 COMMIT=$(git rev-parse HEAD)
 echo "generating goldens at commit $COMMIT"
 
-./mvnw -q -B test-compile
+# Keep the TornadoVM target/ was built with: rebuilding in the default mode would re-stage Maven
+# Central's TornadoVM and record the goldens on it, behind the back of whoever built for the SDK.
+SOURCE_ARGS=()
+if [ -d target/classes ] && [ ! -f target/tornadovm/tornadovm.properties ] && [ -n "${TORNADOVM_HOME:-}" ]; then
+  SOURCE_ARGS=(-Dtornadovm.sdk)
+fi
+./mvnw -q -B ${SOURCE_ARGS[@]+"${SOURCE_ARGS[@]}"} test-compile
 tornadovm_resolve "$PWD" || exit 1
 echo "TornadoVM: $TORNADOVM_SOURCE $TORNADOVM_VERSION ${TORNADOVM_BACKEND:+($TORNADOVM_BACKEND) }via $TORNADOVM_ARGFILE"
 
@@ -34,8 +42,8 @@ CP_FILE=$(mktemp)
 trap 'rm -f "$CP_FILE"' EXIT
 # TornadoVM comes from the argument file's module path, never the class path: the drivers'
 # service files on the class path would start backends the argument file left out.
-./mvnw -q -B dependency:build-classpath -Dmdep.outputFile="$CP_FILE" -Dmdep.includeScope=test \
-  -Dmdep.excludeGroupIds=io.github.beehive-lab
+./mvnw -q -B ${SOURCE_ARGS[@]+"${SOURCE_ARGS[@]}"} dependency:build-classpath -Dmdep.outputFile="$CP_FILE" \
+  -Dmdep.includeScope=test -DexcludeGroupIds=io.github.beehive-lab
 
 CLASSPATH="target/classes:target/test-classes:$(cat "$CP_FILE")"
 

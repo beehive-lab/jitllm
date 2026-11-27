@@ -4,7 +4,7 @@ Two ways to start jitllm faster than a plain JVM: a GraalVM native image (no JVM
 Leyden AOT cache (JDK 25+, keeps HotSpot). Both need a **jdk22plus** build of jitllm, and take
 TornadoVM where the launchers do (`scripts/tornadovm.sh`): the copy `./mvnw package` stages from Maven
 Central in `target/tornadovm`, for one backend (`JITLLM_BACKEND`; default Metal on macOS, else CUDA where
-`libcuda` is installed, else OpenCL), or after a `-Dtornadovm.sdk` build the jdk22plus SDK in
+`libcuda` and NVRTC are installed, else OpenCL; with no GPU library, the OpenCL argfile with a warning), or after a `-Dtornadovm.sdk` build the jdk22plus SDK in
 `TORNADOVM_HOME`. GPU kernels are compiled by TornadoVM at run time in both cases, and cached under
 TornadoVM's home: `tornado.home`, else `$TORNADOVM_HOME`, else `~/.tornadovm`.
 

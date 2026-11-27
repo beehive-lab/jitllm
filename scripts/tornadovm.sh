@@ -6,7 +6,10 @@
 #   so whichever exists matches the jar).
 #
 # With the staged copy, JITLLM_BACKEND=metal|cuda|opencl picks the backend; by default Metal on
-# macOS, else CUDA where the NVIDIA driver library (libcuda) is installed, else OpenCL.
+# macOS, else CUDA where the NVIDIA driver library (libcuda) and NVRTC (from the CUDA toolkit) are
+# installed, else OpenCL. With no GPU library at all it warns and uses the OpenCL argfile, which
+# serves CPU runs and builds (a CPU run never starts a TornadoVM driver), as the launchers do.
+# Written for bash 3.2, macOS's /bin/bash, under set -euo pipefail.
 #
 #   . scripts/tornadovm.sh
 #   tornadovm_resolve "$ROOT" || exit 1
@@ -23,18 +26,59 @@ tornadovm_staged_property() { # <staged dir> <key>; prints nothing when not stag
   sed -n "s/^$2=//p" "$1/tornadovm.properties" | head -1
 }
 
+tornadovm_glob_exists() { # <dir> <pattern>; whether a file in dir matches
+  local f
+  for f in "$1"/$2; do
+    [ -e "$f" ] && return 0
+  done
+  return 1
+}
+
+tornadovm_ldconfig_lists() { # <library file prefix, e.g. libcuda.so>; whether the linker cache has it
+  # ldconfig is in /sbin, which is not on a normal user's PATH on Debian (Python's find_library,
+  # the launcher's probe, calls it by that path too).
+  local ldconfig="" candidate listing
+  for candidate in "$(command -v ldconfig 2>/dev/null || true)" /sbin/ldconfig /usr/sbin/ldconfig; do
+    if [ -n "$candidate" ] && [ -x "$candidate" ]; then
+      ldconfig=$candidate
+      break
+    fi
+  done
+  [ -n "$ldconfig" ] || return 1
+  # The whole listing first: `ldconfig -p | grep -q` under pipefail fails when grep stops at an
+  # early match and ldconfig dies of SIGPIPE.
+  listing=$("$ldconfig" -p 2>/dev/null) || true
+  case "$listing" in
+    *"$1"*) return 0 ;;
+  esac
+  return 1
+}
+
 tornadovm_has_library() { # <library file prefix, e.g. libcuda.so>
-  if command -v ldconfig >/dev/null 2>&1 && ldconfig -p 2>/dev/null | grep -q "$1"; then
-    return 0
-  fi
+  tornadovm_ldconfig_lists "$1" && return 0
   # WSL keeps the NVIDIA driver outside the linker cache.
-  ls /usr/lib/wsl/lib/"$1"* >/dev/null 2>&1
+  tornadovm_glob_exists /usr/lib/wsl/lib "$1*"
+}
+
+tornadovm_has_nvrtc() {
+  # NVRTC compiles the CUDA driver's kernels and comes with the CUDA toolkit, not the driver.
+  # Searched where TornadoVM's CUDA driver (NVRTCAPI) looks: the linker cache, then these roots.
+  tornadovm_ldconfig_lists libnvrtc.so && return 0
+  local root sub
+  for root in "${CUDA_PATH:-}" "${CUDA_HOME:-}" "${CUDA_ROOT:-}" /usr/local/cuda /usr/local/cuda-* /usr; do
+    [ -n "$root" ] && [ -d "$root" ] || continue
+    for sub in lib64 lib lib/x64 bin bin/x64 lib/x86_64-linux-gnu lib/aarch64-linux-gnu; do
+      tornadovm_glob_exists "$root/$sub" 'libnvrtc.so*' && return 0
+      tornadovm_glob_exists "$root/$sub" 'nvrtc64_*.dll' && return 0
+    done
+  done
+  return 1
 }
 
 tornadovm_default_backend() {
   case "$(uname -s)" in
     Darwin) echo metal ;;
-    *) if tornadovm_has_library libcuda.so; then echo cuda
+    *) if tornadovm_has_library libcuda.so && tornadovm_has_nvrtc; then echo cuda
        elif tornadovm_has_library libOpenCL.so; then echo opencl
        else return 1
        fi ;;
@@ -45,10 +89,14 @@ tornadovm_resolve() { # <jitllm root>
   local staged="$1/target/tornadovm"
   if [ -f "$staged/tornadovm.properties" ]; then
     TORNADOVM_SOURCE=central
-    TORNADOVM_BACKEND=${JITLLM_BACKEND:-$(tornadovm_default_backend)} || {
-      echo "found no GPU driver library for TornadoVM (libcuda, libOpenCL); set JITLLM_BACKEND=cuda|opencl|metal" >&2
-      return 1
-    }
+    if [ -n "${JITLLM_BACKEND:-}" ]; then
+      TORNADOVM_BACKEND=$JITLLM_BACKEND
+    elif TORNADOVM_BACKEND=$(tornadovm_default_backend); then
+      :
+    else
+      TORNADOVM_BACKEND=opencl
+      echo "warning: found no GPU driver library for TornadoVM (libcuda with NVRTC, libOpenCL); using the opencl argfile, which serves CPU runs and builds. Set JITLLM_BACKEND=cuda|opencl|metal to choose." >&2
+    fi
     TORNADOVM_ARGFILE="$staged/$TORNADOVM_BACKEND.argfile"
     [ -f "$TORNADOVM_ARGFILE" ] || { echo "no $TORNADOVM_ARGFILE; rebuild with ./mvnw package" >&2; return 1; }
     TORNADOVM_MODULE_PATH="$staged/common:$staged/$TORNADOVM_BACKEND"

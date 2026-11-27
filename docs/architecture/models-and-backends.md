@@ -136,7 +136,8 @@ and Metal are *TornadoVM* backends: capabilities of one jitllm backend, selected
 TornadoVM driver the JVM starts with, not separate jitllm backends.
 
 With TornadoVM from Maven Central (a default build), the launcher starts one driver: Metal on
-macOS, CUDA where `libcuda` loads, otherwise OpenCL where `libOpenCL` loads, or the one
+macOS, CUDA where `libcuda` loads and the CUDA toolkit's NVRTC is found, otherwise OpenCL where
+`libOpenCL` loads, or the one
 `--cuda`/`--opencl`/`--metal` names. HIP has no driver on Maven Central and needs an SDK. With an
 SDK (`-Dtornadovm.sdk` builds, or `--tornadovm-sdk`), the launcher reads the installed backends
 from `$TORNADOVM_HOME/etc/tornado.backend`; on a multi-backend SDK, `--cuda`/`--opencl`/`--hip`/

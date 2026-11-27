@@ -117,6 +117,48 @@ class MachineBackends(unittest.TestCase):
         self.assertEqual([], self.detect("Linux", set()))
 
 
+class Nvrtc(unittest.TestCase):
+    """TornadoVM's CUDA driver compiles its kernels with NVRTC, from the CUDA toolkit rather than
+    the driver: CUDA is only picked automatically where both can be found."""
+
+    def patched(self, vendor, nvrtc):
+        saved = launcher.vendor_library_present, launcher.nvrtc_present
+        launcher.vendor_library_present = lambda b: b in vendor
+        launcher.nvrtc_present = lambda *a, **k: nvrtc
+        self.addCleanup(lambda: (setattr(launcher, "vendor_library_present", saved[0]),
+                                 setattr(launcher, "nvrtc_present", saved[1])))
+
+    def test_found_under_a_cuda_root_where_the_cuda_driver_looks(self):
+        for sub, name in (("lib64", "libnvrtc.so.12"), ("lib/x86_64-linux-gnu", "libnvrtc.so"),
+                          ("bin", "nvrtc64_120_0.dll")):
+            with self.subTest(sub=sub), tempfile.TemporaryDirectory() as root:
+                (Path(root) / sub).mkdir(parents=True)
+                (Path(root) / sub / name).write_text("")
+                self.assertTrue(launcher.nvrtc_present({"CUDA_HOME": root}, search_system=False))
+        with tempfile.TemporaryDirectory() as root:
+            (Path(root) / "lib64").mkdir()
+            self.assertFalse(launcher.nvrtc_present({"CUDA_PATH": root}, search_system=False))
+            self.assertFalse(launcher.nvrtc_present({}, search_system=False))
+
+    def test_cuda_needs_the_driver_library_and_nvrtc(self):
+        self.patched({Backend.CUDA, Backend.OPENCL}, nvrtc=True)
+        self.assertTrue(launcher.backend_available(Backend.CUDA))
+        self.patched({Backend.CUDA, Backend.OPENCL}, nvrtc=False)
+        self.assertFalse(launcher.backend_available(Backend.CUDA))
+        self.assertTrue(launcher.backend_available(Backend.OPENCL), "OpenCL needs no NVRTC")
+
+    def test_without_the_toolkit_the_driver_machine_runs_opencl_and_says_why(self):
+        self.patched({Backend.CUDA, Backend.OPENCL}, nvrtc=False)
+        saved = launcher.platform.system
+        launcher.platform.system = lambda: "Linux"
+        self.addCleanup(lambda: setattr(launcher.platform, "system", saved))
+        with tempfile.TemporaryDirectory() as root:
+            stage(root)
+            backend, reason = runner_for(root).select_staged_backend(None, True)
+        self.assertEqual(Backend.OPENCL, backend)
+        self.assertIn("NVRTC", reason)
+
+
 class StagedBackendSelection(unittest.TestCase):
 
     def select(self, override=None, use_gpu=True, machine=(), backends=("metal", "cuda", "opencl")):

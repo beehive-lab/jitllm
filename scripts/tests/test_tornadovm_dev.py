@@ -160,7 +160,7 @@ class PomCoordinateSelection(unittest.TestCase):
 
     CENTRAL_DEPS = ["tornado-api", "tornado-cublas", "tornado-cudnn", "tornado-drivers-common",
                     "tornado-drivers-cuda", "tornado-drivers-metal", "tornado-drivers-opencl",
-                    "tornado-mlx", "tornado-runtime"]
+                    "tornado-mlx", "tornado-nccl", "tornado-runtime"]
 
     def setUp(self):
         self.tree = ET.parse(REPO_ROOT / "pom.xml")

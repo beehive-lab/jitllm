@@ -7,7 +7,8 @@ TornadoVM comes from one of two places:
 
 - target/tornadovm, which `./mvnw package` stages from Maven Central (the default build):
   no TornadoVM SDK and no TORNADOVM_HOME. The backend is Metal on macOS; elsewhere CUDA when
-  the NVIDIA driver library (libcuda) is installed, otherwise OpenCL (libOpenCL).
+  the NVIDIA driver library (libcuda) and NVRTC (from the CUDA toolkit) are installed,
+  otherwise OpenCL (libOpenCL).
 - A TornadoVM SDK at TORNADOVM_HOME, for a build made with -Dtornadovm.sdk (which stages
   nothing) or when --tornadovm-sdk asks for it. The backend comes from the SDK
   (TORNADOVM_HOME/etc/tornado.backend).
@@ -99,6 +100,48 @@ def vendor_library_present(backend: Backend) -> bool:
     return False
 
 
+# Where TornadoVM's CUDA driver looks for NVRTC (NVRTCAPI), which compiles its kernels: the system
+# library path, then these roots and subdirectories. NVRTC comes with the CUDA toolkit, not with
+# the driver, so a machine can have libcuda and still be unable to run the CUDA backend.
+NVRTC_ROOT_VARIABLES = ("CUDA_PATH", "CUDA_HOME", "CUDA_ROOT")
+NVRTC_SUBDIRECTORIES = ("lib64", "lib", "lib/x64", "bin", "bin/x64", "lib/x86_64-linux-gnu",
+                        "lib/aarch64-linux-gnu")
+NVRTC_FILES = ("libnvrtc.so*", "nvrtc64_*.dll")
+
+
+def nvrtc_present(env=None, search_system: bool = True) -> bool:
+    """Whether NVRTC, which TornadoVM's CUDA driver compiles kernels with, can be found."""
+    env = os.environ if env is None else env
+    if search_system:
+        if ctypes.util.find_library("nvrtc"):
+            return True
+        try:
+            ctypes.CDLL("libnvrtc.so")
+            return True
+        except OSError:
+            pass
+    roots = [env[v] for v in NVRTC_ROOT_VARIABLES if env.get(v)]
+    if search_system:
+        roots += ["/usr/local/cuda"] + sorted(glob.glob("/usr/local/cuda-*")) + ["/usr"]
+        program_files = env.get("ProgramFiles")
+        if program_files:
+            roots += sorted(glob.glob(os.path.join(program_files, "NVIDIA GPU Computing Toolkit", "CUDA", "v*")))
+    for root in roots:
+        for sub in NVRTC_SUBDIRECTORIES:
+            for pattern in NVRTC_FILES:
+                if glob.glob(os.path.join(root, sub, pattern)):
+                    return True
+    return False
+
+
+def backend_available(backend: Backend) -> bool:
+    """Whether this machine has what that backend's TornadoVM driver needs: the vendor library,
+    and for CUDA also NVRTC."""
+    if not vendor_library_present(backend):
+        return False
+    return backend != Backend.CUDA or nvrtc_present()
+
+
 class LlamaRunner:
     """Main class for managing LLM execution with GPU acceleration."""
 
@@ -170,12 +213,12 @@ class LlamaRunner:
         return [b for b in staged if (self.staged_tornadovm / f"{b.value}.argfile").is_file()]
 
     @staticmethod
-    def detect_machine_backends(system: Optional[str] = None, library_present=vendor_library_present) -> List[Backend]:
+    def detect_machine_backends(system: Optional[str] = None, library_present=backend_available) -> List[Backend]:
         """The backends this machine can run, in order of preference.
 
         Metal on macOS: Apple's OpenCL is deprecated and its kernels have no verified FP16
         key/value path, and the CUDA driver has no library to load there. Elsewhere CUDA where
-        the NVIDIA driver library is installed, then OpenCL.
+        the NVIDIA driver library and NVRTC (the CUDA toolkit's) are installed, then OpenCL.
         """
         if (system or platform.system()) == "Darwin":
             return [Backend.METAL]
@@ -197,19 +240,25 @@ class LlamaRunner:
                       f"{override.value}.argfile; rebuild with './mvnw package'.")
                 sys.exit(1)
             return override, f"requested via --{override.value}"
-        machine = self.detect_machine_backends() if machine is None else machine
+        detected = machine is None
+        machine = self.detect_machine_backends() if detected else machine
         for backend in machine:
             if backend in staged:
                 reason = "macOS" if backend == Backend.METAL else f"{backend.value} driver library found"
+                if (detected and backend == Backend.OPENCL
+                        and vendor_library_present(Backend.CUDA) and not nvrtc_present()):
+                    # The NVIDIA driver is there but not the CUDA toolkit: say why not CUDA.
+                    reason += "; not CUDA: NVRTC (CUDA toolkit) not found"
                 return backend, f"auto-detected: {reason}"
         if not use_gpu:
             # A CPU run never starts a TornadoVM driver, so any backend's argument file will do.
             fallback = next((b for b in (Backend.OPENCL, Backend.CUDA, Backend.METAL) if b in staged), None)
             if fallback is not None:
                 return fallback, "CPU run; no GPU driver library found"
-        print("Error: found no GPU driver library for TornadoVM: neither CUDA (libcuda) nor OpenCL "
-              "(libOpenCL).\n  Install your GPU vendor's driver, choose a backend with --cuda or "
-              "--opencl, or run without --gpu on the CPU.")
+        print("Error: found no GPU driver library for TornadoVM: neither CUDA (libcuda, with NVRTC from "
+              "the CUDA toolkit) nor OpenCL (libOpenCL).\n  Install your GPU vendor's driver (and the "
+              "CUDA toolkit for CUDA), choose a backend with --cuda or --opencl, or run without --gpu on "
+              "the CPU.")
         sys.exit(1)
 
     def _validate_paths(self):

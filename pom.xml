@@ -52,7 +52,8 @@
                  as, and the launchers start it from the SDK's own tornado-argfile. For a TornadoVM
                  develop build whose APIs are not released yet, and for HIP, which has no driver
                  on Maven Central. (A develop build installed into ~/.m2 with `mvn install` works
-                 without the SDK too: -Dtornadovm.release.version=<its version>.)
+                 without the SDK too: -Dtornadovm.version=<its artifact version>, e.g.
+                 8.2.1-jdk22plus-dev; -P release refuses one.)
 
                  Either way TornadoVM must carry the APIs this branch uses: TornadoVM 7.3.0 adds the
                  half-precision SIMD-group matrix types and loads (Matrix8x8Half,
@@ -376,23 +377,16 @@
             </build>
         </profile>
 
-        <!-- Multi-GPU pipeline split with NCCL: `mvn install -Pnccl`. Adds tornado-nccl, from
-             Maven Central or (with -Dtornadovm.sdk) from an SDK that ships it, and its module
-             joins the others, in the CUDA argument file too. Without it the split still runs
-             through host memory (the host split transport). -->
+        <!-- Multi-GPU pipeline split with NCCL: `mvn install -Pnccl`. Compiles src/nccl/java against
+             tornado-nccl (from Maven Central, where tornadovm-central always stages it with the CUDA
+             driver, or with -Dtornadovm.sdk from an SDK that ships it), and its module joins the
+             others, in the CUDA argument file too. Without it the split still runs through host
+             memory (the host split transport). -->
         <profile>
             <id>nccl</id>
             <properties>
                 <tornadovm.nccl.module>,tornado.nccl</tornadovm.nccl.module>
             </properties>
-            <dependencies>
-                <dependency>
-                    <groupId>io.github.beehive-lab</groupId>
-                    <artifactId>tornado-nccl</artifactId>
-                    <version>${tornadovm.version}</version>
-                    <scope>provided</scope>
-                </dependency>
-            </dependencies>
             <build>
                 <plugins>
                     <plugin>
@@ -710,8 +704,9 @@
                    common/          tornado.api, tornado.runtime, tornado.drivers.common and the
                                     TornadoVM compiler (tc-*)
                    metal/           tornado.drivers.metal, tornado.mlx
-                   cuda/            tornado.drivers.cuda, tornado.cublas, tornado.cudnn
-                                    (+ tornado.nccl under -P nccl)
+                   cuda/            tornado.drivers.cuda, tornado.cublas, tornado.cudnn,
+                                    tornado.nccl (added as a module under -P nccl only, as an
+                                    SDK's module path also always holds it)
                    opencl/          tornado.drivers.opencl
                    <backend>.argfile  JVM options that start TornadoVM with common/ and that
                                     backend's directory as the module path: what an SDK built for
@@ -763,6 +758,13 @@
                 <dependency>
                     <groupId>io.github.beehive-lab</groupId>
                     <artifactId>tornado-mlx</artifactId>
+                    <version>${tornadovm.version}</version>
+                    <scope>provided</scope>
+                </dependency>
+                <!-- For -P nccl (src/nccl/java), and staged with the CUDA driver either way. -->
+                <dependency>
+                    <groupId>io.github.beehive-lab</groupId>
+                    <artifactId>tornado-nccl</artifactId>
                     <version>${tornadovm.version}</version>
                     <scope>provided</scope>
                 </dependency>
@@ -832,19 +834,34 @@
                                     <failIfNoMatch>false</failIfNoMatch>
                                 </configuration>
                             </execution>
+                            <!-- The X.Y.Z of the TornadoVM actually resolved, for tornadovm.properties:
+                                     tornadovm.version may be set directly, e.g. to a develop build
+                                     in ~/.m2 (8.2.1-jdk22plus-dev), and the launchers gate features
+                                     on the number. -->
+                            <execution>
+                                <id>tornadovm-number</id>
+                                <goals>
+                                    <goal>regex-property</goal>
+                                </goals>
+                                <phase>initialize</phase>
+                                <configuration>
+                                    <name>tornadovm.number</name>
+                                    <value>${tornadovm.version}</value>
+                                    <regex>^([0-9]+\.[0-9]+\.[0-9]+).*$</regex>
+                                    <replacement>$1</replacement>
+                                    <failIfNoMatch>false</failIfNoMatch>
+                                </configuration>
+                            </execution>
                         </executions>
                     </plugin>
                     <plugin>
                         <groupId>org.apache.maven.plugins</groupId>
                         <artifactId>maven-dependency-plugin</artifactId>
                         <version>3.8.1</version>
-                        <configuration>
-                            <includeGroupIds>io.github.beehive-lab</includeGroupIds>
-                            <stripVersion>true</stripVersion>
-                            <overWriteReleases>true</overWriteReleases>
-                            <overWriteSnapshots>true</overWriteSnapshots>
-                            <silent>true</silent>
-                        </configuration>
+                        <!-- The copy options are set per execution, never on the plugin: plugin-level
+                                 configuration also applies to dependency:* goals run from the command
+                                 line (dependency:build-classpath in scripts/regenerate-goldens.sh), and
+                                 would win over their -Dmdep.* options. -->
                         <executions>
                             <execution>
                                 <id>stage-tornadovm-common</id>
@@ -854,6 +871,11 @@
                                 <phase>generate-resources</phase>
                                 <configuration>
                                     <outputDirectory>${tornadovm.runtime.dir}/common</outputDirectory>
+                                    <includeGroupIds>io.github.beehive-lab</includeGroupIds>
+                                    <stripVersion>true</stripVersion>
+                                    <overWriteReleases>true</overWriteReleases>
+                                    <overWriteSnapshots>true</overWriteSnapshots>
+                                    <silent>true</silent>
                                     <excludeArtifactIds>tornado-drivers-metal,tornado-mlx,tornado-drivers-cuda,tornado-cublas,tornado-cudnn,tornado-nccl,tornado-drivers-opencl</excludeArtifactIds>
                                 </configuration>
                             </execution>
@@ -865,6 +887,11 @@
                                 <phase>generate-resources</phase>
                                 <configuration>
                                     <outputDirectory>${tornadovm.runtime.dir}/metal</outputDirectory>
+                                    <includeGroupIds>io.github.beehive-lab</includeGroupIds>
+                                    <stripVersion>true</stripVersion>
+                                    <overWriteReleases>true</overWriteReleases>
+                                    <overWriteSnapshots>true</overWriteSnapshots>
+                                    <silent>true</silent>
                                     <includeArtifactIds>tornado-drivers-metal,tornado-mlx</includeArtifactIds>
                                 </configuration>
                             </execution>
@@ -876,6 +903,11 @@
                                 <phase>generate-resources</phase>
                                 <configuration>
                                     <outputDirectory>${tornadovm.runtime.dir}/cuda</outputDirectory>
+                                    <includeGroupIds>io.github.beehive-lab</includeGroupIds>
+                                    <stripVersion>true</stripVersion>
+                                    <overWriteReleases>true</overWriteReleases>
+                                    <overWriteSnapshots>true</overWriteSnapshots>
+                                    <silent>true</silent>
                                     <includeArtifactIds>tornado-drivers-cuda,tornado-cublas,tornado-cudnn,tornado-nccl</includeArtifactIds>
                                 </configuration>
                             </execution>
@@ -887,6 +919,11 @@
                                 <phase>generate-resources</phase>
                                 <configuration>
                                     <outputDirectory>${tornadovm.runtime.dir}/opencl</outputDirectory>
+                                    <includeGroupIds>io.github.beehive-lab</includeGroupIds>
+                                    <stripVersion>true</stripVersion>
+                                    <overWriteReleases>true</overWriteReleases>
+                                    <overWriteSnapshots>true</overWriteSnapshots>
+                                    <silent>true</silent>
                                     <includeArtifactIds>tornado-drivers-opencl</includeArtifactIds>
                                 </configuration>
                             </execution>

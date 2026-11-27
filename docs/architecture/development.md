@@ -37,7 +37,8 @@ No TornadoVM SDK is needed for the default: since 8.x TornadoVM's drivers reach 
 vendor's own library (libOpenCL, libcuda, Metal) with the foreign-function API, so the published jars
 are all of it. The SDK is for a TornadoVM `develop` build whose APIs are not released yet, and for HIP,
 which has no driver on Maven Central. A `develop` build installed into `~/.m2` (`mvn install` in the
-TornadoVM tree) also works without an SDK: `-Dtornadovm.release.version=<its version>`.
+TornadoVM tree) also works without an SDK: `-Dtornadovm.version=<its artifact version>`, e.g.
+`8.2.1-jdk22plus-dev` (releases refuse one).
 
 CI builds TornadoVM `develop` at the commit each run resolves and builds against it
 (`setup-tornadovm` adds `-Dtornadovm.sdk` to `MAVEN_ARGS`); its `build-maven-central` job checks the
@@ -125,8 +126,10 @@ Which argument file:
   even when `TORNADOVM_HOME` is set (SDKMAN sets it for everyone who installed TornadoVM). Each
   names one driver only, because TornadoVM starts every driver on its module path and one whose
   vendor library is missing fails the run. The backend: `--metal`/`--cuda`/`--opencl` if given;
-  else Metal on macOS, CUDA where `libcuda` loads, then OpenCL where `libOpenCL` loads. A CPU run
-  needs no driver library. `--hip` needs an SDK.
+  else Metal on macOS, CUDA where `libcuda` loads and NVRTC is found (it compiles the CUDA
+  driver's kernels and comes with the CUDA toolkit, not the driver; searched where TornadoVM looks:
+  the library path, `CUDA_PATH`/`CUDA_HOME`/`CUDA_ROOT`, `/usr/local/cuda*`, `/usr`), then OpenCL
+  where `libOpenCL` loads. A CPU run needs no driver library. `--hip` needs an SDK.
 - Else the SDK at `TORNADOVM_HOME`: a `-Dtornadovm.sdk` build removes `target/tornadovm`, so the
   launchers follow the build. Neither present is an error that says to run `./mvnw package`.
 

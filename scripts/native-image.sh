@@ -45,7 +45,8 @@ SHIM=$ROOT/src/main/resources/META-INF/native-image/io.github.beehive-lab/jitllm
 JARS=$TORNADOVM_MODULE_PATH
 MODS=$(sed -n 's/^--add-modules //p' "$TORNADOVM_ARGFILE" | tr ',' '\n' | grep '^tornado\.' | paste -sd, -)
 [ -n "$MODS" ] || { echo "cannot read --add-modules from $TORNADOVM_ARGFILE" >&2; exit 2; }
-# An SDK's lib directory; TornadoVM from Maven Central needs no native library of its own.
+# An SDK's lib directory; TornadoVM from Maven Central needs no native library of its own. Expanded
+# as ${LIBPATH[@]+...}: macOS's bash 3.2 rejects an empty "${LIBPATH[@]}" under set -u.
 LIBPATH=()
 [ "$TORNADOVM_SOURCE" = sdk ] && LIBPATH=(-Djava.library.path="$TORNADOVM_HOME/lib")
 OPENS=()
@@ -72,7 +73,7 @@ trace() {
     [ -f "$models/$model" ] || { echo "[trace] $label: skipped, no $models/$model" >&2; return; }
     echo "[trace] $label ($model)"
     "$GRAALVM_HOME/bin/java" -agentlib:native-image-agent=config-merge-dir="$dir" "${JVM[@]}" \
-      "${LIBPATH[@]}" -Dtornado.tvm.maxbytecodesize=65536 -Xmx20g "$@" \
+      ${LIBPATH[@]+"${LIBPATH[@]}"} -Dtornado.tvm.maxbytecodesize=65536 -Xmx20g "$@" \
       -cp "$JAR" "$MAIN" -m "$models/$model" --temperature 0.0 --seed 1 --ctx-size 512 \
       --max-new-tokens 8 -p "Tell me a joke" --instruct > "$dir.$label.log" 2>&1 \
       || echo "[trace] $label failed (see $dir.$label.log); its metadata is kept" >&2

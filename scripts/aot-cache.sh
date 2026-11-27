@@ -44,11 +44,13 @@ OPENS=$(sed -n 's/^--add-opens //p' "$TORNADOVM_ARGFILE" | sed 's/^/--add-opens=
 LOADS=$(grep -o '^-Dtornado\.load\.[a-z.]*implementation=[A-Za-z.]*' "$TORNADOVM_ARGFILE" | paste -sd' ' -)
 # The staged argfile's tornado.home (quoted there, as it may hold spaces); an SDK has none.
 HOME_PROP=$(sed -n 's/^-Dtornado\.home="\(.*\)"$/-Dtornado.home=\1/p' "$TORNADOVM_ARGFILE")
-# An SDK's lib directory; TornadoVM from Maven Central needs no native library of its own.
-LIBPATH=
-[ "$TORNADOVM_SOURCE" = sdk ] && LIBPATH=-Djava.library.path="$TORNADOVM_HOME/lib"
+# An SDK's lib directory (quoted: it may hold spaces); TornadoVM from Maven Central needs no native
+# library of its own. Expanded as ${LIBPATH[@]+...}: macOS's bash 3.2 rejects an empty
+# "${LIBPATH[@]}" under set -u.
+LIBPATH=()
+[ "$TORNADOVM_SOURCE" = sdk ] && LIBPATH=(-Djava.library.path="$TORNADOVM_HOME/lib")
 # shellcheck disable=SC2206
-JVM=($LIBPATH ${HOME_PROP:+"$HOME_PROP"} --module-path="$JARS" --add-modules="$MODS,jdk.incubator.vector"
+JVM=(${LIBPATH[@]+"${LIBPATH[@]}"} ${HOME_PROP:+"$HOME_PROP"} --module-path="$JARS" --add-modules="$MODS,jdk.incubator.vector"
      --enable-native-access="ALL-UNNAMED,$TORNADO_MODS" $OPENS $LOADS -Dtornado.tvm.maxbytecodesize=65536
      ${JVM_OPTS:-} -cp "$JAR")
 

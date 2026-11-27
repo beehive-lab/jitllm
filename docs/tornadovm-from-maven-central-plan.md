@@ -86,7 +86,7 @@ default off).
 - `ide` profile, `scripts/ide-setup.sh` and its test removed: IDEs now see the Maven
   dependencies directly.
 - TornadoVM developers can still skip the SDK: `mvn install` in the TornadoVM repository, then
-  `./mvnw package -Dtornadovm.release.version=<dev version>` resolves it from `~/.m2`. Only
+  `./mvnw package -Dtornadovm.version=<its artifact version, e.g. 8.2.1-jdk22plus-dev>` resolves it from `~/.m2`. Only
   `-P release` keeps the X.Y.Z guard.
 
 ### 2.2 Launchers (done: `jitllm` in step 2, `jitllm4j` in step 3)
@@ -105,8 +105,9 @@ Both launchers change the same way; keep their behavior identical.
 2. **Backend in Maven mode** (no `etc/tornado.backend` to read):
    - `--metal` / `--cuda` / `--opencl` if given, provided the build staged it;
    - else macOS → metal; elsewhere cuda when `libcuda` can be found (`ctypes.util.find_library`
-     or loading `libcuda.so.1`), then opencl when `libOpenCL` can, the same names TornadoVM's
-     drivers load;
+     or loading `libcuda.so.1`) and NVRTC too (CUDA toolkit; searched where TornadoVM's
+     NVRTCAPI looks), then opencl when `libOpenCL` can, the same names TornadoVM's drivers load.
+     With the driver but no toolkit, the reason says why OpenCL was picked;
    - a `--gpu` run with neither library → error naming the fix; a CPU run picks any staged
      argfile, since the CPU path never starts a TornadoVM driver (verified: CPU run with
      `cuda.argfile` on a Mac);
@@ -129,7 +130,10 @@ Scripts and accelerator tests (done in step 4):
   the way the launchers do (staged copy if present, else `TORNADOVM_HOME`) and sets
   `TORNADOVM_SOURCE`, `TORNADOVM_BACKEND`, `TORNADOVM_ARGFILE`, `TORNADOVM_MODULE_PATH`,
   `TORNADOVM_VERSION`. `JITLLM_BACKEND` picks the staged backend; by default Metal on macOS, else
-  CUDA when `ldconfig` (or WSL's driver directory) has `libcuda`, else OpenCL.
+  CUDA when the linker cache (`ldconfig`, also from `/sbin`; or WSL's driver directory) has
+  `libcuda` and NVRTC is found, else OpenCL; with no GPU library it warns and uses the OpenCL
+  argfile, which serves CPU runs and builds. Bash 3.2 compatible; tested with a fake `uname` and
+  `ldconfig` (`scripts/tests/test_tornadovm_sh.py`).
 - `regenerate-goldens.sh`, `aot-cache.sh`, `native-image.sh`: use it. The goldens' class path
   excludes `io.github.beehive-lab` (TornadoVM comes from the argfile only); the SDK's
   `-Djava.library.path=$TORNADOVM_HOME/lib` is passed only in SDK mode.
@@ -230,6 +234,17 @@ Work on a new branch from `main` (for example `feat/tornadovm-from-central`).
    still passes its launcher smoke test. Not run on GitHub yet: the first push runs it, and its
    CUDA and OpenCL cells are the real-hardware check of step 7.
 6. **Docs and skills** (done; see 2.3). No CHANGELOG edit: release automation writes it from PR titles.
+   Review fixes (after a code review of steps 1-6): the dependency plugin's copy options are set
+   per staging execution (at plugin level they leaked into `dependency:build-classpath`, and
+   `regenerate-goldens.sh` used a non-existent `-Dmdep.excludeGroupIds`); `regenerate-goldens.sh`
+   keeps the SDK after a `-Dtornadovm.sdk` build; CUDA is auto-picked only with NVRTC as well;
+   `scripts/tornadovm.sh` finds `/sbin/ldconfig`, avoids a `pipefail` false negative and falls
+   back to the OpenCL argfile; empty-array expansions in `native-image.sh`/`aot-cache.sh` work on
+   bash 3.2 and quote the SDK path; `tornado-nccl` is always staged and never pulled into SDK
+   builds; the staged version number comes from the resolved artifact, and develop builds in
+   `~/.m2` are named with `-Dtornadovm.version`. Not fixed (nits): `--metal` accepted on Linux,
+   stale jars in `target/tornadovm` until `clean`, absolute paths in the argfiles,
+   `-Dtornadovm.sdk=false` still selecting the SDK, the `native` profile's comment.
 7. **Hardware validation** on Linux NVIDIA (CUDA) and Linux Intel/AMD (OpenCL), both JDK lines:
    auto-detection picks the right backend, outputs match the golden tests, throughput matches SDK
    mode.
