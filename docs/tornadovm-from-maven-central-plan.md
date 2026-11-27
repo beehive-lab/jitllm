@@ -89,7 +89,7 @@ default off).
   `./mvnw package -Dtornadovm.release.version=<dev version>` resolves it from `~/.m2`. Only
   `-P release` keeps the X.Y.Z guard.
 
-### 2.2 Launchers (`jitllm` done in step 2; `jitllm4j` next)
+### 2.2 Launchers (done: `jitllm` in step 2, `jitllm4j` in step 3)
 
 Both launchers change the same way; keep their behavior identical.
 
@@ -175,7 +175,13 @@ Work on a new branch from `main` (for example `feat/tornadovm-from-central`).
    error, and a `-Dtornadovm.sdk` build falling back to the SDK by itself. `scripts/tests`: 116
    tests pass (one, `test_rejects_a_short_revision`, depends on the `java` on `PATH` and fails on
    JDK 25 before this change too).
-3. **`jitllm4j`** mirroring step 2.
+3. **`jitllm4j`** mirroring step 2 (done). Same rules and messages; the vendor-library probe
+   uses FFM's `SymbolLookup.libraryLookup`, so the shebang adds
+   `--enable-native-access=ALL-UNNAMED`. `scripts/tests/test_jitllm4j.py` runs it with
+   `--show-command` (skipped without JDK 25). Verified on Metal: Maven mode without
+   `TORNADOVM_HOME`, `--tornadovm-sdk`, and a CPU run. Not changed, found on the way: jitllm4j
+   never sets `-Dtornado.mlx.async`, so its MLX prefill is slower than `jitllm`'s in both modes
+   (64 vs 326 tok/s here); it also still passes `--max-tokens` and `--echo`.
 4. **Scripts and accel-tests**. Gate: `./mvnw verify -Paccel-tests` on Metal without an SDK.
 5. **CI** no-SDK jobs on JDK 21 and 25; one SDK-mode job.
 6. **Docs and skills**, CHANGELOG entry.
