@@ -245,6 +245,16 @@ Work on a new branch from `main` (for example `feat/tornadovm-from-central`).
    `~/.m2` are named with `-Dtornadovm.version`. Not fixed (nits): `--metal` accepted on Linux,
    stale jars in `target/tornadovm` until `clean`, absolute paths in the argfiles,
    `-Dtornadovm.sdk=false` still selecting the SDK, the `native` profile's comment.
+   Regression review (does the branch only add SDK-free build/run?): the SDK route was confirmed
+   unchanged by experiment (identical classes, unit tests and launcher commands with
+   `-Dtornadovm.sdk`). Fixed from it: Spotless on `TupleInfo.java` (it would have skipped every CI
+   job); a stderr note from both launchers and `scripts/tornadovm.sh` when `TORNADOVM_HOME` is set
+   but the staged copy runs, so the switch of default is not silent; `-P tornadovm-sdk` fails the
+   build (it left both profiles active); `set_paths` puts `$TORNADOVM_HOME/bin` on `PATH` again
+   when set; the SDK profile's test module path keeps `share/java/graalJars`. Accepted and
+   documented: `-Paccel-tests` defaults to CUDA off macOS (`-Daccel.backend=opencl` on a Linux
+   machine without CUDA); IDEs show the release's API in SDK mode (for `develop` APIs, install it
+   into `~/.m2` and set `-Dtornadovm.version`); default builds need the network or a warm `~/.m2`.
 7. **Hardware validation** on Linux NVIDIA (CUDA) and Linux Intel/AMD (OpenCL), both JDK lines:
    auto-detection picks the right backend, outputs match the golden tests, throughput matches SDK
    mode.

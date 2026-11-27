@@ -7,9 +7,10 @@
 # Resolve root of this project (LLaMA3) and TornadoVM
 export JITLLM_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-# Add the jitllm launchers to PATH. TornadoVM needs nothing here: ./mvnw package stages it from
-# Maven Central in target/tornadovm; a -Dtornadovm.sdk build uses the SDK at TORNADOVM_HOME instead.
-export PATH="${PATH}:${JITLLM_ROOT}"
+# Add the jitllm launchers to PATH, and a TornadoVM SDK's tools (tornado --devices) when
+# TORNADOVM_HOME names one. jitllm itself needs no SDK: ./mvnw package stages TornadoVM from Maven
+# Central in target/tornadovm; a -Dtornadovm.sdk build uses the SDK at TORNADOVM_HOME instead.
+export PATH="${PATH}${TORNADOVM_HOME:+:${TORNADOVM_HOME}/bin}:${JITLLM_ROOT}"
 
 # Optional: Set JAVA_HOME if required
 # export JAVA_HOME=/path/to/graalvm

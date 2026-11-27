@@ -101,6 +101,9 @@ tornadovm_resolve() { # <jitllm root>
     [ -f "$TORNADOVM_ARGFILE" ] || { echo "no $TORNADOVM_ARGFILE; rebuild with ./mvnw package" >&2; return 1; }
     TORNADOVM_MODULE_PATH="$staged/common:$staged/$TORNADOVM_BACKEND"
     TORNADOVM_VERSION=$(tornadovm_staged_property "$staged" tornadovm.artifact.version)
+    if [ -n "${TORNADOVM_HOME:-}" ]; then
+      echo "note: using the TornadoVM staged in target/tornadovm (Maven Central), not the SDK at TORNADOVM_HOME ($TORNADOVM_HOME); build with -Dtornadovm.sdk to use the SDK." >&2
+    fi
   elif [ -n "${TORNADOVM_HOME:-}" ]; then
     TORNADOVM_SOURCE=sdk
     TORNADOVM_BACKEND=

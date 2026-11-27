@@ -76,6 +76,13 @@ MLX_ASYNC_MIN_TORNADOVM = (7, 3, 2)
 SOURCE_CENTRAL = "central"
 SOURCE_SDK = "sdk"
 
+# Printed (stderr) when TORNADOVM_HOME names an SDK but the staged copy runs: SDKMAN exports
+# TORNADOVM_HOME for everyone who installed TornadoVM, and before builds took TornadoVM from Maven
+# Central by default that SDK was what ran.
+SDK_NOT_USED_NOTE = ("Note: running the TornadoVM that ./mvnw package staged in target/tornadovm (Maven "
+                     "Central), not the SDK at TORNADOVM_HOME ({sdk}). To run the SDK, build with "
+                     "-Dtornadovm.sdk or pass --tornadovm-sdk.")
+
 # The vendor driver library each staged driver binds to, by the names TornadoVM itself tries
 # (CUDADriverAPI, OpenCLAPI). Metal needs none beyond macOS. A driver whose library is absent
 # fails as soon as TornadoVM starts it, so a backend is only picked if its library is present.
@@ -1123,6 +1130,9 @@ def main():
             # stderr, not stdout: --bench writes a machine-readable document there, and a
             # trailing human-readable line makes the JSON unparseable.
             print(f"{runner.describe_tornadovm()} - using {args.backend.value} ({reason})", file=sys.stderr)
+        if runner.tornado_sdk:
+            # Until this branch an SDK at TORNADOVM_HOME was what ran; say when it no longer is.
+            print(SDK_NOT_USED_NOTE.format(sdk=runner.tornado_sdk), file=sys.stderr)
         return runner.run(args)
 
     installed_backends = runner.detect_installed_backends()

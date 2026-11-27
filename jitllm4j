@@ -693,6 +693,12 @@ void main(String... args) {
         var version = stagedProperties(staged).getProperty("tornadovm.artifact.version", "unknown version");
         IO.println("TornadoVM " + version + " from Maven Central (" + staged + ") - using " + lower(backend)
             + " (" + choice.reason() + ")");
+        if (tornadoSdk != null) {
+            // Until builds took TornadoVM from Maven Central by default, that SDK was what ran.
+            System.err.println("Note: running the TornadoVM that ./mvnw package staged in target/tornadovm (Maven Central),"
+                + " not the SDK at TORNADOVM_HOME (" + tornadoSdk + "). To run the SDK, build with -Dtornadovm.sdk"
+                + " or pass --tornadovm-sdk.");
+        }
     } else {
         tornadoSdk = requireEnv("TORNADOVM_HOME");
         installedBackends = detectInstalledBackends(tornadoSdk);

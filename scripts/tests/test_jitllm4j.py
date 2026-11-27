@@ -73,9 +73,12 @@ class Jitllm4jTornadoVM(unittest.TestCase):
     def test_the_staged_copy_wins_even_with_an_sdk_installed(self):
         with tempfile.TemporaryDirectory() as root:
             staged = stage(root)
-            r = self.launch(root, "--gpu", "--cuda", sdk=make_sdk(root))
+            sdk = make_sdk(root)
+            r = self.launch(root, "--gpu", "--cuda", sdk=sdk)
         self.assertEqual(0, r.returncode, r.stderr)
         self.assertIn(f"@{staged / 'cuda.argfile'}", r.stdout)
+        # Before builds took TornadoVM from Maven Central by default, that SDK was what ran.
+        self.assertIn(f"not the SDK at TORNADOVM_HOME ({sdk})", r.stderr)
 
     def test_the_sdk_when_asked_for(self):
         with tempfile.TemporaryDirectory() as root:

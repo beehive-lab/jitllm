@@ -234,34 +234,60 @@ class StagedCommand(unittest.TestCase):
 
 
 class EndToEnd(unittest.TestCase):
-    """main() as a user runs it: TORNADOVM_HOME unset, a staged build, --show-command."""
+    """main() as a user runs it: a staged build, --show-command, with and without TORNADOVM_HOME."""
+
+    def main(self, root, *flags, sdk=None):
+        java_home = Path(root) / "java"
+        java_home.mkdir(exist_ok=True)
+        saved_env = {k: os.environ.get(k) for k in ("JAVA_HOME", "JITLLM_ROOT", "TORNADOVM_HOME")}
+        saved_argv, saved_system = launcher.sys.argv, launcher.platform.system
+        os.environ.update(JAVA_HOME=str(java_home), JITLLM_ROOT=str(root))
+        os.environ.pop("TORNADOVM_HOME", None)
+        if sdk is not None:
+            os.environ["TORNADOVM_HOME"] = sdk
+        launcher.sys.argv = ["jitllm", "run", "--gpu", "--model", "stub.gguf", "--prompt", "hi",
+                             "--show-command", *flags]
+        launcher.platform.system = lambda: "Darwin"
+        out, err = io.StringIO(), io.StringIO()
+        try:
+            with redirect_stdout(out), redirect_stderr(err):
+                self.assertEqual(0, launcher.main())
+        finally:
+            launcher.sys.argv, launcher.platform.system = saved_argv, saved_system
+            for key, value in saved_env.items():
+                if value is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = value
+        return out.getvalue(), err.getvalue()
 
     def test_a_mac_without_an_sdk_runs_metal_from_the_staged_copy(self):
         with tempfile.TemporaryDirectory() as root:
             staged = stage(root)
-            java_home = Path(root) / "java"
-            java_home.mkdir()
-            saved_env = {k: os.environ.get(k) for k in ("JAVA_HOME", "JITLLM_ROOT", "TORNADOVM_HOME")}
-            saved_argv, saved_system = launcher.sys.argv, launcher.platform.system
-            os.environ.update(JAVA_HOME=str(java_home), JITLLM_ROOT=root)
-            os.environ.pop("TORNADOVM_HOME", None)
-            launcher.sys.argv = ["jitllm", "run", "--gpu", "--model", "stub.gguf", "--prompt", "hi", "-v",
-                                 "--show-command"]
-            launcher.platform.system = lambda: "Darwin"
-            out, err = io.StringIO(), io.StringIO()
-            try:
-                with redirect_stdout(out), redirect_stderr(err):
-                    self.assertEqual(0, launcher.main())
-            finally:
-                launcher.sys.argv, launcher.platform.system = saved_argv, saved_system
-                for key, value in saved_env.items():
-                    if value is None:
-                        os.environ.pop(key, None)
-                    else:
-                        os.environ[key] = value
-        self.assertIn(f"@{staged / 'metal.argfile'}", out.getvalue())
-        self.assertIn("from Maven Central", err.getvalue())
-        self.assertIn("using metal (auto-detected: macOS)", err.getvalue())
+            out, err = self.main(root, "-v")
+        self.assertIn(f"@{staged / 'metal.argfile'}", out)
+        self.assertIn("from Maven Central", err)
+        self.assertIn("using metal (auto-detected: macOS)", err)
+        self.assertNotIn("TORNADOVM_HOME", err, "no SDK, so nothing to say about one")
+
+    def test_an_sdk_that_is_not_used_is_named_even_without_verbose(self):
+        # SDKMAN exports TORNADOVM_HOME for everyone, and before builds took TornadoVM from Maven
+        # Central by default that SDK was what ran: the switch must not be silent.
+        with tempfile.TemporaryDirectory() as root:
+            staged = stage(root)
+            sdk = make_sdk(root)
+            out, err = self.main(root, sdk=sdk)
+        self.assertIn(f"@{staged / 'metal.argfile'}", out)
+        self.assertIn(f"not the SDK at TORNADOVM_HOME ({sdk})", err)
+        self.assertIn("-Dtornadovm.sdk", err)
+
+    def test_no_note_when_the_sdk_runs(self):
+        with tempfile.TemporaryDirectory() as root:
+            stage(root)
+            sdk = make_sdk(root)
+            out, err = self.main(root, "--tornadovm-sdk", sdk=sdk)
+        self.assertIn(f"@{sdk}/tornado-argfile", out)
+        self.assertNotIn("not the SDK", err)
 
 
 if __name__ == "__main__":

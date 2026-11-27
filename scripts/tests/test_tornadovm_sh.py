@@ -96,6 +96,15 @@ class TornadoVMShell(unittest.TestCase):
             self.assertEqual("metal", self.resolve(root, [], system="Darwin")[1]["backend"])
             self.assertEqual("opencl", self.resolve(root, [], system="Darwin", env={"JITLLM_BACKEND": "opencl"})[1]["backend"])
 
+    def test_a_staged_copy_next_to_an_sdk_says_the_sdk_is_not_used(self):
+        with tempfile.TemporaryDirectory() as root:
+            stage(root)
+            sdk = make_sdk(root)
+            code, v, err = self.resolve(root, [], system="Darwin", env={"TORNADOVM_HOME": sdk})
+        self.assertEqual(0, code, err)
+        self.assertEqual("central", v["source"])
+        self.assertIn(f"not the SDK at TORNADOVM_HOME ({sdk})", err)
+
     def test_an_sdk_when_nothing_is_staged(self):
         with tempfile.TemporaryDirectory() as root:
             sdk = make_sdk(root)

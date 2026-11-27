@@ -46,8 +46,8 @@ public final class TupleInfo {
      * $TORNADOVM_HOME/etc/tornado.release}, which is what {@code tornado --version} reads; it is
      * used when the loaded tornado.runtime module comes from that SDK. Otherwise (TornadoVM from
      * Maven Central) it is the module's version without its JDK-line suffix, {@code
-     * 8.2.0-jdk22plus} recorded as {@code 8.2.0}, the form an SDK's release file uses, so the
-     * same release compares equal whichever way it was installed.
+     * 8.2.0-jdk22plus} recorded as {@code 8.2.0}, the form an SDK's release file uses, so the same
+     * release compares equal whichever way it was installed.
      */
     public static String tornadoVmVersion() {
         String home = System.getenv("TORNADOVM_HOME");

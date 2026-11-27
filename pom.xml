@@ -796,6 +796,33 @@
             </dependencies>
             <build>
                 <plugins>
+                    <!-- -P tornadovm-sdk names the SDK profile without the property that switches
+                             this one off, so both would apply: compiled against the SDK, then run
+                             from the staged Maven Central copy. The SDK profile, declared later,
+                             wins tornadovm.source, which is how this notices. -->
+                    <plugin>
+                        <groupId>org.apache.maven.plugins</groupId>
+                        <artifactId>maven-enforcer-plugin</artifactId>
+                        <executions>
+                            <execution>
+                                <id>one-tornadovm-source</id>
+                                <goals>
+                                    <goal>enforce</goal>
+                                </goals>
+                                <phase>validate</phase>
+                                <configuration>
+                                    <rules>
+                                        <requireProperty>
+                                            <property>tornadovm.source</property>
+                                            <regex>central</regex>
+                                            <regexMessage>Select the TornadoVM SDK with -Dtornadovm.sdk, not -P tornadovm-sdk: the profile alone leaves the Maven Central one active too, and the launchers would run Maven Central's TornadoVM with a jar built against the SDK.</regexMessage>
+                                        </requireProperty>
+                                    </rules>
+                                    <fail>true</fail>
+                                </configuration>
+                            </execution>
+                        </executions>
+                    </plugin>
                     <!-- The argument files are read by the JVM, where a backslash inside quotes
                              is an escape: write the staging path with forward slashes, which
                              the module path accepts on Windows too. -->
@@ -974,7 +1001,10 @@
                 <tornadovm.source>sdk</tornadovm.source>
                 <tornadovm.module.path>${tornadovm.sdk.modules}</tornadovm.module.path>
                 <tornadovm.add.modules>,tornado.api,tornado.runtime,tornado.cublas,tornado.cudnn,tornado.mlx${tornadovm.nccl.module}</tornadovm.add.modules>
-                <tornadovm.test.module.path>${tornadovm.module.path}</tornadovm.test.module.path>
+                <!-- The test JVM resolves the modules eagerly, so it also gets an SDK's vendored
+                         Graal, where one has it (share/java/graalJars; 8.x SDKs have none, and a
+                         missing module path entry is ignored). -->
+                <tornadovm.test.module.path>${tornadovm.module.path}${path.separator}${env.TORNADOVM_HOME}/share/java/graalJars</tornadovm.test.module.path>
                 <tornadovm.sdk.check.skip>false</tornadovm.sdk.check.skip>
                 <tornadovm.argfile>${env.TORNADOVM_HOME}/tornado-argfile</tornadovm.argfile>
             </properties>

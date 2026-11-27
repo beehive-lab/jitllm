@@ -92,14 +92,19 @@ make test-scripts                    # the Python tooling tests
 Accelerator gates are opt-in and need a device and the pinned fixtures under
 `$JITLLM_TEST_MODELS` or `~/.jitllm/test-models/`. The test JVM starts from
 `target/tornadovm/<accel.backend>.argfile` (Metal on macOS, CUDA elsewhere; `-Daccel.backend=opencl`
-to change it), or with `-Dtornadovm.sdk` from the SDK's `tornado-argfile`:
+to change it — needed on a Linux machine without CUDA, where the CUDA driver fails at startup; this
+choice is not auto-detected), or with `-Dtornadovm.sdk` from the SDK's `tornado-argfile`:
 
 ```bash
 ./mvnw clean verify -Paccel-tests
 ```
 
 IDEs (IntelliJ IDEA, VS Code, Eclipse) import the Maven project as it is: in a default build TornadoVM
-is ordinary `provided` dependencies, so code insight sees what `./mvnw package` compiles against.
+is ordinary `provided` dependencies, so code insight sees what `./mvnw package` compiles against. A
+`-Dtornadovm.sdk` build compiles against the SDK through javac's module path, which IDEs do not read;
+they keep showing the release's API. To work on TornadoVM `develop` APIs in an IDE, install that
+TornadoVM into `~/.m2` (`mvn install` in its tree) and set `-Dtornadovm.version=<its artifact
+version>` in the IDE's Maven settings.
 
 Always `clean` when switching JDKs: a `target/` left by the other line fails with
 `UnsupportedClassVersionError` partway through the suite.
@@ -131,7 +136,9 @@ Which argument file:
   the library path, `CUDA_PATH`/`CUDA_HOME`/`CUDA_ROOT`, `/usr/local/cuda*`, `/usr`), then OpenCL
   where `libOpenCL` loads. A CPU run needs no driver library. `--hip` needs an SDK.
 - Else the SDK at `TORNADOVM_HOME`: a `-Dtornadovm.sdk` build removes `target/tornadovm`, so the
-  launchers follow the build. Neither present is an error that says to run `./mvnw package`.
+  launchers follow the build. When `TORNADOVM_HOME` is set but the staged copy runs, the launchers
+  and `scripts/tornadovm.sh` say so on stderr. Select the SDK with `-Dtornadovm.sdk`; `-P
+  tornadovm-sdk` alone fails the build, as it would leave both profiles active. Neither present is an error that says to run `./mvnw package`.
 
 `-v` prints which, and why, e.g. `TornadoVM 8.2.0-jdk22plus from Maven Central (.../target/tornadovm)
 - using metal (auto-detected: macOS)`. Scripts that start the JVM themselves (`aot-cache.sh`,
