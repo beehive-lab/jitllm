@@ -458,6 +458,13 @@
                                 <include>**/*AccelTest.java</include>
                             </includes>
                             <useModulePath>false</useModulePath>
+                            <!-- TornadoVM comes from the argument file's module path only. A copy
+                                     on the class path as well would bring its service files: the
+                                     library bindings (cuBLAS, cuDNN, MLX) the argument file of
+                                     another backend leaves out would be found and started. -->
+                            <classpathDependencyExcludes combine.self="override">
+                                <classpathDependencyExclude>io.github.beehive-lab:*</classpathDependencyExclude>
+                            </classpathDependencyExcludes>
                             <!-- One JVM per test class. Device memory a closed session frees
                                      is returned to TornadoVM's buffer provider but not to the
                                      driver, and the provider only recycles it under budget
@@ -804,6 +811,22 @@
                                 <configuration>
                                     <name>tornadovm.runtime.path</name>
                                     <value>${tornadovm.runtime.dir}</value>
+                                    <regex>\\</regex>
+                                    <replacement>/</replacement>
+                                    <failIfNoMatch>false</failIfNoMatch>
+                                </configuration>
+                            </execution>
+                            <!-- tornado.home in the argument files: ~/.tornadovm, TornadoVM's
+                                     own default when there is no SDK. -->
+                            <execution>
+                                <id>tornadovm-home-path</id>
+                                <goals>
+                                    <goal>regex-property</goal>
+                                </goals>
+                                <phase>initialize</phase>
+                                <configuration>
+                                    <name>tornadovm.home.path</name>
+                                    <value>${user.home}/.tornadovm</value>
                                     <regex>\\</regex>
                                     <replacement>/</replacement>
                                     <failIfNoMatch>false</failIfNoMatch>

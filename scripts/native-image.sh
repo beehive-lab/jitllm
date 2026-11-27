@@ -17,30 +17,37 @@
 #   scripts/native-image.sh build  [-o <output>]     native image of org.beehive.jitllm.JitllmApp
 #   scripts/native-image.sh trace  [models-dir]       record this backend into tornadovm/reachability-metadata.json
 #
-# Needs TORNADOVM_HOME (a jdk22plus SDK) and GRAALVM_HOME (GraalVM for JDK 25 with native-image),
-# and target/jitllm-*-jdk22plus.jar (./mvnw -DskipTests package on JDK 22+).
+# Needs GRAALVM_HOME (GraalVM for JDK 25 with native-image), target/jitllm-*-jdk22plus.jar
+# (./mvnw -DskipTests package on JDK 22+) and TornadoVM: the copy that build stages from Maven
+# Central in target/tornadovm, for one backend (JITLLM_BACKEND; default Metal on macOS, else CUDA
+# where libcuda is installed, else OpenCL), or with a -Dtornadovm.sdk build the jdk22plus SDK at
+# TORNADOVM_HOME. See scripts/tornadovm.sh.
 #
-# Running the image: it takes the system properties the launcher would pass, plus the library path.
-# Keep TORNADOVM_HOME exported: TornadoVM keeps its CUDA code cache in $TORNADOVM_HOME/var, and with
-# the variable unset it writes ./null/var/cuda-codecache instead (a cold cache in every directory).
-#   ./target/jitllm -Duse.tornadovm=true -Djava.library.path=$TORNADOVM_HOME/lib \
+# Running the image: it takes the system properties the launcher would pass. TornadoVM keeps its
+# kernel caches under tornado.home, else $TORNADOVM_HOME, else ~/.tornadovm.
+#   ./target/jitllm -Duse.tornadovm=true \
 #       -Dtornado.tvm.maxbytecodesize=65536 -Xmx20g -m model.gguf -p "Tell me a joke" --instruct
+# (with an SDK, also -Djava.library.path=$TORNADOVM_HOME/lib)
 set -euo pipefail
 
-: "${TORNADOVM_HOME:?set TORNADOVM_HOME to a TornadoVM jdk22plus SDK}"
 : "${GRAALVM_HOME:?set GRAALVM_HOME to a GraalVM for JDK 25 installation with native-image}"
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
+. "$ROOT/scripts/tornadovm.sh"
+tornadovm_resolve "$ROOT" || exit 2
 MAIN=org.beehive.jitllm.JitllmApp
 # The most recently built jar, not the alphabetically first: target/ may still hold one from an older version.
 JAR=$(ls -t "$ROOT"/target/jitllm-*-jdk22plus.jar 2>/dev/null | grep -v -- '-sources\|-javadoc' | head -1 || true)
 [ -n "$JAR" ] || { echo "no target/jitllm-*-jdk22plus.jar: run ./mvnw -DskipTests package on JDK 22+" >&2; exit 2; }
 SHIM=$ROOT/src/main/resources/META-INF/native-image/io.github.beehive-lab/jitllm/tornadovm/reachability-metadata.json
 
-# The SDK's module set, as its argfile adds it (minus the JDK modules, added below).
-JARS=$TORNADOVM_HOME/share/java/tornado
-MODS=$(sed -n 's/^--add-modules //p' "$TORNADOVM_HOME/tornado-argfile" | tr ',' '\n' | grep '^tornado\.' | paste -sd, -)
-[ -n "$MODS" ] || { echo "cannot read --add-modules from $TORNADOVM_HOME/tornado-argfile" >&2; exit 2; }
+# TornadoVM's module set, as its argfile adds it (minus the JDK modules, added below).
+JARS=$TORNADOVM_MODULE_PATH
+MODS=$(sed -n 's/^--add-modules //p' "$TORNADOVM_ARGFILE" | tr ',' '\n' | grep '^tornado\.' | paste -sd, -)
+[ -n "$MODS" ] || { echo "cannot read --add-modules from $TORNADOVM_ARGFILE" >&2; exit 2; }
+# An SDK's lib directory; TornadoVM from Maven Central needs no native library of its own.
+LIBPATH=()
+[ "$TORNADOVM_SOURCE" = sdk ] && LIBPATH=(-Djava.library.path="$TORNADOVM_HOME/lib")
 OPENS=()
 for m in tornado.runtime tornado.drivers.cuda tornado.drivers.opencl tornado.drivers.metal; do
   [[ ",$MODS," == *",$m,"* ]] && OPENS+=(--add-opens "java.base/java.lang=$m")
@@ -65,7 +72,7 @@ trace() {
     [ -f "$models/$model" ] || { echo "[trace] $label: skipped, no $models/$model" >&2; return; }
     echo "[trace] $label ($model)"
     "$GRAALVM_HOME/bin/java" -agentlib:native-image-agent=config-merge-dir="$dir" "${JVM[@]}" \
-      -Djava.library.path="$TORNADOVM_HOME/lib" -Dtornado.tvm.maxbytecodesize=65536 -Xmx20g "$@" \
+      "${LIBPATH[@]}" -Dtornado.tvm.maxbytecodesize=65536 -Xmx20g "$@" \
       -cp "$JAR" "$MAIN" -m "$models/$model" --temperature 0.0 --seed 1 --ctx-size 512 \
       --max-new-tokens 8 -p "Tell me a joke" --instruct > "$dir.$label.log" 2>&1 \
       || echo "[trace] $label failed (see $dir.$label.log); its metadata is kept" >&2

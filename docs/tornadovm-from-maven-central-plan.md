@@ -123,21 +123,38 @@ conflict cannot recur on 8.x since there is no Graal, but that is a separate dec
 
 ### 2.3 Scripts, CI and tooling
 
-Each currently requires `TORNADOVM_HOME`; switch to the staged argfiles, keeping SDK mode where it
-is the point of the script.
+Scripts and accelerator tests (done in step 4):
 
-- `scripts/aot-cache.sh`, `perf-ab-run.sh`, `perf-gate-run.sh`, `regenerate-goldens.sh`,
-  `benchmark_backends.sh`, `native-image-metal/paired.sh`: use `target/tornadovm/<backend>.argfile`.
-- `scripts/native-image.sh`: reads TornadoVM modules from the SDK; point it at
-  `target/tornadovm/common` + `metal` (same jars). Verify with a native-image build on Metal.
-- `scripts/tornadovm-dev.sh`, `set-tornadovm-release.sh`: keep, scoped to SDK/developer mode.
-- `set_paths` / `set_paths.cmd`: drop `TORNADOVM_HOME/bin` from `PATH`; keep `JITLLM_ROOT`.
-- `src/main/java/.../bench/JitllmBench.java`, `examples/package-info.java`, accel tests
-  (`CancellationAccelTest`, `CancellationContinuationAccelTest`, `golden/TupleInfo`): update the
-  messages/assumptions that mention `TORNADOVM_HOME`.
-- `scripts/tests/test_launcher_flags.py`, `test_ide_setup.py`, `test_tornadovm_dev.py`: add Maven
-  mode cases (backend detection, argfile choice, `--hip` error, missing `target/tornadovm`);
-  delete the ide-setup tests with the script.
+- `scripts/tornadovm.sh`, sourced by the scripts that start the JVM themselves, finds TornadoVM
+  the way the launchers do (staged copy if present, else `TORNADOVM_HOME`) and sets
+  `TORNADOVM_SOURCE`, `TORNADOVM_BACKEND`, `TORNADOVM_ARGFILE`, `TORNADOVM_MODULE_PATH`,
+  `TORNADOVM_VERSION`. `JITLLM_BACKEND` picks the staged backend; by default Metal on macOS, else
+  CUDA when `ldconfig` (or WSL's driver directory) has `libcuda`, else OpenCL.
+- `regenerate-goldens.sh`, `aot-cache.sh`, `native-image.sh`: use it. The goldens' class path
+  excludes `io.github.beehive-lab` (TornadoVM comes from the argfile only); the SDK's
+  `-Djava.library.path=$TORNADOVM_HOME/lib` is passed only in SDK mode.
+- `perf-gate-run.sh`: the tuple's TornadoVM version is the staged artifact version
+  (`8.2.0-jdk22plus`) when the launcher runs the staged copy. Perf history recorded from an SDK
+  names a different version string, so the first Maven-mode run starts a new baseline.
+- `perf-ab-run.sh`: both sides must run the same kind of TornadoVM. If only one side's build
+  stages it (a baseline older than this feature), that side gets `--tornadovm-sdk`; if both do
+  but with different releases, the log says the comparison includes that change.
+- `benchmark_backends.sh`: builds an SDK per backend, so it runs `./jitllm --tornadovm-sdk`.
+- `scripts/tornadovm-dev.sh`, `set-tornadovm-release.sh`: unchanged, SDK/developer tools.
+- `set_paths` / `set_paths.cmd`: no `TORNADOVM_HOME` on `PATH`; they set `JITLLM_ROOT` only.
+- Argfiles set `-Dtornado.home=~/.tornadovm` (TornadoVM's own default without an SDK): 8.2 keeps
+  its kernel caches under `tornado.home`, else `$TORNADOVM_HOME`, so with SDKMAN's variable set a
+  Maven-mode run would otherwise write its caches into the SDK.
+- `-P accel-tests`: TornadoVM jars are excluded from the test class path
+  (`io.github.beehive-lab:*`), so only the argfile's backend is visible. GPU cases are gated on
+  `TupleInfo.tornadoVmStarted()` (TornadoVM on the module path), not on `TORNADOVM_HOME`.
+  `TupleInfo.tornadoVmVersion()` reads the loaded `tornado.runtime` module: the SDK's
+  `etc/tornado.release` when the module comes from that SDK, else the module version without its
+  JDK suffix (`8.2.0-jdk22plus` → `8.2.0`), so goldens compare equal across the two installs.
+- `examples/package-info.java`: run an example with `@target/tornadovm/metal.argfile`.
+
+Still to do:
+
 - CI: `.github/actions/setup-tornadovm` is no longer needed for build and unit tests; keep it
   only for an SDK-mode job. `build-and-run.yml` runs the no-SDK build on JDK 21 and 25 with an
   empty `TORNADOVM_HOME`. `bump-tornadovm-version.yml` now also moves the dev-build version.
@@ -182,7 +199,15 @@ Work on a new branch from `main` (for example `feat/tornadovm-from-central`).
    `TORNADOVM_HOME`, `--tornadovm-sdk`, and a CPU run. Not changed, found on the way: jitllm4j
    never sets `-Dtornado.mlx.async`, so its MLX prefill is slower than `jitllm`'s in both modes
    (64 vs 326 tok/s here); it also still passes `--max-tokens` and `--echo`.
-4. **Scripts and accel-tests**. Gate: `./mvnw verify -Paccel-tests` on Metal without an SDK.
+4. **Scripts and accel-tests** (done). Verified on macOS/Metal: the accelerator tests that can run
+   on the local Qwen3-0.6B Q8_0 (7 classes, 14 GPU tests) give identical per-class results from
+   Maven Central and from the SDK, including one tolerance near-miss in both
+   (`Qwen3MlxPrefillParityAccelTest.q8_0Fp16Copies`, relative L2 0.00210 vs 0.00200; the local
+   file is not the pinned fixture); `TupleInfo` reports `8.2.0` either way; `aot-cache.sh`
+   trains and reuses a cache; `native-image.sh` builds an image that runs on Metal and the CPU,
+   as slow as one built from the SDK (24.9 vs 24.7 tok/s decode, as `docs/native-image.md`
+   documents). Not run: `regenerate-goldens.sh` (needs the pinned fixtures and would rewrite
+   goldens), `perf-gate-run.sh` / `perf-ab-run.sh` and `benchmark_backends.sh` (CUDA machines).
 5. **CI** no-SDK jobs on JDK 21 and 25; one SDK-mode job.
 6. **Docs and skills**, CHANGELOG entry.
 7. **Hardware validation** on Linux NVIDIA (CUDA) and Linux Intel/AMD (OpenCL), both JDK lines:

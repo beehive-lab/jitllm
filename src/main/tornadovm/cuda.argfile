@@ -4,6 +4,10 @@
 # The counterpart of the tornado-argfile of a TornadoVM SDK built with the cuda backend.
 
 --module-path "${tornadovm.runtime.path}/common${path.separator}${tornadovm.runtime.path}/cuda"
+# TornadoVM's home for its kernel caches and settings: its own default without an SDK, set here so
+# that a TORNADOVM_HOME exported for an SDK (SDKMAN does) does not mix this TornadoVM's caches
+# into that SDK's.
+-Dtornado.home="${tornadovm.home.path}"
 -Dtornado.load.api.implementation=uk.ac.manchester.tornado.runtime.tasks.TornadoTaskGraph
 -Dtornado.load.runtime.implementation=uk.ac.manchester.tornado.runtime.TornadoCoreRuntime
 -Dtornado.load.tornado.implementation=uk.ac.manchester.tornado.runtime.common.Tornado

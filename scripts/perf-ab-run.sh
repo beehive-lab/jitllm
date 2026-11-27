@@ -85,10 +85,9 @@ esac
 [ -n "$MACHINE" ] || MACHINE="${PERF_MACHINE:-$(hostname -s)}"
 [ -n "$GPU" ]     || GPU="$(nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | head -1)"
 [ -n "$GPU" ]     || die "could not detect the GPU; pass --gpu"
-if [ -z "$TORNADOVM_VERSION" ]; then
-    [ -n "$TORNADOVM_HOME" ] || die "TORNADOVM_HOME is unset; source setvars.sh or pass --tornadovm-version"
-    TORNADOVM_VERSION="$(basename "$TORNADOVM_HOME" | sed -E 's/^tornadovm-//; s/-full$//')"
-fi
+# TORNADOVM_VERSION, when not given, is settled after both builds: it depends on which TornadoVM
+# they run (see "TornadoVM for both sides" below).
+. "$REPO_ROOT/scripts/tornadovm.sh"
 
 RESULTS_DIR="${RESULTS_DIR:-$REPO_ROOT/perf-results/ab-$(date +%Y%m%d-%H%M%S)}"
 WORKTREE="$RESULTS_DIR/baseline-worktree"
@@ -102,7 +101,6 @@ cleanup() {
 trap cleanup EXIT
 
 BASELINE_SHA="$(git -C "$REPO_ROOT" rev-parse --short "$BASELINE_REF")"
-log "tuple      $MACHINE / $GPU / $MODEL / $QUANT / $BACKEND / $CONFIGURATION / $TORNADOVM_VERSION"
 log "comparing  candidate (working tree) vs baseline $BASELINE_REF ($BASELINE_SHA)"
 log "procedure  $WARMUP warm-up per side, then $PAIRS interleaved pairs, max_tokens=$MAX_TOKENS"
 log "results    $RESULTS_DIR"
@@ -116,6 +114,28 @@ git -C "$REPO_ROOT" worktree add --detach "$WORKTREE" "$BASELINE_REF" > "$RESULT
     || die "could not create the baseline worktree — see $RESULTS_DIR/worktree.log"
 ( cd "$WORKTREE" && mvn -o -q package -DskipTests ) > "$RESULTS_DIR/build-baseline.log" 2>&1 \
     || die "baseline build failed — see $RESULTS_DIR/build-baseline.log"
+
+# TornadoVM for both sides. A build stages TornadoVM from Maven Central in target/tornadovm, and its
+# launcher runs that copy; a baseline older than that runs the SDK at TORNADOVM_HOME. The two sides
+# must run the same kind, or the comparison measures TornadoVM instead of the change: when only one
+# side staged a copy, that side (whose launcher knows the flag) is sent to the SDK too.
+CANDIDATE_TORNADOVM="$(tornadovm_staged_property "$REPO_ROOT/target/tornadovm" tornadovm.artifact.version)"
+BASELINE_TORNADOVM="$(tornadovm_staged_property "$WORKTREE/target/tornadovm" tornadovm.artifact.version)"
+CANDIDATE_SOURCE_FLAG="" BASELINE_SOURCE_FLAG=""
+if [ -n "$CANDIDATE_TORNADOVM" ] && [ -n "$BASELINE_TORNADOVM" ]; then
+    log "TornadoVM  from Maven Central: baseline $BASELINE_TORNADOVM, candidate $CANDIDATE_TORNADOVM"
+    [ "$CANDIDATE_TORNADOVM" = "$BASELINE_TORNADOVM" ] \
+        || log "note       the two sides stage different TornadoVM releases; the comparison includes that change"
+    RUN_TORNADOVM="$CANDIDATE_TORNADOVM"
+else
+    [ -n "$TORNADOVM_HOME" ] || die "only one side stages TornadoVM, so both must run the SDK at TORNADOVM_HOME, which is unset"
+    [ -n "$CANDIDATE_TORNADOVM" ] && CANDIDATE_SOURCE_FLAG="--tornadovm-sdk"
+    [ -n "$BASELINE_TORNADOVM" ] && BASELINE_SOURCE_FLAG="--tornadovm-sdk"
+    log "TornadoVM  the SDK at $TORNADOVM_HOME, on both sides"
+    RUN_TORNADOVM="$(basename "$TORNADOVM_HOME" | sed -E 's/^tornadovm-//; s/-full$//')"
+fi
+[ -n "$TORNADOVM_VERSION" ] || TORNADOVM_VERSION="$RUN_TORNADOVM"
+log "tuple      $MACHINE / $GPU / $MODEL / $QUANT / $BACKEND / $CONFIGURATION / $TORNADOVM_VERSION"
 
 # $1 = repository root to run from (this selects the build), $2 = metrics file,
 # $3 = log file, $4 = seed.
@@ -148,12 +168,13 @@ metrics_props_for() {
 
 run_inference() {
     local root="$1" metrics_file="$2" run_log="$3" seed="$4" side_props="$5"
-    local launcher
+    local launcher source_flag="$CANDIDATE_SOURCE_FLAG"
+    [ "$root" = "$WORKTREE" ] && source_flag="$BASELINE_SOURCE_FLAG"
     launcher="$(launcher_for "$root")" \
         || die "no launcher in $root (looked for jitllm and llama-tornado)"
     JITLLM_ROOT="$root" LLAMA_ROOT="$root" \
     JAVA_TOOL_OPTIONS="$(metrics_props_for "$metrics_file") ${EXTRA_JVM_PROPS:-} $side_props" \
-    "$launcher" --gpu "$BACKEND_FLAG" \
+    "$launcher" --gpu "$BACKEND_FLAG" $source_flag \
         --model "$MODELS_DIR/$MODEL_FILE" \
         --prompt "$PROMPT" \
         --max-tokens "$MAX_TOKENS" \

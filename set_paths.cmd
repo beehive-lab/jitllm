@@ -7,14 +7,15 @@ REM Resolve the absolute path to this script's directory
 set "JITLLM_ROOT=%~dp0"
 set "JITLLM_ROOT=%JITLLM_ROOT:~0,-1%"
 
-REM Add TornadoVM SDK and LLaMA3 bin to PATH
-set "PATH=%TORNADOVM_HOME%;%JITLLM_ROOT%;%PATH%"
+REM Add the jitllm launchers to PATH. TornadoVM needs nothing here: mvnw package stages it from
+REM Maven Central in target\tornadovm; a -Dtornadovm.sdk build uses the SDK at TORNADOVM_HOME instead.
+set "PATH=%JITLLM_ROOT%;%PATH%"
 
 REM Optional: Set JAVA_HOME if needed
 REM set "JAVA_HOME=C:\Path\To\GraalVM"
 REM set "PATH=%JAVA_HOME%\bin;%PATH%"
 
-echo [INFO] Environment configured for LLaMA3 with TornadoVM at: %TORNADO_ROOT%
+echo [INFO] Environment configured for jitllm at: %JITLLM_ROOT%
 
 REM ===== Notes =====
 REM After running this script:

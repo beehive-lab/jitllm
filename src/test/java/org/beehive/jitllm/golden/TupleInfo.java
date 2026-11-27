@@ -30,12 +30,35 @@ public final class TupleInfo {
     private TupleInfo() {}
 
     /**
-     * The installed SDK's version. {@code Package.getImplementationVersion()} is null when
-     * TornadoVM is loaded from the module path, so the authoritative source is {@code
-     * $TORNADOVM_HOME/etc/tornado.release}, which is what {@code tornado --version} reads.
+     * Whether this JVM was started with TornadoVM on the module path, as -Paccel-tests does from a
+     * TornadoVM argument file (target/tornadovm's, or an SDK's tornado-argfile): every such file
+     * sets the runtime implementation TornadoVM loads. GPU cases need it; TORNADOVM_HOME is no
+     * longer a sign of it, since TornadoVM now comes from Maven Central by default.
+     */
+    public static boolean tornadoVmStarted() {
+        return System.getProperty("tornado.load.runtime.implementation") != null
+                && ModuleLayer.boot().findModule("tornado.runtime").isPresent();
+    }
+
+    /**
+     * The version of the TornadoVM this JVM runs. {@code Package.getImplementationVersion()} is
+     * null when TornadoVM is loaded from the module path. An SDK's authoritative source is {@code
+     * $TORNADOVM_HOME/etc/tornado.release}, which is what {@code tornado --version} reads; it is
+     * used when the loaded tornado.runtime module comes from that SDK. Otherwise (TornadoVM from
+     * Maven Central) it is the module's version without its JDK-line suffix, {@code
+     * 8.2.0-jdk22plus} recorded as {@code 8.2.0}, the form an SDK's release file uses, so the
+     * same release compares equal whichever way it was installed.
      */
     public static String tornadoVmVersion() {
         String home = System.getenv("TORNADOVM_HOME");
+        java.util.Optional<Module> runtime = ModuleLayer.boot().findModule("tornado.runtime");
+        if (runtime.isPresent() && !loadedFrom(runtime.get(), home)) {
+            java.util.Optional<String> version =
+                    runtime.get().getDescriptor().rawVersion().filter(v -> !v.isBlank());
+            if (version.isPresent()) {
+                return version.get().replaceFirst("-jdk(21|22plus)(?=$|-)", "");
+            }
+        }
         if (home != null && !home.isBlank()) {
             java.nio.file.Path release = java.nio.file.Paths.get(home, "etc", "tornado.release");
             if (java.nio.file.Files.isRegularFile(release)) {
@@ -56,6 +79,28 @@ public final class TupleInfo {
             return v;
         }
         return System.getProperty("tornado.version", "unknown");
+    }
+
+    /** Whether module was loaded from a jar under the SDK at home (symlinks resolved). */
+    private static boolean loadedFrom(Module module, String home) {
+        if (home == null || home.isBlank() || module.getLayer() == null) {
+            return false;
+        }
+        return module.getLayer()
+                .configuration()
+                .findModule(module.getName())
+                .flatMap(resolved -> resolved.reference().location())
+                .map(
+                        location -> {
+                            try {
+                                java.nio.file.Path jar =
+                                        java.nio.file.Path.of(location).toRealPath();
+                                return jar.startsWith(java.nio.file.Path.of(home).toRealPath());
+                            } catch (java.io.IOException | RuntimeException e) {
+                                return false;
+                            }
+                        })
+                .orElse(false);
     }
 
     public static TornadoDevice defaultDevice() {
