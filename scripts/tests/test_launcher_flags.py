@@ -116,6 +116,7 @@ class VerbosityOptions(unittest.TestCase):
             open(os.path.join(sdk, "target", "jitllm-1.0.0-jdk21.jar"), "w").close()
             runner = launcher.LlamaRunner.__new__(launcher.LlamaRunner)
             runner.tornado_sdk = sdk
+            runner.tornadovm_source = launcher.SOURCE_SDK
             runner.java_home, runner.llama_root = "/stub/java", sdk
             args.installed_backends, args.backend = [launcher.Backend.CUDA], launcher.Backend.CUDA
             cmd = runner._build_base_command(args)
@@ -130,6 +131,7 @@ class VerbosityOptions(unittest.TestCase):
             open(os.path.join(sdk, "target", "jitllm-1.0.0-jdk21.jar"), "w").close()
             runner = launcher.LlamaRunner.__new__(launcher.LlamaRunner)
             runner.tornado_sdk = sdk
+            runner.tornadovm_source = launcher.SOURCE_SDK
             runner.java_home, runner.llama_root = "/stub/java", sdk
             args.installed_backends, args.backend = [launcher.Backend.CUDA], launcher.Backend.CUDA
             return runner._build_base_command(args)
@@ -146,6 +148,7 @@ class VerbosityOptions(unittest.TestCase):
                     f.write("version=%s\n" % release)
             runner = launcher.LlamaRunner.__new__(launcher.LlamaRunner)
             runner.tornado_sdk = sdk
+            runner.tornadovm_source = launcher.SOURCE_SDK
             runner.java_home, runner.llama_root = "/stub/java", sdk
             args.installed_backends, args.backend = [launcher.Backend.METAL], launcher.Backend.METAL
             saved = os.environ.pop("JAVA_TOOL_OPTIONS", None)
@@ -178,6 +181,7 @@ class VerbosityOptions(unittest.TestCase):
                 f.write("tornado.backends=%s\n" % backends_line)
             runner = launcher.LlamaRunner.__new__(launcher.LlamaRunner)
             runner.tornado_sdk = sdk
+            runner.tornadovm_source = launcher.SOURCE_SDK
             return runner.detect_installed_backends()
 
     def test_hip_sdk_is_detected_and_ranked(self):
@@ -193,6 +197,7 @@ class VerbosityOptions(unittest.TestCase):
             open(os.path.join(sdk, "target", "jitllm-1.0.0-jdk21.jar"), "w").close()
             runner = launcher.LlamaRunner.__new__(launcher.LlamaRunner)
             runner.tornado_sdk = sdk
+            runner.tornadovm_source = launcher.SOURCE_SDK
             runner.java_home, runner.llama_root = "/stub/java", sdk
             args.installed_backends, args.backend = both, launcher.Backend.HIP
             cmd = runner._build_base_command(args)

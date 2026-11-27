@@ -154,8 +154,13 @@ class ReleaseVersionSetter(unittest.TestCase):
 
 
 class PomCoordinateSelection(unittest.TestCase):
-    """The POM's own structure: development builds compile against TORNADOVM_HOME's SDK, the
-    JDK profiles select the artifact and TornadoVM lines, release depends on a published release."""
+    """The POM's own structure: builds take TornadoVM from Maven Central unless -Dtornadovm.sdk
+    asks for the SDK at TORNADOVM_HOME, the JDK profiles select the artifact and TornadoVM lines,
+    and a release depends on a published release."""
+
+    CENTRAL_DEPS = ["tornado-api", "tornado-cublas", "tornado-cudnn", "tornado-drivers-common",
+                    "tornado-drivers-cuda", "tornado-drivers-metal", "tornado-drivers-opencl",
+                    "tornado-mlx", "tornado-runtime"]
 
     def setUp(self):
         self.tree = ET.parse(REPO_ROOT / "pom.xml")
@@ -167,23 +172,67 @@ class PomCoordinateSelection(unittest.TestCase):
                 return p
         raise AssertionError(pid)
 
+    def _profile_ids(self):
+        return [p.find("m:id", self.ns).text for p in self.tree.getroot().findall("m:profiles/m:profile", self.ns)]
+
     def _prop(self, parent, name):
         e = parent.find(f"m:properties/m:{name}", self.ns)
         return None if e is None else (e.text or "")
+
+    def _activation_property(self, profile):
+        e = profile.find("m:activation/m:property/m:name", self.ns)
+        return None if e is None else e.text
 
     def _tornado_deps(self, parent):
         return [d for d in parent.findall("m:dependencies/m:dependency", self.ns)
                 if d.find("m:artifactId", self.ns).text.startswith("tornado-")]
 
-    def test_development_build_uses_the_sdk_and_no_version(self):
+    def test_maven_central_is_the_default_and_the_sdk_is_opt_in(self):
         root = self.tree.getroot()
-        self.assertEqual(self._tornado_deps(root), [], "development builds take TornadoVM from the SDK, not from Maven")
+        self.assertEqual(self._tornado_deps(root), [], "TornadoVM is declared by the source profiles only")
+        central, sdk = self._profile("tornadovm-central"), self._profile("tornadovm-sdk")
+        # Property activation, not activeByDefault: -Pnccl or -Paccel-tests must not switch it off.
+        self.assertEqual(self._activation_property(central), "!tornadovm.sdk")
+        self.assertEqual(self._activation_property(sdk), "tornadovm.sdk")
+        self.assertIsNone(central.find("m:activation/m:activeByDefault", self.ns))
+        self.assertEqual(self._prop(central, "tornadovm.source"), "central")
+        self.assertEqual(self._prop(sdk, "tornadovm.source"), "sdk")
+        # Without the SDK, nothing is on javac's module path and the SDK check is off.
+        self.assertEqual(self._prop(root, "tornadovm.add.modules"), "")
+        self.assertEqual(self._prop(root, "tornadovm.sdk.check.skip"), "true")
+        self.assertEqual(self._prop(sdk, "tornadovm.sdk.check.skip"), "false")
+        self.assertEqual(self._prop(sdk, "tornadovm.module.path"), "${tornadovm.sdk.modules}")
         self.assertEqual(self._prop(root, "tornadovm.sdk.modules"), "${env.TORNADOVM_HOME}/share/java/tornado")
         for gone in ("tornadovm.base.version", "tornadovm.dev.qualifier"):
             self.assertIsNone(self._prop(root, gone), gone)
         text = (REPO_ROOT / "pom.xml").read_text()
         self.assertIn("<arg>--module-path=${tornadovm.module.path}</arg>", text)
         self.assertIn("require-tornadovm-sdk", text)
+        self.assertNotIn("ide", self._profile_ids())
+
+    def test_central_profile_depends_on_the_published_release_and_stages_it(self):
+        central = self._profile("tornadovm-central")
+        self.assertEqual(self._prop(self.tree.getroot(), "tornadovm.version"), "${tornadovm.release.version}${tornadovm.jdk.suffix}")
+        deps = self._tornado_deps(central)
+        self.assertEqual(sorted(d.find("m:artifactId", self.ns).text for d in deps), self.CENTRAL_DEPS)
+        for d in deps:
+            self.assertEqual(d.find("m:version", self.ns).text, "${tornadovm.version}")
+            self.assertEqual(d.find("m:scope", self.ns).text, "provided")
+        text = ET.tostring(central, encoding="unicode")
+        for execution in ("stage-tornadovm-common", "stage-tornadovm-metal", "stage-tornadovm-cuda",
+                          "stage-tornadovm-opencl", "stage-tornadovm-argfiles"):
+            self.assertIn(execution, text)
+        for backend in ("metal", "cuda", "opencl"):
+            self.assertTrue((REPO_ROOT / "src" / "main" / "tornadovm" / f"{backend}.argfile").is_file(), backend)
+
+    def test_release_profile_refuses_the_sdk(self):
+        rel = self._profile("release")
+        self.assertEqual(self._tornado_deps(rel), [], "a release uses tornadovm-central's dependencies")
+        text = ET.tostring(rel, encoding="unicode")
+        self.assertIn("enforce-release-tornadovm", text)
+        self.assertIn("tornadovm.source", text)
+        self.assertIn("tornadovm.release.version", text)
+        self.assertIn("-jdk(21|22plus)", text)
 
     def test_jdk_profiles_select_the_lines(self):
         for pid, suffix, floor in (("jdk21", "-jdk21", "21"), ("jdk22plus", "-jdk22plus", "22")):
@@ -191,31 +240,10 @@ class PomCoordinateSelection(unittest.TestCase):
             self.assertEqual(self._prop(prof, "jdk.version.suffix"), suffix)
             self.assertEqual(self._prop(prof, "tornadovm.jdk.suffix"), suffix)
             self.assertEqual(self._prop(prof, "tornadovm.sdk.jdk.floor"), floor)
+        # TornadoVM's JDK 21 line is preview class files: its argument files enable them.
+        self.assertEqual(self._prop(self._profile("jdk21"), "tornadovm.preview.flag"), "--enable-preview")
         # Either unset or a published release (the bump workflow sets it): never a -dev version.
         self.assertRegex(self._prop(self.tree.getroot(), "tornadovm.release.version"), r"^(\d+\.\d+\.\d+)?$")
-
-    def test_release_profile_depends_on_the_published_release(self):
-        rel = self._profile("release")
-        self.assertEqual(self._prop(self.tree.getroot(), "tornadovm.version"), "${tornadovm.release.version}${tornadovm.jdk.suffix}")
-        self.assertEqual(self._prop(rel, "tornadovm.add.modules"), "")
-        self.assertEqual(self._prop(rel, "tornadovm.sdk.check.skip"), "true")
-        deps = self._tornado_deps(rel)
-        self.assertEqual(sorted(d.find("m:artifactId", self.ns).text for d in deps),
-                         ["tornado-api", "tornado-cublas", "tornado-cudnn", "tornado-mlx", "tornado-runtime"])
-        for d in deps:
-            self.assertEqual(d.find("m:version", self.ns).text, "${tornadovm.version}")
-            self.assertEqual(d.find("m:scope", self.ns).text, "provided")
-        text = ET.tostring(rel, encoding="unicode")
-        self.assertIn("enforce-release-tornadovm", text)
-        self.assertIn("tornadovm.release.version", text)
-        self.assertIn("-jdk(21|22plus)", text)
-
-    def test_ide_profile_points_at_the_sdk_jars(self):
-        ide = self._profile("ide")
-        self.assertEqual(self._prop(ide, "tornadovm.add.modules"), "")
-        for d in self._tornado_deps(ide):
-            self.assertEqual(d.find("m:scope", self.ns).text, "system")
-            self.assertTrue(d.find("m:systemPath", self.ns).text.startswith("${tornadovm.sdk.modules}/"))
 
     def test_no_snapshot_or_range_coordinates(self):
         text = (REPO_ROOT / "pom.xml").read_text()

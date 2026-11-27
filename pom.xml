@@ -899,8 +899,9 @@
         <!-- ─── TornadoVM SDK (-Dtornadovm.sdk) ─────────────────────────────────
                  Compiles against the SDK at TORNADOVM_HOME instead of Maven Central: its modules
                  on javac's and the unit tests' module path, checked by require-tornadovm-sdk, and
-                 -Paccel-tests starts from its tornado-argfile. Nothing is staged in
-                 target/tornadovm; the launchers use the SDK when told to.
+                 -Paccel-tests starts from its tornado-argfile. It removes target/tornadovm, left
+                 by an earlier default build: the launchers start from it whenever it exists,
+                 and an SDK build must not then run on another TornadoVM.
             ─────────────────────────────────────────────────────────────────────── -->
         <profile>
             <id>tornadovm-sdk</id>
@@ -917,6 +918,32 @@
                 <tornadovm.sdk.check.skip>false</tornadovm.sdk.check.skip>
                 <tornadovm.argfile>${env.TORNADOVM_HOME}/tornado-argfile</tornadovm.argfile>
             </properties>
+            <build>
+                <plugins>
+                    <plugin>
+                        <groupId>org.apache.maven.plugins</groupId>
+                        <artifactId>maven-clean-plugin</artifactId>
+                        <version>3.4.0</version>
+                        <executions>
+                            <execution>
+                                <id>remove-staged-tornadovm</id>
+                                <goals>
+                                    <goal>clean</goal>
+                                </goals>
+                                <phase>initialize</phase>
+                                <configuration>
+                                    <excludeDefaultDirectories>true</excludeDefaultDirectories>
+                                    <filesets>
+                                        <fileset>
+                                            <directory>${tornadovm.runtime.dir}</directory>
+                                        </fileset>
+                                    </filesets>
+                                </configuration>
+                            </execution>
+                        </executions>
+                    </plugin>
+                </plugins>
+            </build>
         </profile>
 
         <!-- The accelerator tests' default backend on macOS. -->

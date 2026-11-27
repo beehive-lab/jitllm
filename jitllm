@@ -3,11 +3,21 @@
 jitllm: GPU-accelerated Java LLM runner with TornadoVM
 Run LLM models using OpenCL, CUDA, HIP, or Metal backends.
 
-The backend is auto-detected from the installed TornadoVM SDK
-(TORNADOVM_HOME/etc/tornado.backend) - no need to select it manually.
+TornadoVM comes from one of two places:
+
+- target/tornadovm, which `./mvnw package` stages from Maven Central (the default build):
+  no TornadoVM SDK and no TORNADOVM_HOME. The backend is Metal on macOS; elsewhere CUDA when
+  the NVIDIA driver library (libcuda) is installed, otherwise OpenCL (libOpenCL).
+- A TornadoVM SDK at TORNADOVM_HOME, for a build made with -Dtornadovm.sdk (which stages
+  nothing) or when --tornadovm-sdk asks for it. The backend comes from the SDK
+  (TORNADOVM_HOME/etc/tornado.backend).
+
+--metal/--cuda/--opencl/--hip choose the backend explicitly.
 """
 
 import argparse
+import ctypes
+import ctypes.util
 import shlex
 import shutil
 import textwrap
@@ -61,28 +71,155 @@ BACKEND_PRIORITY: List[Backend] = [Backend.CUDA, Backend.HIP, Backend.OPENCL, Ba
 # release after 7.3.1, which also waits for MLX work before host reads and writes.
 MLX_ASYNC_MIN_TORNADOVM = (7, 3, 2)
 
+# Where to find TornadoVM: the copy the build staged from Maven Central, or an SDK.
+SOURCE_CENTRAL = "central"
+SOURCE_SDK = "sdk"
+
+# The vendor driver library each staged driver binds to, by the names TornadoVM itself tries
+# (CUDADriverAPI, OpenCLAPI). Metal needs none beyond macOS. A driver whose library is absent
+# fails as soon as TornadoVM starts it, so a backend is only picked if its library is present.
+VENDOR_LIBRARIES: Dict[Backend, Tuple[str, ...]] = {
+    Backend.CUDA: ("cuda", "nvcuda", "libcuda.so.1", "libcuda.so"),
+    Backend.OPENCL: ("OpenCL", "libOpenCL.so.1", "libOpenCL.so"),
+}
+
+
+def vendor_library_present(backend: Backend) -> bool:
+    """Whether the vendor library that backend's TornadoVM driver loads can be found."""
+    for name in VENDOR_LIBRARIES.get(backend, ()):
+        if "." not in name:
+            if ctypes.util.find_library(name):
+                return True
+            continue
+        try:
+            ctypes.CDLL(name)
+            return True
+        except OSError:
+            pass
+    return False
+
 
 class LlamaRunner:
     """Main class for managing LLM execution with GPU acceleration."""
 
     def __init__(self):
         self.java_home = os.environ.get("JAVA_HOME")
-        self.tornado_sdk = os.environ.get("TORNADOVM_HOME")
+        self.tornado_sdk = os.environ.get("TORNADOVM_HOME") or None
         self.llama_root = os.environ.get("JITLLM_ROOT")
+        self.tornadovm_source = SOURCE_CENTRAL
 
-        if not all([self.java_home, self.tornado_sdk, self.llama_root]):
+        if not all([self.java_home, self.llama_root]):
             print("Error: Required environment variables not set")
-            print("Please ensure JAVA_HOME, TORNADOVM_HOME, and JITLLM_ROOT are defined")
+            print("Please ensure JAVA_HOME and JITLLM_ROOT are defined")
             print("Note: check set_paths in root dir -> source set_paths")
             sys.exit(1)
+
+    @property
+    def staged_tornadovm(self) -> Path:
+        """Where `./mvnw package` stages TornadoVM from Maven Central (pom.xml, tornadovm-central)."""
+        return Path(self.llama_root) / "target" / "tornadovm"
+
+    def select_tornadovm_source(self, force_sdk: bool) -> str:
+        """Pick where TornadoVM comes from, and remember it.
+
+        The build decides: a default build stages target/tornadovm, a -Dtornadovm.sdk build
+        removes it, so whichever exists matches the jar. --tornadovm-sdk overrides that.
+        """
+        if force_sdk:
+            if not self.tornado_sdk:
+                print("Error: --tornadovm-sdk needs TORNADOVM_HOME to point at a TornadoVM SDK")
+                sys.exit(1)
+            self.tornadovm_source = SOURCE_SDK
+        elif (self.staged_tornadovm / "tornadovm.properties").is_file():
+            self.tornadovm_source = SOURCE_CENTRAL
+        elif self.tornado_sdk:
+            self.tornadovm_source = SOURCE_SDK
+        else:
+            print(
+                f"Error: no TornadoVM to run with: {self.staged_tornadovm} does not exist.\n"
+                f"Build jitllm with './mvnw package', which stages TornadoVM from Maven Central "
+                f"there, or set TORNADOVM_HOME to a TornadoVM SDK."
+            )
+            sys.exit(1)
+        return self.tornadovm_source
+
+    def describe_tornadovm(self) -> str:
+        """One line naming the TornadoVM this run uses, for verbose output."""
+        if self.tornadovm_source == SOURCE_SDK:
+            return f"TornadoVM SDK at {self.tornado_sdk}"
+        version = self._staged_properties().get("tornadovm.artifact.version", "unknown version")
+        return f"TornadoVM {version} from Maven Central ({self.staged_tornadovm})"
+
+    def _staged_properties(self) -> Dict[str, str]:
+        """target/tornadovm/tornadovm.properties, written by the build."""
+        props: Dict[str, str] = {}
+        try:
+            for line in (self.staged_tornadovm / "tornadovm.properties").read_text().splitlines():
+                line = line.strip()
+                if line and not line.startswith("#") and "=" in line:
+                    key, value = line.split("=", 1)
+                    props[key.strip()] = value.strip()
+        except OSError:
+            pass
+        return props
+
+    def staged_backends(self) -> List[Backend]:
+        """The backends the build staged an argument file for."""
+        names = self._staged_properties().get("tornadovm.backends", "")
+        staged = [Backend(n.strip()) for n in names.split(",") if n.strip() in {b.value for b in Backend}]
+        return [b for b in staged if (self.staged_tornadovm / f"{b.value}.argfile").is_file()]
+
+    @staticmethod
+    def detect_machine_backends(system: Optional[str] = None, library_present=vendor_library_present) -> List[Backend]:
+        """The backends this machine can run, in order of preference.
+
+        Metal on macOS: Apple's OpenCL is deprecated and its kernels have no verified FP16
+        key/value path, and the CUDA driver has no library to load there. Elsewhere CUDA where
+        the NVIDIA driver library is installed, then OpenCL.
+        """
+        if (system or platform.system()) == "Darwin":
+            return [Backend.METAL]
+        return [b for b in (Backend.CUDA, Backend.OPENCL) if library_present(b)]
+
+    def select_staged_backend(self, override: Optional[Backend], use_gpu: bool,
+                              machine: Optional[List[Backend]] = None) -> Tuple[Backend, str]:
+        """Pick one staged backend and say why. One only: TornadoVM starts every driver on its
+        module path, so the argument file of the chosen backend names that driver alone."""
+        staged = self.staged_backends()
+        if override is not None:
+            if override == Backend.HIP:
+                print("Error: --hip needs a TornadoVM SDK: TornadoVM publishes no HIP driver on Maven "
+                      "Central.\n  Set TORNADOVM_HOME to an SDK built with HIP and run with "
+                      "--tornadovm-sdk.")
+                sys.exit(1)
+            if override not in staged:
+                print(f"Error: --{override.value} requested, but {self.staged_tornadovm} has no "
+                      f"{override.value}.argfile; rebuild with './mvnw package'.")
+                sys.exit(1)
+            return override, f"requested via --{override.value}"
+        machine = self.detect_machine_backends() if machine is None else machine
+        for backend in machine:
+            if backend in staged:
+                reason = "macOS" if backend == Backend.METAL else f"{backend.value} driver library found"
+                return backend, f"auto-detected: {reason}"
+        if not use_gpu:
+            # A CPU run never starts a TornadoVM driver, so any backend's argument file will do.
+            fallback = next((b for b in (Backend.OPENCL, Backend.CUDA, Backend.METAL) if b in staged), None)
+            if fallback is not None:
+                return fallback, "CPU run; no GPU driver library found"
+        print("Error: found no GPU driver library for TornadoVM: neither CUDA (libcuda) nor OpenCL "
+              "(libOpenCL).\n  Install your GPU vendor's driver, choose a backend with --cuda or "
+              "--opencl, or run without --gpu on the CPU.")
+        sys.exit(1)
 
     def _validate_paths(self):
         """Validate that required paths exist."""
         paths_to_check = {
             "JAVA_HOME": self.java_home,
-            "TORNADOVM_HOME": self.tornado_sdk,
             "JITLLM_ROOT": self.llama_root,
         }
+        if self.tornadovm_source == SOURCE_SDK:
+            paths_to_check["TORNADOVM_HOME"] = self.tornado_sdk
 
         for name, path in paths_to_check.items():
             if not Path(path).exists():
@@ -129,27 +266,39 @@ class LlamaRunner:
         return installed[0]
 
     def tornadovm_version(self) -> Optional[Tuple[int, int, int]]:
-        """The SDK's version from etc/tornado.release (e.g. 7.3.1 or 7.3.2-jdk22plus-dev), or None."""
-        release = Path(self.tornado_sdk) / "etc" / "tornado.release"
-        try:
-            for line in release.read_text().splitlines():
-                if line.startswith("version="):
-                    m = re.match(r"(\d+)\.(\d+)\.(\d+)", line.split("=", 1)[1].strip())
-                    if m:
-                        return tuple(int(x) for x in m.groups())
-        except OSError:
-            pass
-        return None
+        """TornadoVM's version (e.g. 8.2.0, or an SDK's 7.3.2-jdk22plus-dev), or None.
 
-    def _tornado_argfile(self) -> str:
-        """The SDK's own JVM argument file, which is the source of truth for how to start it.
+        From target/tornadovm/tornadovm.properties, or the SDK's etc/tornado.release."""
+        if self.tornadovm_source == SOURCE_CENTRAL:
+            text = self._staged_properties().get("tornadovm.version", "")
+        else:
+            text = ""
+            try:
+                for line in (Path(self.tornado_sdk) / "etc" / "tornado.release").read_text().splitlines():
+                    if line.startswith("version="):
+                        text = line.split("=", 1)[1].strip()
+                        break
+            except OSError:
+                pass
+        m = re.match(r"(\d+)\.(\d+)\.(\d+)", text)
+        return tuple(int(x) for x in m.groups()) if m else None
 
-        It carries the module path, the Graal/JVMCI arrangement, the per-backend export lists
-        and the preview flag -- all of which differ by TornadoVM version, JDK and installed
-        backends. Reproducing them here is how a launcher silently starts the wrong thing on a
-        JDK it was not written for. The SDK writes it at build time, and the `tornado` launcher
-        refreshes it from the template on every invocation.
+    def _tornado_argfile(self, backend: Optional[Backend] = None) -> str:
+        """The JVM argument file that starts TornadoVM: the source of truth for how to start it.
+
+        It carries the module path, the per-backend export lists and the preview flag -- all of
+        which differ by TornadoVM version, JDK and backends. Reproducing them here is how a
+        launcher silently starts the wrong thing on a JDK it was not written for. The build
+        writes target/tornadovm/<backend>.argfile from Maven Central's TornadoVM; an SDK writes
+        its tornado-argfile at build time, and its `tornado` launcher refreshes it from the
+        template on every invocation.
         """
+        if self.tornadovm_source == SOURCE_CENTRAL:
+            argfile = str(self.staged_tornadovm / f"{backend.value}.argfile")
+            if not os.path.isfile(argfile):
+                print(f"Error: {argfile} not found. Rebuild with './mvnw package'.", file=sys.stderr)
+                sys.exit(1)
+            return argfile
         argfile = os.path.join(self.tornado_sdk, "tornado-argfile")
         if not os.path.isfile(argfile):
             print(
@@ -165,7 +314,7 @@ class LlamaRunner:
         """Build the base Java command with JVM options."""
         cmd = [
             f"{self.java_home}/bin/java",
-            f"@{self._tornado_argfile()}",
+            f"@{self._tornado_argfile(args.backend)}",
             f"-Xms{args.heap_min}",
             f"-Xmx{args.heap_max}",
             # Not supplied by the argfile: the Vector API is what FloatTensor's static
@@ -747,8 +896,9 @@ def create_parser(command=None) -> argparse.ArgumentParser:
     for flag, backend, name in (("--opencl", Backend.OPENCL, "OpenCL"), ("--cuda", Backend.CUDA, "CUDA"),
                                 ("--hip", Backend.HIP, "HIP"), ("--metal", Backend.METAL, "Metal")):
         hw_group.add_argument(flag, dest="backend_override", action="store_const", const=backend,
-                              help=f"Use the {name} backend when the TornadoVM SDK has more than one "
-                                   "(default: auto-detected)")
+                              help=f"Use the {name} backend (default: auto-detected)")
+    hw_group.add_argument("--tornadovm-sdk", dest="tornadovm_sdk", action="store_true",
+                          help="Use the TornadoVM SDK at TORNADOVM_HOME, not target/tornadovm")
     hw_group.add_argument("--gpu-memory", default="14GB", metavar="SIZE",
                           help="Device memory TornadoVM may allocate")
     hw_group.add_argument("--devices", default=None, metavar="LIST",
@@ -914,8 +1064,18 @@ def main():
 
     validate_backend_selection(args)
 
-    # Create the LLaMA runner and auto-detect the TornadoVM backend(s)
+    # Create the LLaMA runner, find TornadoVM and pick the backend
     runner = LlamaRunner()
+    if runner.select_tornadovm_source(args.tornadovm_sdk) == SOURCE_CENTRAL:
+        # One backend per JVM, so there is nothing to rank against.
+        args.backend, reason = runner.select_staged_backend(args.backend_override, args.use_gpu)
+        args.installed_backends = [args.backend]
+        if args.verbose:
+            # stderr, not stdout: --bench writes a machine-readable document there, and a
+            # trailing human-readable line makes the JSON unparseable.
+            print(f"{runner.describe_tornadovm()} - using {args.backend.value} ({reason})", file=sys.stderr)
+        return runner.run(args)
+
     installed_backends = runner.detect_installed_backends()
     args.installed_backends = installed_backends
 

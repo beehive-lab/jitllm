@@ -71,7 +71,9 @@ default off).
   properties, add-opens, `--enable-native-access=tornado.runtime`, `--add-modules`, and
   `--enable-preview` on the jdk21 line.
 - **`tornadovm-sdk`** (`-Dtornadovm.sdk`): today's behaviour — the SDK's modules on javac's and the
-  unit tests' module path, the `require-tornadovm-sdk` enforcer checks, nothing staged. Explicit
+  unit tests' module path, the `require-tornadovm-sdk` enforcer checks, nothing staged; it also
+  removes a `target/tornadovm` left by an earlier default build, so the launchers follow the
+  build (2.2). Explicit
   opt-in, not triggered by `TORNADOVM_HOME`, so a build that sets nothing is reproducible
   (SDKMAN exports `TORNADOVM_HOME` for everyone who ever installed it).
 - `release`: its dependency copy is gone (it uses `tornadovm-central`'s); its enforcer also
@@ -87,25 +89,33 @@ default off).
   `./mvnw package -Dtornadovm.release.version=<dev version>` resolves it from `~/.m2`. Only
   `-P release` keeps the X.Y.Z guard.
 
-### 2.2 Launchers (`jitllm`, `jitllm4j`)
+### 2.2 Launchers (`jitllm` done in step 2; `jitllm4j` next)
 
 Both launchers change the same way; keep their behavior identical.
 
-1. Pick the TornadoVM source:
-   - SDK mode if the user asks: `--tornadovm-home PATH`, or `JITLLM_TORNADOVM=sdk` with
-     `TORNADOVM_HOME`. Unchanged behavior: SDK argfile + `etc/tornado.backend`.
-   - Otherwise, Maven mode: `target/tornadovm/`. If it is missing, say to run `./mvnw package`.
-2. Pick the backend in Maven mode (no `etc/tornado.backend` to read):
-   - `--metal` / `--cuda` / `--opencl` if given (the flags already exist; today they only rank
-     installed backends).
-   - Else: macOS → metal; Linux/Windows → cuda when `libcuda` loads (`ctypes.util.find_library`
-     / NVML probe), else opencl when `libOpenCL` loads; else a clear error.
-   - `--hip` in Maven mode: error explaining that HIP has no Central driver and needs an SDK.
-3. Start Java with `@target/tornadovm/<backend>.argfile` in place of the SDK argfile. Only one
-   driver is loaded, so the `tornado.*.priority` ranking is not needed in Maven mode.
-4. `tornadovm_version()` (used to gate `-Dtornado.mlx.async`) reads
-   `target/tornadovm/tornadovm.properties` in Maven mode.
-5. `--show-command` prints which mode and backend were chosen and why.
+1. **Where TornadoVM comes from follows the build.** A default build stages
+   `target/tornadovm`; a `-Dtornadovm.sdk` build removes it (maven-clean-plugin in the
+   `tornadovm-sdk` profile). So:
+   - `--tornadovm-sdk` → the SDK at `TORNADOVM_HOME` (error if unset);
+   - else `target/tornadovm/tornadovm.properties` exists → Maven Central mode, even when
+     `TORNADOVM_HOME` is set (SDKMAN sets it for everyone);
+   - else `TORNADOVM_HOME` set → SDK mode, unchanged behaviour;
+   - else an error that says to run `./mvnw package` or set `TORNADOVM_HOME`.
+   `TORNADOVM_HOME` is no longer required; `JAVA_HOME` and `JITLLM_ROOT` still are.
+2. **Backend in Maven mode** (no `etc/tornado.backend` to read):
+   - `--metal` / `--cuda` / `--opencl` if given, provided the build staged it;
+   - else macOS → metal; elsewhere cuda when `libcuda` can be found (`ctypes.util.find_library`
+     or loading `libcuda.so.1`), then opencl when `libOpenCL` can, the same names TornadoVM's
+     drivers load;
+   - a `--gpu` run with neither library → error naming the fix; a CPU run picks any staged
+     argfile, since the CPU path never starts a TornadoVM driver (verified: CPU run with
+     `cuda.argfile` on a Mac);
+   - `--hip` → error: no HIP driver on Maven Central, use an SDK with `--tornadovm-sdk`.
+3. The JVM starts with `@target/tornadovm/<backend>.argfile`. One driver per JVM, so the
+   `tornado.*.priority` ranking is skipped in Maven mode.
+4. `tornadovm_version()` (gates `-Dtornado.mlx.async`) reads `tornadovm.properties`.
+5. `-v` prints the source and why the backend was picked, e.g. `TornadoVM 8.2.0-jdk22plus from
+   Maven Central (.../target/tornadovm) - using metal (auto-detected: macOS)`.
 
 Classpath vs module path: the launchers keep the module path (what the SDK does and what was
 validated). The class-path route the desktop app uses also works; issue #176's Graal loader
@@ -160,8 +170,11 @@ Work on a new branch from `main` (for example `feat/tornadovm-from-central`).
    0 failures, same as `-Dtornadovm.sdk`); Qwen3-0.6B runs from `metal.argfile` on both JDKs
    (157 and 164 tok/s decode); the enforcer guards and `-P nccl` work in both modes;
    `-P accel-tests` starts from the argfile (its tests skip here: no model fixtures).
-2. **`jitllm` launcher** + Python tests. Gate: Metal smoke run with `TORNADOVM_HOME` unset;
-   `--show-command` output in both modes; tests pass.
+2. **`jitllm` launcher** + Python tests (done). Verified on macOS/Metal: Maven mode with and
+   without `TORNADOVM_HOME` set (160-166 tok/s decode), `--tornadovm-sdk`, a CPU run, the `--hip`
+   error, and a `-Dtornadovm.sdk` build falling back to the SDK by itself. `scripts/tests`: 116
+   tests pass (one, `test_rejects_a_short_revision`, depends on the `java` on `PATH` and fails on
+   JDK 25 before this change too).
 3. **`jitllm4j`** mirroring step 2.
 4. **Scripts and accel-tests**. Gate: `./mvnw verify -Paccel-tests` on Metal without an SDK.
 5. **CI** no-SDK jobs on JDK 21 and 25; one SDK-mode job.
