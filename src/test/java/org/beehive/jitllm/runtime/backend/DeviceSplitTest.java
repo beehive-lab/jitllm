@@ -125,6 +125,56 @@ public class DeviceSplitTest {
         }
     }
 
+    @Test
+    public void aTensorSplitSharesEveryLayerOverNccl() {
+        List<String> two = List.of("0:0", "0:1");
+        assertEquals(
+                DeviceSplit.Mode.LAYER,
+                new DeviceSplit(two, List.of(), DeviceSplit.Transport.HOST).mode());
+        assertEquals(
+                DeviceSplit.Mode.TENSOR,
+                new DeviceSplit(two, List.of(), DeviceSplit.Transport.NCCL, DeviceSplit.Mode.TENSOR)
+                        .mode());
+        assertThrows(
+                IllegalArgumentException.class,
+                () ->
+                        new DeviceSplit(
+                                two,
+                                List.of(1.0, 1.0),
+                                DeviceSplit.Transport.NCCL,
+                                DeviceSplit.Mode.TENSOR));
+        assertThrows(
+                IllegalArgumentException.class,
+                () ->
+                        new DeviceSplit(
+                                two,
+                                List.of(),
+                                DeviceSplit.Transport.HOST,
+                                DeviceSplit.Mode.TENSOR));
+    }
+
+    @Test
+    public void theSplitModeIsReadFromItsProperty() {
+        String devices = System.getProperty(DeviceSplit.DEVICES_PROPERTY);
+        String mode = System.getProperty(DeviceSplit.MODE_PROPERTY);
+        try {
+            System.setProperty(DeviceSplit.DEVICES_PROPERTY, "0:0,0:1");
+            System.clearProperty(DeviceSplit.MODE_PROPERTY);
+            assertEquals(
+                    DeviceSplit.Mode.LAYER,
+                    DeviceSplit.fromSystemProperties().orElseThrow().mode());
+            System.setProperty(DeviceSplit.MODE_PROPERTY, "tensor");
+            assertEquals(
+                    DeviceSplit.Mode.TENSOR,
+                    DeviceSplit.fromSystemProperties().orElseThrow().mode());
+            System.setProperty(DeviceSplit.MODE_PROPERTY, "row");
+            assertThrows(IllegalArgumentException.class, DeviceSplit::fromSystemProperties);
+        } finally {
+            restore(DeviceSplit.DEVICES_PROPERTY, devices);
+            restore(DeviceSplit.MODE_PROPERTY, mode);
+        }
+    }
+
     private static void restore(String key, String value) {
         if (value == null) {
             System.clearProperty(key);
