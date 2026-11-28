@@ -24,20 +24,35 @@ import java.util.stream.IntStream;
 
 // @formatter:off
 /**
- * A model's layers split across several devices, one pipeline stage per device, as llama.cpp's
- * {@code --split-mode layer} does it.
+ * A model split across several devices: by layers, one pipeline stage per device, as llama.cpp's
+ * {@code --split-mode layer} does it; or by tensor, every device holding a shard of every layer, as
+ * {@code --split-mode tensor} does it.
  *
  * <p>Not {@code ExecutionPolicy}: which device holds which layers decides where every weight and
  * cache array is allocated, and a value that sizes or places device arrays belongs to whoever
- * allocates. It is resolved once, where the plan is built, from the three properties the launcher
- * and {@code Options} set ({@code --devices}, {@code --tensor-split}, {@code --split-transport}).
+ * allocates. It is resolved once, where the plan is built, from the properties the launcher and
+ * {@code Options} set ({@code --devices}, {@code --split-mode}, {@code --tensor-split}, {@code
+ * --split-transport}).
  *
  * @param devices one device per stage, as the backend's own {@code backend:device} indices
  * @param shares each stage's share of the layers, in proportion (when empty, balanced by bytes)
  * @param transport how the hidden state moves from one stage to the next
+ * @param mode whether the devices hold whole layers or a shard of each
  */
 // @formatter:on
-public record DeviceSplit(List<String> devices, List<Double> shares, Transport transport) {
+public record DeviceSplit(
+        List<String> devices, List<Double> shares, Transport transport, Mode mode) {
+
+    /** How the model is shared out between the devices. */
+    public enum Mode {
+        /** Each device holds a run of whole layers and passes the hidden state on. */
+        LAYER,
+        /**
+         * Each device holds a shard of every layer's weights, its own heads and columns, and the
+         * devices sum their partial results with NCCL after every layer's attention and FFN.
+         */
+        TENSOR
+    }
 
     /** How the hidden state crosses between devices. */
     public enum Transport {
@@ -55,6 +70,14 @@ public record DeviceSplit(List<String> devices, List<Double> shares, Transport t
 
     /** {@code --split-transport}: {@code nccl} (the default) or {@code host}. */
     public static final String TRANSPORT_PROPERTY = "jitllm.pipeline.transport";
+
+    /** {@code --split-mode}: {@code layer} (the default) or {@code tensor}. */
+    public static final String MODE_PROPERTY = "jitllm.pipeline.mode";
+
+    /** A split by layers. */
+    public DeviceSplit(List<String> devices, List<Double> shares, Transport transport) {
+        this(devices, shares, transport, Mode.LAYER);
+    }
 
     public DeviceSplit {
         devices = List.copyOf(devices);
@@ -81,6 +104,18 @@ public record DeviceSplit(List<String> devices, List<Double> shares, Transport t
                         "--devices entries are backend:device indices, not " + device);
             }
         }
+        if (mode == Mode.TENSOR) {
+            if (!shares.isEmpty()) {
+                throw new IllegalArgumentException(
+                        "--tensor-split shares layers between devices; --split-mode tensor gives"
+                                + " every device an equal shard of every layer");
+            }
+            if (transport != Transport.NCCL) {
+                throw new IllegalArgumentException(
+                        "--split-mode tensor sums partial results on the devices with NCCL;"
+                                + " --split-transport host cannot");
+            }
+        }
     }
 
     /** The split the properties ask for, or empty when no devices are named. */
@@ -91,6 +126,7 @@ public record DeviceSplit(List<String> devices, List<Double> shares, Transport t
         }
         String shares = System.getProperty(SHARES_PROPERTY);
         String transport = System.getProperty(TRANSPORT_PROPERTY, "nccl");
+        String mode = System.getProperty(MODE_PROPERTY, "layer");
         return Optional.of(
                 new DeviceSplit(
                         Arrays.stream(devices.split(",")).map(String::trim).toList(),
@@ -106,6 +142,13 @@ public record DeviceSplit(List<String> devices, List<Double> shares, Transport t
                                     throw new IllegalArgumentException(
                                             "--split-transport must be nccl or host, not "
                                                     + transport);
+                        },
+                        switch (mode) {
+                            case "layer" -> Mode.LAYER;
+                            case "tensor" -> Mode.TENSOR;
+                            default ->
+                                    throw new IllegalArgumentException(
+                                            "--split-mode must be layer or tensor, not " + mode);
                         }));
     }
 

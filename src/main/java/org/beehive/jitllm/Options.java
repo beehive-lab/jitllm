@@ -155,6 +155,8 @@ public record Options(
         out.println(
                 "  --devices <list>              split the model's layers across these TornadoVM devices, one pipeline stage each, e.g. 0:0,0:1");
         out.println(
+                "  --split-mode <name>           layer (default): whole layers per device; tensor: a shard of every layer per device");
+        out.println(
                 "  --tensor-split <list>         share of layers per --devices entry, e.g. 41,39, default by weight bytes");
         out.println(
                 "  --split-transport <name>      nccl (default, needs a -Pnccl build) or host: how the hidden state moves between devices");
@@ -296,6 +298,11 @@ public record Options(
                                 System.setProperty(
                                         org.beehive.jitllm.runtime.backend.DeviceSplit
                                                 .SHARES_PROPERTY,
+                                        nextArg);
+                        case "--split-mode" ->
+                                System.setProperty(
+                                        org.beehive.jitllm.runtime.backend.DeviceSplit
+                                                .MODE_PROPERTY,
                                         nextArg);
                         case "--split-transport" ->
                                 System.setProperty(

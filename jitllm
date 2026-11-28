@@ -459,6 +459,8 @@ class LlamaRunner:
         # Several GPUs: the model's layers split across them, one pipeline stage per device.
         if args.devices:
             cmd.append(f"-Djitllm.pipeline.devices={args.devices}")
+        if args.split_mode:
+            cmd.append(f"-Djitllm.pipeline.mode={args.split_mode}")
         if args.tensor_split:
             cmd.append(f"-Djitllm.pipeline.split={args.tensor_split}")
         if args.split_transport:
@@ -1231,6 +1233,9 @@ def create_parser(command=None) -> argparse.ArgumentParser:
     hw_group.add_argument("--devices", default=None, metavar="LIST",
                           help="Split the model's layers across these TornadoVM devices, one "
                                "pipeline stage each, e.g. 0:0,0:1 (--gpu-memory applies per device)")
+    hw_group.add_argument("--split-mode", default=None, choices=["layer", "tensor"],
+                          help="How --devices share the model: whole layers per device (default) or a "
+                               "shard of every layer per device")
     hw_group.add_argument("--tensor-split", default=None, metavar="LIST",
                           help="Share of layers per device for --devices, e.g. 41,39 (default: balanced by "
                                "weight bytes)")
