@@ -131,10 +131,6 @@ public final class PlanSupport {
             devices.add(TornadoDevices.target().backend());
         }
         String architecture = model.architectureId().toString();
-        if (split.isPresent() && split.get().mode() == DeviceSplit.Mode.TENSOR) {
-            throw new UnsupportedOperationException(
-                    refusal(architecture, model, "--split-mode tensor has no plan yet"));
-        }
         unsupported(architecture, model.weights().dataType(), policy, devices, split.isPresent())
                 .ifPresent(
                         reason -> {

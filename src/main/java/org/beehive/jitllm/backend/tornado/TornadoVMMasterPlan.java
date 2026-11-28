@@ -90,11 +90,13 @@ public interface TornadoVMMasterPlan {
         // asked at load; this covers the callers that build a state themselves.
         PlanSupport.require(model, state.executionPolicy(), state.storageOptions(), true);
 
-        // A model split by layers across several devices: its own plan, one per device.
+        // A model split across several devices: its own plan, one per device.
         var split = DeviceSplit.fromSystemProperties();
         if (split.isPresent()) {
             reportPath(ExecutionPath.LEGACY, model, state);
-            return new TornadoVMMasterPlanPipeline(state, model, split.get(), sink);
+            return split.get().mode() == DeviceSplit.Mode.TENSOR
+                    ? new TornadoVMMasterPlanTensorParallel(state, model, split.get(), sink)
+                    : new TornadoVMMasterPlanPipeline(state, model, split.get(), sink);
         }
 
         // The lowering's opt-in is consulted here, in the one factory every caller reaches, rather
