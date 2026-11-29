@@ -89,21 +89,36 @@ public final class TornadoVMMasterPlanTensorParallel implements TornadoVMMasterP
         this.tokenGraphs = new int[ranks][];
         this.prepacking = new Runnable[ranks];
         try {
+            long shards = System.nanoTime();
+            LlamaTornadoWeights[] shardWeights = LlamaTensorShards.weights(weights, config, ranks);
+            startup("weight shards", shards);
             for (int r = 0; r < ranks; r++) {
                 int rank = r;
+                long built = System.nanoTime();
                 TornadoDevices.building(
                         TornadoDevices.of(devices[r]),
                         () -> {
-                            buildRank(rank, model, config, weights, shardConfig, schedulerType);
+                            buildRank(
+                                    rank,
+                                    model,
+                                    config,
+                                    shardWeights[rank],
+                                    shardConfig,
+                                    schedulerType);
                             return null;
                         });
+                startup("device " + rank + " plan", built);
             }
+            long prepacked = System.nanoTime();
             for (Runnable p : prepacking) {
                 if (p != null) {
                     p.run();
                 }
             }
+            startup("weight prepacking", prepacked);
+            long first = System.nanoTime();
             forceCopyInReadOnlyData();
+            startup("first step (uploads, compilation, graph capture)", first);
         } catch (RuntimeException | Error e) {
             try {
                 freeTornadoExecutionPlan();
@@ -118,7 +133,7 @@ public final class TornadoVMMasterPlanTensorParallel implements TornadoVMMasterP
             int rank,
             Model model,
             LlamaConfiguration config,
-            LlamaTornadoWeights weights,
+            LlamaTornadoWeights shardWeights,
             LlamaConfiguration shardConfig,
             SchedulerType schedulerType) {
         TensorShard shard = new TensorShard(rank, devices.length);
@@ -128,7 +143,6 @@ public final class TornadoVMMasterPlanTensorParallel implements TornadoVMMasterP
         // The token loop writes the embedding row into the session's state; every device reads it.
         rankState.workspace.embeddingX = state.workspace.embeddingX;
         states[rank] = rankState;
-        LlamaTornadoWeights shardWeights = LlamaTensorShards.weights(weights, config, shard);
 
         GridScheduler scheduler = new GridScheduler();
         List<ImmutableTaskGraph> inference = new ArrayList<>();
@@ -182,6 +196,14 @@ public final class TornadoVMMasterPlanTensorParallel implements TornadoVMMasterP
         }
         plan.withStagedTransfers();
         plan.withPreCompilation();
+    }
+
+    /** With {@code --verbose}, how long a step of building the split took. */
+    private static void startup(String what, long since) {
+        if (Boolean.getBoolean("jitllm.verbose")) {
+            System.err.printf(
+                    "[tensor split] %s: %.1f s%n", what, (System.nanoTime() - since) / 1e9);
+        }
     }
 
     @Override

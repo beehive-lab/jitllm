@@ -1,6 +1,6 @@
 package org.beehive.jitllm.backend.tornado.tensorparallel;
 
-import java.util.function.UnaryOperator;
+import java.util.stream.IntStream;
 import org.beehive.jitllm.backend.tornado.tensor.TensorSlices;
 import org.beehive.jitllm.backend.tornado.tensor.TornadoTensor;
 import org.beehive.jitllm.inference.weights.tornado.LlamaTornadoWeights;
@@ -49,55 +49,97 @@ public final class LlamaTensorShards {
                 model.ropeTheta());
     }
 
-    /** Device {@code shard}'s weights of {@code w}; the weights themselves for one device. */
-    public static LlamaTornadoWeights weights(
-            LlamaTornadoWeights w, LlamaConfiguration model, TensorShard shard) {
-        if (shard.ranks() == 1) {
-            return w;
+    // @formatter:off
+    /**
+     * Every device's shard of {@code w}, indexed by rank; the weights themselves for one device.
+     *
+     * <p>The cuts go tensor by tensor, every device's part of a tensor one after the other while
+     * its pages are in memory, so the model file is read once however many devices share it, and
+     * the layers in parallel, so the reads of a model not yet in the page cache overlap.
+     */
+    // @formatter:on
+    public static LlamaTornadoWeights[] weights(
+            LlamaTornadoWeights w, LlamaConfiguration model, int ranks) {
+        if (ranks == 1) {
+            return new LlamaTornadoWeights[] {w};
         }
         int headSize = model.headSize();
-        TensorShard.Range heads = shard.heads("attention heads", model.numberOfHeads());
-        TensorShard.Range kvHeads = shard.heads("key/value heads", model.numberOfKeyValueHeads());
-        TensorShard.Range q = scaled(heads, headSize);
-        TensorShard.Range kv = scaled(kvHeads, headSize);
-        TensorShard.Range hidden =
-                shard.of("FFN hidden units", model.hiddenDim(), TensorSlices.BLOCK);
-        if (q.start() % TensorSlices.BLOCK != 0 || q.count() % TensorSlices.BLOCK != 0) {
-            throw new IllegalArgumentException(
-                    "--split-mode tensor cannot cut the attention output projection's "
-                            + model.dim()
-                            + " inputs on blocks of "
-                            + TensorSlices.BLOCK
-                            + " at heads of "
-                            + headSize);
+        TensorShard.Range[] q = new TensorShard.Range[ranks];
+        TensorShard.Range[] kv = new TensorShard.Range[ranks];
+        TensorShard.Range[] hidden = new TensorShard.Range[ranks];
+        for (int r = 0; r < ranks; r++) {
+            TensorShard shard = new TensorShard(r, ranks);
+            q[r] = scaled(shard.heads("attention heads", model.numberOfHeads()), headSize);
+            kv[r] = scaled(shard.heads("key/value heads", model.numberOfKeyValueHeads()), headSize);
+            hidden[r] = shard.of("FFN hidden units", model.hiddenDim(), TensorSlices.BLOCK);
+            if (q[r].start() % TensorSlices.BLOCK != 0 || q[r].count() % TensorSlices.BLOCK != 0) {
+                throw new IllegalArgumentException(
+                        "--split-mode tensor cannot cut the attention output projection's "
+                                + model.dim()
+                                + " inputs on blocks of "
+                                + TensorSlices.BLOCK
+                                + " at heads of "
+                                + headSize);
+            }
         }
-        return new LlamaTornadoWeights(
-                w.tokenEmbeddingTable,
-                w.rms_att_weightLayered,
-                each(w.wqLayered, t -> TensorSlices.rows(t, q)),
-                each(w.wkLayered, t -> TensorSlices.rows(t, kv)),
-                each(w.wvLayered, t -> TensorSlices.rows(t, kv)),
-                each(w.woLayered, t -> TensorSlices.columns(t, q)),
-                w.rms_ffn_weightLayered,
-                each(w.w1Layered, t -> TensorSlices.rows(t, hidden)),
-                each(w.w2Layered, t -> TensorSlices.columns(t, hidden)),
-                each(w.w3Layered, t -> TensorSlices.rows(t, hidden)),
-                w.rms_final_weight_as_floatArray,
-                w.freq_cis_realFlat,
-                w.freq_cis_imagFlat,
-                w.wclsByteArray,
-                w.dataType());
+        int layers = w.wqLayered.length;
+        TornadoTensor[][] wq = new TornadoTensor[ranks][layers];
+        TornadoTensor[][] wk = new TornadoTensor[ranks][layers];
+        TornadoTensor[][] wv = new TornadoTensor[ranks][layers];
+        TornadoTensor[][] wo = new TornadoTensor[ranks][layers];
+        TornadoTensor[][] w1 = new TornadoTensor[ranks][layers];
+        TornadoTensor[][] w2 = new TornadoTensor[ranks][layers];
+        TornadoTensor[][] w3 = new TornadoTensor[ranks][layers];
+        IntStream.range(0, layers)
+                .parallel()
+                .forEach(
+                        l -> {
+                            for (int r = 0; r < ranks; r++) {
+                                wq[r][l] = TensorSlices.rows(w.wqLayered[l], q[r]);
+                            }
+                            for (int r = 0; r < ranks; r++) {
+                                wk[r][l] = TensorSlices.rows(w.wkLayered[l], kv[r]);
+                            }
+                            for (int r = 0; r < ranks; r++) {
+                                wv[r][l] = TensorSlices.rows(w.wvLayered[l], kv[r]);
+                            }
+                            for (int r = 0; r < ranks; r++) {
+                                wo[r][l] = TensorSlices.columns(w.woLayered[l], q[r]);
+                            }
+                            for (int r = 0; r < ranks; r++) {
+                                w1[r][l] = TensorSlices.rows(w.w1Layered[l], hidden[r]);
+                            }
+                            for (int r = 0; r < ranks; r++) {
+                                w2[r][l] = TensorSlices.columns(w.w2Layered[l], hidden[r]);
+                            }
+                            for (int r = 0; r < ranks; r++) {
+                                w3[r][l] = TensorSlices.rows(w.w3Layered[l], hidden[r]);
+                            }
+                        });
+        LlamaTornadoWeights[] out = new LlamaTornadoWeights[ranks];
+        for (int r = 0; r < ranks; r++) {
+            out[r] =
+                    new LlamaTornadoWeights(
+                            w.tokenEmbeddingTable,
+                            w.rms_att_weightLayered,
+                            wq[r],
+                            wk[r],
+                            wv[r],
+                            wo[r],
+                            w.rms_ffn_weightLayered,
+                            w1[r],
+                            w2[r],
+                            w3[r],
+                            w.rms_final_weight_as_floatArray,
+                            w.freq_cis_realFlat,
+                            w.freq_cis_imagFlat,
+                            w.wclsByteArray,
+                            w.dataType());
+        }
+        return out;
     }
 
     private static TensorShard.Range scaled(TensorShard.Range heads, int headSize) {
         return new TensorShard.Range(heads.start() * headSize, heads.end() * headSize);
-    }
-
-    private static TornadoTensor[] each(TornadoTensor[] layers, UnaryOperator<TornadoTensor> cut) {
-        TornadoTensor[] out = new TornadoTensor[layers.length];
-        for (int l = 0; l < layers.length; l++) {
-            out[l] = cut.apply(layers[l]);
-        }
-        return out;
     }
 }
