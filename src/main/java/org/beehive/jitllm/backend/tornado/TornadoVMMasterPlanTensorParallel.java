@@ -6,6 +6,8 @@ import java.util.stream.IntStream;
 import org.beehive.jitllm.backend.tornado.device.TornadoDevices;
 import org.beehive.jitllm.backend.tornado.layers.AbstractLogitsTaskGraph;
 import org.beehive.jitllm.backend.tornado.layers.Activation;
+import org.beehive.jitllm.backend.tornado.layers.Glm5NextBatchPrefillLayers;
+import org.beehive.jitllm.backend.tornado.layers.Glm5NextTensorParallelBatchPrefillLayers;
 import org.beehive.jitllm.backend.tornado.layers.Glm5NextTensorParallelLayers;
 import org.beehive.jitllm.backend.tornado.layers.GraphNames;
 import org.beehive.jitllm.backend.tornado.layers.PackedQ8_0LogitsLayer;
@@ -13,6 +15,7 @@ import org.beehive.jitllm.backend.tornado.layers.TransformerLayerTaskGraphs;
 import org.beehive.jitllm.backend.tornado.layers.type.q8_0.LlamaQ8_0TensorParallelLayers;
 import org.beehive.jitllm.backend.tornado.plan.ExecutionMode;
 import org.beehive.jitllm.backend.tornado.plan.ForwardPlanFactory;
+import org.beehive.jitllm.backend.tornado.plan.components.activation.BatchPrefillQ8DeviceActivation;
 import org.beehive.jitllm.backend.tornado.plan.prepacking.WeightPrepackingTaskGraphs;
 import org.beehive.jitllm.backend.tornado.scheduling.SchedulerDetectionService;
 import org.beehive.jitllm.backend.tornado.scheduling.SchedulerType;
@@ -59,7 +62,7 @@ import uk.ac.manchester.tornado.api.types.arrays.FloatArray;
  * token by token). Each device holds a copy of its shard of the weights, made at load.
  */
 // @formatter:on
-public final class TornadoVMMasterPlanTensorParallel implements TornadoVMMasterPlan {
+public final class TornadoVMMasterPlanTensorParallel implements BatchPrefillDecodePlan {
 
     private static final System.Logger LOGGER =
             System.getLogger(TornadoVMMasterPlanTensorParallel.class.getName());
@@ -70,6 +73,12 @@ public final class TornadoVMMasterPlanTensorParallel implements TornadoVMMasterP
     private final State[] states;
     private final TornadoExecutionPlan[] plans;
     private final int[][] tokenGraphs;
+
+    /** The prefill chunk width, or 0 when the plan reads the prompt one token at a time. */
+    private final int batchSize;
+
+    /** Each device's batched prefill program, when {@link #batchSize} is not 0. */
+    private final int[][] prefillGraphs;
 
     /** Each device's layer graph in its plan: the one that binds its recurrent state. */
     private final int[] layerGraphs;
@@ -94,10 +103,16 @@ public final class TornadoVMMasterPlanTensorParallel implements TornadoVMMasterP
                             + " / "
                             + model.weights().dataType());
         }
-        if (ExecutionMode.of(state.executionPolicy()) != ExecutionMode.STANDARD) {
+        ExecutionMode mode = ExecutionMode.of(state.executionPolicy());
+        if (mode == ExecutionMode.BATCH_PREFILL_DECODE && glm) {
+            this.batchSize = state.executionPolicy().prefillBatchSize();
+        } else if (mode == ExecutionMode.STANDARD) {
+            this.batchSize = 0;
+        } else {
             throw new UnsupportedOperationException(
-                    "--split-mode tensor reads the prompt one token at a time so far; drop"
-                            + " --batch-prefill-size and --with-prefill-decode");
+                    "--split-mode tensor prefills in batches (--batch-prefill-size above 1) for"
+                            + " GLM-5 Next models only so far, and reads the prompt one token at a"
+                            + " time otherwise; drop --batch-prefill-size and --with-prefill-decode");
         }
         this.devices = TornadoVMMasterPlanPipeline.stageDevices(split);
         int ranks = devices.length;
@@ -106,6 +121,7 @@ public final class TornadoVMMasterPlanTensorParallel implements TornadoVMMasterP
         this.states = new State[ranks];
         this.plans = new TornadoExecutionPlan[ranks];
         this.tokenGraphs = new int[ranks][];
+        this.prefillGraphs = new int[ranks][];
         this.prepacking = new Runnable[ranks];
         this.layerGraphs = new int[ranks];
         try {
@@ -156,22 +172,64 @@ public final class TornadoVMMasterPlanTensorParallel implements TornadoVMMasterP
             int rank, Model model, TornadoWeights shardWeights, SchedulerType schedulerType) {
         Configuration config = model.configuration();
         TensorShard shard = new TensorShard(rank, devices.length);
+        boolean batched = batchSize > 0;
         State rankState =
                 ForwardPlanFactory.stageState(
-                        model, state, 0, model.configuration().numberOfLayers(), 1);
+                        model,
+                        state,
+                        0,
+                        model.configuration().numberOfLayers(),
+                        batched ? batchSize : 1);
         // The token loop writes the embedding row into the session's state; every device reads it.
         rankState.workspace.embeddingX = state.workspace.embeddingX;
         states[rank] = rankState;
 
         GridScheduler scheduler = new GridScheduler();
         List<ImmutableTaskGraph> inference = new ArrayList<>();
-        Activation activation =
-                new Activation(GraphNames.ACTIVATION_UPDATE, rankState, shardWeights, config);
+        Glm5NextBatchPrefillLayers prefill = null;
+        int layerGraph;
+        if (batched) {
+            // The host stages each chunk in the session's state, which every device reads: the
+            // decoded rows, or the raw embedding rows the activation decodes on the device.
+            if (state.workspace.wrapXBatch != null) {
+                rankState.workspace.wrapXBatch = state.workspace.wrapXBatch;
+            }
+            if (state.workspace.embeddingQ8Batch != null) {
+                rankState.workspace.embeddingQ8Batch = state.workspace.embeddingQ8Batch;
+            }
+            BatchPrefillQ8DeviceActivation prefillActivation =
+                    new BatchPrefillQ8DeviceActivation(rankState, config, batchSize);
+            if (rankState.workspace.embeddingQ8Batch != null) {
+                state.workspace.embeddingQ8Batch = rankState.workspace.embeddingQ8Batch;
+            }
+            inference.add(prefillActivation.getImmutableTaskGraph());
+            prefillActivation.updateGridScheduler(scheduler);
+            layerGraph = inference.size();
+            Glm5NextConfiguration glm = (Glm5NextConfiguration) config;
+            prefill =
+                    new Glm5NextTensorParallelBatchPrefillLayers(
+                            (Glm5NextState) rankState,
+                            (Glm5NextTornadoWeights) shardWeights,
+                            Glm5NextTensorShards.configuration(glm, shard),
+                            batchSize,
+                            shard,
+                            collectives);
+            inference.addAll(prefill.getLayerImmutableTaskGraphs());
+            prefill.updateGridScheduler(scheduler);
+        } else {
+            layerGraph = -1;
+        }
+        int prefillEnd = inference.size();
+        String activationName =
+                batched ? GraphNames.DECODE_ACTIVATION : GraphNames.ACTIVATION_UPDATE;
+        Activation activation = new Activation(activationName, rankState, shardWeights, config);
         inference.add(activation.getImmutableTaskGraph());
         activation.updateGridScheduler(scheduler);
-        int layerGraph = inference.size();
+        if (!batched) {
+            layerGraph = inference.size();
+        }
         TransformerLayerTaskGraphs layers =
-                shardLayers(rankState, shardWeights, config, schedulerType, shard);
+                shardLayers(rankState, shardWeights, config, schedulerType, shard, prefill);
         inference.addAll(layers.getFFNLayerImmutableTaskGraphs());
         layers.updateGridScheduler(scheduler);
         if (shard.leads()) {
@@ -192,7 +250,8 @@ public final class TornadoVMMasterPlanTensorParallel implements TornadoVMMasterP
         List<ImmutableTaskGraph> graphs = new ArrayList<>(rankPrepacking.getImmutableTaskGraphs());
         int first = graphs.size();
         graphs.addAll(inference);
-        tokenGraphs[rank] = IntStream.range(first, graphs.size()).toArray();
+        prefillGraphs[rank] = IntStream.range(first, first + prefillEnd).toArray();
+        tokenGraphs[rank] = IntStream.range(first + prefillEnd, graphs.size()).toArray();
         layerGraphs[rank] = first + layerGraph;
 
         TornadoExecutionPlan plan =
@@ -230,7 +289,8 @@ public final class TornadoVMMasterPlanTensorParallel implements TornadoVMMasterP
             TornadoWeights shardWeights,
             Configuration config,
             SchedulerType schedulerType,
-            TensorShard shard) {
+            TensorShard shard,
+            Glm5NextBatchPrefillLayers prefill) {
         if (config instanceof Glm5NextConfiguration glm) {
             return new Glm5NextTensorParallelLayers(
                     (Glm5NextState) rankState,
@@ -238,7 +298,9 @@ public final class TornadoVMMasterPlanTensorParallel implements TornadoVMMasterP
                     Glm5NextTensorShards.configuration(glm, shard),
                     schedulerType,
                     shard,
-                    collectives);
+                    collectives,
+                    prefill != null ? GraphNames.DECODE_ACTIVATION : GraphNames.ACTIVATION_UPDATE,
+                    prefill);
         }
         LlamaConfiguration llama = (LlamaConfiguration) config;
         return new LlamaQ8_0TensorParallelLayers(
@@ -272,8 +334,33 @@ public final class TornadoVMMasterPlanTensorParallel implements TornadoVMMasterP
         for (State rankState : states) {
             rankState.workspace.wrapX.clear();
             rankState.resetPositionHolder();
+            if (batchSize > 0) {
+                // No active rows: the warm-up prefill writes nothing to the caches.
+                rankState.workspace.wrapXBatch.clear();
+                TornadoVMMasterPlanPipeline.stageControls(
+                        new int[rankState.workspace.batchStartPosHolder.getSize()],
+                        rankState.workspace.batchStartPosHolder,
+                        rankState.kvSlot);
+            }
+        }
+        if (batchSize > 0) {
+            collectives.execute(plans, prefillGraphs, TornadoVMMasterPlan.CUDA_GRAPHS);
         }
         collectives.execute(plans, tokenGraphs, TornadoVMMasterPlan.CUDA_GRAPHS);
+    }
+
+    @Override
+    public void tornadoVMForwardBatchPrefill() {
+        if (batchSize == 0) {
+            throw new IllegalStateException("this tensor split was built without batched prefill");
+        }
+        // The host staged the chunk's start position, active rows and slot in the session state.
+        int[] chunk = state.workspace.batchStartPosHolder.toHeapArray();
+        for (State rankState : states) {
+            TornadoVMMasterPlanPipeline.stageControls(
+                    chunk, rankState.workspace.batchStartPosHolder, rankState.kvSlot);
+        }
+        collectives.execute(plans, prefillGraphs, TornadoVMMasterPlan.CUDA_GRAPHS);
     }
 
     @Override

@@ -269,6 +269,79 @@ public class Glm5NextDecodeParityAccelTest {
         assertTrue("worst " + max(split.errors), max(split.errors) < 0.05f);
     }
 
+    /** A KDA layer split by tensor, prefilled in chunks, then decoded. */
+    @Test
+    public void aKdaLayerSplitByTensorPrefillsAndDecodesLikeTheHost() throws Exception {
+        assertSplitByTensorPrefillAsCloseAsOneDevice("model-Q8_0-layer0.gguf");
+    }
+
+    /** A sparse-attention layer with the experts split by tensor, prefilled in chunks. */
+    @Test
+    public void aSparseAttentionLayerSplitByTensorPrefillsAndDecodesLikeTheHost() throws Exception {
+        assertSplitByTensorPrefillAsCloseAsOneDevice("model-Q8_0-layer3.gguf");
+    }
+
+    /** The whole tiny model split by tensor, prefilled in chunks: the same greedy choices. */
+    @Test
+    public void theWholeModelSplitByTensorPrefillsAndDecodesLikeTheHost() throws Exception {
+        assertSplitByTensorPrefillChoosesLikeTheHost("model-Q8_0.gguf");
+    }
+
+    /**
+     * The medium model split by tensor, prefilled in chunks: its experts grouped by expert on the
+     * int8 tensor cores, each device's own only, the others' assignments skipped.
+     */
+    @Test
+    public void theMediumModelSplitByTensorPrefillsAndDecodesLikeTheHost() throws Exception {
+        assertSplitByTensorPrefillChoosesLikeTheHost("model-medium-Q8_0.gguf");
+    }
+
+    /** The medium model with Q4_0 experts in two stacks, split by tensor, prefilled in chunks. */
+    @Test
+    public void theMediumModelWithQ4_0ExpertsSplitByTensorPrefillsAndDecodesLikeTheHost()
+            throws Exception {
+        assertSplitByTensorPrefillChoosesLikeTheHost(MEDIUM_Q4_0_EXPERTS);
+    }
+
+    // @formatter:off
+    /**
+     * {@link #assertSplitByTensorAsCloseAsOneDevice} with the first {@link #PREFILL} tokens
+     * prefilled in chunks of {@link #CHUNK}: exactly the batched plan on one device, and as close
+     * to the host as it on several.
+     */
+    // @formatter:on
+    private static void assertSplitByTensorPrefillAsCloseAsOneDevice(String modelFile)
+            throws Exception {
+        Result one = run(modelFile, PREFILL, CHUNK);
+        Result split = run(modelFile, PREFILL, CHUNK, true, TP_DEVICES, true);
+        if (!TP_DEVICES.contains(",")) {
+            assertArrayEquals("errors against the host", one.errors, split.errors, 0f);
+            return;
+        }
+        assertTrue(
+                "split " + max(split.errors) + " against one device " + max(one.errors),
+                max(split.errors) <= 2 * max(one.errors) + 0.01f);
+        assertTrue("worst " + max(split.errors), max(split.errors) < 0.05f);
+    }
+
+    /**
+     * A whole model split by tensor and prefilled in chunks: exactly the batched plan on one
+     * device; on several, the host's greedy choices at most decoded positions.
+     */
+    private static void assertSplitByTensorPrefillChoosesLikeTheHost(String modelFile)
+            throws Exception {
+        Result split = run(modelFile, PREFILL, CHUNK, true, TP_DEVICES, true);
+        if (!TP_DEVICES.contains(",")) {
+            Result one = run(modelFile, PREFILL, CHUNK);
+            assertArrayEquals("errors against the host", one.errors, split.errors, 0f);
+            return;
+        }
+        int decoded = split.errors.length - PREFILL;
+        assertTrue(
+                "greedy choices agree at " + split.agree + " of " + decoded,
+                split.agree >= decoded * 4 / 5);
+    }
+
     private static Result runSplitByTensor(String modelFile) throws Exception {
         return run(modelFile, 0, 1, false, TP_DEVICES, true);
     }
