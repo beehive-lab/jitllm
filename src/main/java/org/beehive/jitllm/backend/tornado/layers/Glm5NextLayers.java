@@ -111,6 +111,32 @@ public class Glm5NextLayers
             Glm5NextBatchPrefillLayers prefill,
             int firstLayer,
             int endLayer) {
+        this(
+                state,
+                weights,
+                config,
+                schedulerType,
+                activationGraphName,
+                prefill,
+                firstLayer,
+                endLayer,
+                true);
+    }
+
+    /**
+     * As above; with {@code build} false the graph is not built yet, so a subclass can set what its
+     * hooks read first and then call {@link #setupFFNLayers()} itself.
+     */
+    protected Glm5NextLayers(
+            Glm5NextState state,
+            Glm5NextTornadoWeights weights,
+            Glm5NextConfiguration config,
+            SchedulerType schedulerType,
+            String activationGraphName,
+            Glm5NextBatchPrefillLayers prefill,
+            int firstLayer,
+            int endLayer,
+            boolean build) {
         super(state, weights, config, schedulerType);
         this.gs = state;
         this.w = weights.layers;
@@ -119,7 +145,9 @@ public class Glm5NextLayers
         this.firstLayer = firstLayer;
         this.endLayer = endLayer;
         requireSupported();
-        setupFFNLayers();
+        if (build) {
+            setupFFNLayers();
+        }
     }
 
     /** The layers this graph runs: {@code [firstLayer, endLayer)}. */
@@ -227,14 +255,16 @@ public class Glm5NextLayers
         throw new UnsupportedOperationException("the glm5next trunk is one task graph");
     }
 
-    private void task(TaskGraph graph, int layer, String name, WorkerGrid grid, TaskAdder adder) {
+    /** Adds task {@code l<layer>_<name>} through {@code adder}, recording its worker grid. */
+    protected final void task(
+            TaskGraph graph, int layer, String name, WorkerGrid grid, TaskAdder adder) {
         String task = "l" + layer + "_" + name;
         adder.add(task);
         grids.put(graph.getTaskGraphName() + "." + task, grid);
     }
 
     @FunctionalInterface
-    private interface TaskAdder {
+    protected interface TaskAdder {
         void add(String taskName);
     }
 
@@ -479,6 +509,7 @@ public class Glm5NextLayers
         } else {
             sparseAttention(g, l);
         }
+        branchComputed(g, l, "attn");
         hyperConnectionPost(g, l, "hc_attn");
 
         hyperConnectionPre(g, l, "hc_ffn", m.ffnFn()[l], m.ffnBase()[l], m.ffnScale()[l]);
@@ -488,6 +519,7 @@ public class Glm5NextLayers
         } else {
             denseFeedForward(g, l);
         }
+        branchComputed(g, l, "ffn");
         hyperConnectionPost(g, l, "hc_ffn");
 
         if (l == endLayer - 1 && endLayer < config.numberOfLayers()) {
@@ -569,6 +601,18 @@ public class Glm5NextLayers
                                 dim,
                                 n));
     }
+
+    /**
+     * Called once a sublayer ({@code "attn"} or {@code "ffn"}) of layer {@code l} has written its
+     * output to {@code branch}, before the output is mixed into the streams. Does nothing here.
+     */
+    protected void branchComputed(TaskGraph g, int l, String sublayer) {}
+
+    /**
+     * Called once layer {@code l}'s router has chosen its experts and their weights, before the
+     * experts run. Does nothing here.
+     */
+    protected void expertsChosen(TaskGraph g, int l) {}
 
     private void hyperConnectionPost(TaskGraph g, int l, String name) {
         Glm5NextDeviceArrays d = gs.workspace.glm5next;
@@ -1016,7 +1060,8 @@ public class Glm5NextLayers
         List<TornadoTensor> ups = f.upExperts().get(l);
         List<TornadoTensor> downs = f.downExperts().get(l);
         int last = gates.size() - 1;
-        int split = gates.size() == 1 ? experts : config.expertChunkSize();
+        // The experts of the first stack; ids from there on are in the second.
+        int split = gates.size() == 1 ? experts : (int) gates.get(0).shape().dimension(2);
         ByteArray gate0 = gates.get(0).asByteArray(), gate1 = gates.get(last).asByteArray();
         ByteArray up0 = ups.get(0).asByteArray(), up1 = ups.get(last).asByteArray();
         ByteArray down0 = downs.get(0).asByteArray(), down1 = downs.get(last).asByteArray();
@@ -1055,6 +1100,7 @@ public class Glm5NextLayers
                                 used,
                                 config.expertWeightsNorm() ? 1 : 0,
                                 config.expertWeightsScale()));
+        expertsChosen(g, l);
         task(
                 g,
                 l,
@@ -1225,7 +1271,7 @@ public class Glm5NextLayers
         return p;
     }
 
-    private static WorkerGrid lanes(int count, int local) {
+    protected static WorkerGrid lanes(int count, int local) {
         int global = (count + local - 1) / local * local;
         WorkerGrid1D grid = new WorkerGrid1D(global);
         grid.setLocalWork(local, 1, 1);
@@ -1240,7 +1286,7 @@ public class Glm5NextLayers
         return Math.max(32, Integer.highestOneBit(mixCount - 1) << 1);
     }
 
-    private static WorkerGrid groups(int count, int local) {
+    protected static WorkerGrid groups(int count, int local) {
         WorkerGrid1D grid = new WorkerGrid1D(count * local);
         grid.setLocalWork(local, 1, 1);
         return grid;

@@ -115,6 +115,23 @@ public final class TensorSlices {
         };
     }
 
+    /**
+     * The values {@code range} of an unquantized tensor taken as one flat run, whatever its shape:
+     * for weights a kernel indexes flat, such as convolution taps, {@code [channel][tap]}.
+     */
+    public static TornadoTensor elements(TornadoTensor tensor, TensorShard.Range range) {
+        DataType type = tensor.dataType();
+        if (type.isQuantized()) {
+            throw new IllegalArgumentException("not a flat run of values: " + type);
+        }
+        check(range, Math.toIntExact(tensor.shape().elementCount()), "values");
+        TornadoTensor out = allocate(type, Shape.of(range.count()));
+        long bytes = rowBytes(type, 1);
+        MemorySegment.copy(
+                data(tensor), range.start() * bytes, data(out), 0, range.count() * bytes);
+        return out;
+    }
+
     private static TornadoTensor allocate(DataType type, Shape shape) {
         long values = shape.elementCount();
         return switch (type) {
