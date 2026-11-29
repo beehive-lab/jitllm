@@ -42,13 +42,37 @@ public final class Glm5NextTensorParallelLayers extends Glm5NextLayers {
             SchedulerType schedulerType,
             TensorShard shard,
             TensorParallelCollectives collectives) {
+        this(
+                state,
+                shardWeights,
+                shardConfig,
+                schedulerType,
+                shard,
+                collectives,
+                GraphNames.ACTIVATION_UPDATE,
+                null);
+    }
+
+    /**
+     * The decode layers of a plan that also prefills in batches: they take the embedding from
+     * {@code activationGraphName} and the caches and weights from {@code prefill}'s graph.
+     */
+    public Glm5NextTensorParallelLayers(
+            Glm5NextState state,
+            Glm5NextTornadoWeights shardWeights,
+            Glm5NextConfiguration shardConfig,
+            SchedulerType schedulerType,
+            TensorShard shard,
+            TensorParallelCollectives collectives,
+            String activationGraphName,
+            Glm5NextBatchPrefillLayers prefill) {
         super(
                 state,
                 shardWeights,
                 shardConfig,
                 schedulerType,
-                GraphNames.ACTIVATION_UPDATE,
-                null,
+                activationGraphName,
+                prefill,
                 0,
                 shardConfig.numberOfLayers(),
                 false);

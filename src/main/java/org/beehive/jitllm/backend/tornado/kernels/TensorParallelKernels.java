@@ -1,6 +1,7 @@
 package org.beehive.jitllm.backend.tornado.kernels;
 
 import uk.ac.manchester.tornado.api.KernelContext;
+import uk.ac.manchester.tornado.api.math.TornadoMath;
 import uk.ac.manchester.tornado.api.types.arrays.FloatArray;
 import uk.ac.manchester.tornado.api.types.arrays.IntArray;
 
@@ -58,6 +59,49 @@ public final class TensorParallelKernels {
                 if (ids.get(slot) < 0) {
                     ids.set(slot, fallback);
                     weights.set(slot, 0f);
+                }
+            }
+        }
+    }
+
+    // @formatter:off
+    /**
+     * {@link #localExperts} for each of {@code rows} rows of a chunk, {@code used} slots apiece, a
+     * work item per row. A slot whose expert is held elsewhere gets weight 0 and, when {@code
+     * elsewhere} is not negative, that id: an expert bucket outside every stack's range, which the
+     * grouped expert kernels skip, so the device computes only its own experts' rows. Otherwise it
+     * gets the row's first owned choice (or expert 0), for the kernels that run every slot.
+     */
+    // @formatter:on
+    public static void localExpertsBatch(
+            KernelContext context,
+            IntArray ids,
+            FloatArray weights,
+            int first,
+            int count,
+            int used,
+            int rows,
+            int elsewhere) {
+        int row = context.globalIdx;
+        if (row < rows) {
+            int base = row * used;
+            int fallback = -1;
+            for (int slot = 0; slot < used; slot++) {
+                int local = ids.get(base + slot) - first;
+                if (local >= 0 && local < count) {
+                    ids.set(base + slot, local);
+                    if (fallback < 0) {
+                        fallback = local;
+                    }
+                } else {
+                    ids.set(base + slot, -1);
+                }
+            }
+            int other = elsewhere >= 0 ? elsewhere : TornadoMath.max(fallback, 0);
+            for (int slot = 0; slot < used; slot++) {
+                if (ids.get(base + slot) < 0) {
+                    ids.set(base + slot, other);
+                    weights.set(base + slot, 0f);
                 }
             }
         }

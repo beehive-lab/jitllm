@@ -61,9 +61,13 @@ public class Glm5NextBatchPrefillLayers implements BatchPrefillTransformerLayerT
     private final Glm5NextConfiguration config;
     private final Glm5NextLayerWeights<TornadoTensor> w;
     private final int batch;
-    private final KernelContext context = new KernelContext();
+    protected final KernelContext context = new KernelContext();
     private final Map<String, WorkerGrid> grids = new LinkedHashMap<>();
-    private final ImmutableTaskGraph graph;
+    private final PrefillFamily family;
+    private ImmutableTaskGraph graph;
+
+    /** Experts in the first loaded stack of a layer: ids from there on are in the second. */
+    private final int stackSplit;
 
     /** The tensor-core attention's {@code attn_k_b} and {@code attn_v_b} in FP16, per layer. */
     private final HalfFloatArray[] kBF16;
@@ -93,13 +97,28 @@ public class Glm5NextBatchPrefillLayers implements BatchPrefillTransformerLayerT
             int batch,
             int firstLayer,
             int endLayer) {
+        this(state, weights, config, batch, firstLayer, endLayer, true);
+    }
+
+    /**
+     * As above; with {@code build} false the graph is not built yet, so a subclass can set what its
+     * hooks read first and then call {@link #buildGraph()} itself.
+     */
+    protected Glm5NextBatchPrefillLayers(
+            Glm5NextState state,
+            Glm5NextTornadoWeights weights,
+            Glm5NextConfiguration config,
+            int batch,
+            int firstLayer,
+            int endLayer,
+            boolean build) {
         this.firstLayer = firstLayer;
         this.endLayer = endLayer;
         if (state.workspace.glm5nextBatch == null) {
             throw new IllegalStateException(
                     "the glm5next batched prefill needs a state built for batch " + batch);
         }
-        PrefillFamily family = PrefillFamily.of(state);
+        this.family = PrefillFamily.of(state);
         if (family.isNarrow()) {
             // Every chunk-wide array is sized to the plan's padded width, and the decode graphs
             // take the caches from this graph by name, so short chunks run at that width.
@@ -111,12 +130,13 @@ public class Glm5NextBatchPrefillLayers implements BatchPrefillTransformerLayerT
         this.config = config;
         this.w = weights.layers;
         this.batch = batch;
+        this.stackSplit = stackSplit(weights.layers, config, firstLayer, endLayer);
         int[] shape = {
             config.dim(),
             config.expertHiddenDim(),
             config.sharedHiddenDim(),
             config.expertsUsed(),
-            Math.min(config.expertChunkSize(), config.expertCount()),
+            stackSplit,
             batch
         };
         for (int i = 0; i < shape.length; i++) {
@@ -132,6 +152,33 @@ public class Glm5NextBatchPrefillLayers implements BatchPrefillTransformerLayerT
                 }
             }
         }
+        if (build) {
+            buildGraph();
+        }
+    }
+
+    /**
+     * The experts of the first loaded stack of the first MoE layer in range (all experts if one).
+     */
+    private static int stackSplit(
+            Glm5NextLayerWeights<TornadoTensor> w,
+            Glm5NextConfiguration config,
+            int firstLayer,
+            int endLayer) {
+        for (int l = firstLayer; l < endLayer; l++) {
+            if (config.isMoe(l)) {
+                List<TornadoTensor> gates = w.ffn().gateExperts().get(l);
+                return gates.size() == 1
+                        ? config.expertCount()
+                        : (int) gates.get(0).shape().dimension(2);
+            }
+        }
+        return Math.min(config.expertChunkSize(), config.expertCount());
+    }
+
+    /** Builds the graph of the layers in range. */
+    protected final void buildGraph() {
+        Glm5NextState state = gs;
         TaskGraph g = family.taskGraph(GRAPH);
         bind(g);
         var ws = state.workspace;
@@ -161,6 +208,30 @@ public class Glm5NextBatchPrefillLayers implements BatchPrefillTransformerLayerT
         }
         g.persistOnDevice(kept.toArray());
         this.graph = g.snapshot();
+    }
+
+    /**
+     * Called once a sublayer ({@code "attn"} or {@code "ffn"}) of layer {@code l} has written the
+     * chunk's output to {@code branch}, before the output is mixed into the streams. Does nothing
+     * here.
+     */
+    protected void branchComputed(TaskGraph g, int l, String sublayer) {}
+
+    /**
+     * Called once layer {@code l}'s router has chosen every row's experts and their weights, before
+     * the experts run; {@code grouped} when the experts run grouped by expert, each stack over the
+     * tiles of its expert range, rather than every slot of every row. Does nothing here.
+     */
+    protected void expertsChosen(TaskGraph g, int l, boolean grouped) {}
+
+    /** The state whose arrays the graph runs on. */
+    protected final Glm5NextState state() {
+        return gs;
+    }
+
+    /** The chunk width the graph runs: the plan's prefill batch. */
+    protected final int batch() {
+        return batch;
     }
 
     // ── binding ───────────────────────────────────────────────────────────────
@@ -293,13 +364,13 @@ public class Glm5NextBatchPrefillLayers implements BatchPrefillTransformerLayerT
         }
     }
 
-    private void task(TaskGraph g, String name, WorkerGrid grid, TaskAdder adder) {
+    protected final void task(TaskGraph g, String name, WorkerGrid grid, TaskAdder adder) {
         adder.add(name);
         grids.put(GRAPH + "." + name, grid);
     }
 
     @FunctionalInterface
-    private interface TaskAdder {
+    protected interface TaskAdder {
         void add(String taskName);
     }
 
@@ -315,6 +386,7 @@ public class Glm5NextBatchPrefillLayers implements BatchPrefillTransformerLayerT
         } else {
             sparseAttention(g, p, l);
         }
+        branchComputed(g, l, "attn");
         hyperConnectionPost(g, p + "hc_attn");
         hyperConnectionPre(g, p + "hc_ffn", m.ffnFn()[l], m.ffnBase()[l], m.ffnScale()[l]);
         norm(g, p + "ffn_norm", w.ffnNorm()[l]);
@@ -323,6 +395,7 @@ public class Glm5NextBatchPrefillLayers implements BatchPrefillTransformerLayerT
         } else {
             denseFeedForward(g, p, l);
         }
+        branchComputed(g, l, "ffn");
         hyperConnectionPost(g, p + "hc_ffn");
     }
 
@@ -1112,13 +1185,16 @@ public class Glm5NextBatchPrefillLayers implements BatchPrefillTransformerLayerT
         boolean q4 = gates.get(0).dataType() == DataType.Q4_0;
         List<TornadoTensor> ups = f.upExperts().get(l);
         List<TornadoTensor> downs = f.downExperts().get(l);
-        int split = gates.size() == 1 ? experts : config.expertChunkSize();
-        int[][] ranges =
-                gates.size() == 1
-                        ? new int[][] {{0, experts}}
-                        : new int[][] {{0, split}, {split, experts}};
+        // Each stack's range of expert ids, from the stacks themselves.
+        int[][] ranges = new int[gates.size()][];
+        for (int s = 0, lo = 0; s < gates.size(); s++) {
+            int count = (int) gates.get(s).shape().dimension(2);
+            ranges[s] = new int[] {lo, lo + count};
+            lo += count;
+        }
 
         route(g, p, l);
+        expertsChosen(g, l, true);
         task(
                 g,
                 p + "group",
@@ -1219,23 +1295,9 @@ public class Glm5NextBatchPrefillLayers implements BatchPrefillTransformerLayerT
         }
         // The shared expert reads the same quantized input as the routed ones, so it runs after
         // their gate/up and before its own hidden activation replaces that input.
-        project(g, p + "shared_gate", f.sharedGate()[l], b.sharedGate, dim, shared);
-        project(g, p + "shared_up", f.sharedUp()[l], b.sharedUp, dim, shared);
-        task(
-                g,
-                p + "shared_swiglu",
-                lanes(batch * shared, 128),
-                t ->
-                        g.task(
-                                t,
-                                Glm5NextKernels::clampedSwiGLU,
-                                context,
-                                b.sharedGate,
-                                b.sharedUp,
-                                batch * shared,
-                                config.swigluLimit()));
-        quantize(g, p + "shared_hidden_q8", b.sharedGate, shared);
-        project(g, p + "shared_down", f.sharedDown()[l], b.sharedOut, shared, dim);
+        if (shared > 0) {
+            sharedExpert(g, p, l);
+        }
         task(
                 g,
                 p + "experts_combine",
@@ -1253,6 +1315,35 @@ public class Glm5NextBatchPrefillLayers implements BatchPrefillTransformerLayerT
                                 ws.batchStartPosHolder,
                                 dim,
                                 used));
+    }
+
+    /**
+     * The shared expert over every row as GEMMs, into {@code sharedOut}: absent on a device of a
+     * tensor split other than the first, where {@code sharedOut} stays zero.
+     */
+    private void sharedExpert(TaskGraph g, String p, int l) {
+        var ws = gs.workspace;
+        Glm5NextBatchArrays b = ws.glm5nextBatch;
+        var f = w.ffn();
+        final int dim = config.dim();
+        final int shared = config.sharedHiddenDim();
+        project(g, p + "shared_gate", f.sharedGate()[l], b.sharedGate, dim, shared);
+        project(g, p + "shared_up", f.sharedUp()[l], b.sharedUp, dim, shared);
+        task(
+                g,
+                p + "shared_swiglu",
+                lanes(batch * shared, 128),
+                t ->
+                        g.task(
+                                t,
+                                Glm5NextKernels::clampedSwiGLU,
+                                context,
+                                b.sharedGate,
+                                b.sharedUp,
+                                batch * shared,
+                                config.swigluLimit()));
+        quantize(g, p + "shared_hidden_q8", b.sharedGate, shared);
+        project(g, p + "shared_down", f.sharedDown()[l], b.sharedOut, shared, dim);
     }
 
     /**
@@ -1317,7 +1408,7 @@ public class Glm5NextBatchPrefillLayers implements BatchPrefillTransformerLayerT
         List<TornadoTensor> ups = f.upExperts().get(l);
         List<TornadoTensor> downs = f.downExperts().get(l);
         int last = gates.size() - 1;
-        int split = gates.size() == 1 ? experts : config.expertChunkSize();
+        int split = stackSplit;
         ByteArray gate0 = gates.get(0).asByteArray(), gate1 = gates.get(last).asByteArray();
         ByteArray up0 = ups.get(0).asByteArray(), up1 = ups.get(last).asByteArray();
         ByteArray down0 = downs.get(0).asByteArray(), down1 = downs.get(last).asByteArray();
@@ -1354,6 +1445,7 @@ public class Glm5NextBatchPrefillLayers implements BatchPrefillTransformerLayerT
                                 config.expertWeightsNorm() ? 1 : 0,
                                 config.expertWeightsScale(),
                                 batch));
+        expertsChosen(g, l, false);
         task(
                 g,
                 p + "experts_gate_up",
@@ -1549,14 +1641,14 @@ public class Glm5NextBatchPrefillLayers implements BatchPrefillTransformerLayerT
         return p;
     }
 
-    private static WorkerGrid lanes(int count, int local) {
+    protected static WorkerGrid lanes(int count, int local) {
         int global = (count + local - 1) / local * local;
         WorkerGrid1D grid = new WorkerGrid1D(global);
         grid.setLocalWork(local, 1, 1);
         return grid;
     }
 
-    private static WorkerGrid groups(int count, int local) {
+    protected static WorkerGrid groups(int count, int local) {
         WorkerGrid1D grid = new WorkerGrid1D(count * local);
         grid.setLocalWork(local, 1, 1);
         return grid;
