@@ -29,6 +29,7 @@ import org.beehive.jitllm.model.format.Glm4ChatFormat;
 import org.beehive.jitllm.model.glm5next.Glm5Next;
 import org.beehive.jitllm.model.glm5next.Glm5NextConfiguration;
 import org.beehive.jitllm.runtime.diagnostics.DiagnosticCode;
+import org.beehive.jitllm.runtime.tensor.MappedFileRegions;
 import org.beehive.jitllm.tensor.standard.FloatTensor;
 import org.beehive.jitllm.tokenizer.Glm4Tokenizer;
 import org.beehive.jitllm.tokenizer.Tokenizer;
@@ -312,6 +313,8 @@ public class Glm5NextModelLoader extends AbstractModelLoader<Glm5Next, Glm5NextC
                     for (long i = 0; i < header; i++) {
                         segment.set(ValueLayout.JAVA_BYTE, i, (byte) 0);
                     }
+                    MappedFileRegions.record(
+                            segment.asSlice(header), fileChannel, fileOffset + perExpert * start);
                 } else {
                     segment = entry.memorySegment().asSlice(perExpert * start, bytes);
                 }

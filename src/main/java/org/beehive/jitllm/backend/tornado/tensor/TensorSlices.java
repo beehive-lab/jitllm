@@ -3,6 +3,7 @@ package org.beehive.jitllm.backend.tornado.tensor;
 import java.lang.foreign.MemorySegment;
 import org.beehive.jitllm.runtime.backend.TensorShard;
 import org.beehive.jitllm.runtime.tensor.DataType;
+import org.beehive.jitllm.runtime.tensor.MappedFileRegions;
 import org.beehive.jitllm.runtime.tensor.Shape;
 import uk.ac.manchester.tornado.api.types.arrays.ByteArray;
 import uk.ac.manchester.tornado.api.types.arrays.FloatArray;
@@ -23,9 +24,11 @@ import uk.ac.manchester.tornado.api.types.arrays.TornadoNativeArray;
  * <p>A quantized row is cut on whole blocks of {@value #BLOCK} values, each with its own scale, so
  * a cut across a row must fall on a block boundary.
  *
- * <p>Every shard is a copy in its own array, with the native array header TornadoVM needs in front
- * of it. A run of rows is contiguous in the file and could be mapped in place instead, as the
- * loader maps whole tensors; that needs its own mapping per shard, which only the loader can make.
+ * <p>A run of a matrix's rows, or of a stack's experts, is contiguous: when the tensor was mapped
+ * from the model file ({@link MappedFileRegions}), the shard is that run mapped again on its own,
+ * the native array header TornadoVM needs in a private page in front of it, and nothing is copied.
+ * Every other shard, and every shard of a tensor not mapped from the file, is a copy in its own
+ * array.
  */
 // @formatter:on
 public final class TensorSlices {
@@ -42,6 +45,17 @@ public final class TensorSlices {
         check(range, rows, "rows");
         long rowBytes = rowBytes(tensor.dataType(), dimension(shape, 0, "columns"));
         long matrices = shape.rank() > 2 ? shape.dimension(2) : 1;
+        if (matrices == 1) {
+            TornadoTensor mapped =
+                    mapped(
+                            tensor,
+                            range.start() * rowBytes,
+                            range.count() * rowBytes,
+                            withDimension(shape, 1, range.count()));
+            if (mapped != null) {
+                return mapped;
+            }
+        }
         TornadoTensor out = allocate(tensor.dataType(), withDimension(shape, 1, range.count()));
         MemorySegment from = data(tensor);
         MemorySegment to = data(out);
@@ -92,6 +106,15 @@ public final class TensorSlices {
         check(range, experts, "experts");
         long expertBytes =
                 rowBytes(tensor.dataType(), dimension(shape, 0, "columns")) * shape.dimension(1);
+        TornadoTensor mapped =
+                mapped(
+                        tensor,
+                        range.start() * expertBytes,
+                        range.count() * expertBytes,
+                        withDimension(shape, 2, range.count()));
+        if (mapped != null) {
+            return mapped;
+        }
         TornadoTensor out = allocate(tensor.dataType(), withDimension(shape, 2, range.count()));
         MemorySegment.copy(
                 data(tensor),
@@ -130,6 +153,28 @@ public final class TensorSlices {
         MemorySegment.copy(
                 data(tensor), range.start() * bytes, data(out), 0, range.count() * bytes);
         return out;
+    }
+
+    /**
+     * Bytes {@code [from, from + bytes)} of {@code tensor}'s values mapped from the model file on
+     * their own, as a tensor of {@code shape}; null when the tensor was not mapped from the file or
+     * the run does not start on {@link MappedFileRegions#ALIGNMENT}.
+     */
+    private static TornadoTensor mapped(TornadoTensor tensor, long from, long bytes, Shape shape) {
+        MappedFileRegions.Region region = MappedFileRegions.of(data(tensor));
+        if (region == null
+                || !MappedFileRegions.mappable(region, from, TornadoNativeArray.ARRAY_HEADER)) {
+            return null;
+        }
+        MemorySegment segment =
+                MappedFileRegions.map(region, from, bytes, TornadoNativeArray.ARRAY_HEADER);
+        return switch (tensor.dataType()) {
+            case F32 -> new FP32TornadoTensor(FloatArray.fromSegmentShallow(segment), shape);
+            case F16 -> new FP16TornadoTensor(HalfFloatArray.fromSegmentShallow(segment), shape);
+            case Q8_0 -> new Q8_0TornadoTensor(ByteArray.fromSegmentShallow(segment), shape);
+            case Q4_0 -> new Q4_0TornadoTensor(ByteArray.fromSegmentShallow(segment), shape);
+            default -> null;
+        };
     }
 
     private static TornadoTensor allocate(DataType type, Shape shape) {
