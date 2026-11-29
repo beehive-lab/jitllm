@@ -204,6 +204,75 @@ public class Glm5NextDecodeParityAccelTest {
         assertEquals("greedy agreement", one.agree, two.agree);
     }
 
+    /**
+     * The devices of the tensor-split tests: {@code -Djitllm.test.tp.devices}, by default one
+     * device, which needs no NCCL and must decode exactly as the plan without a split.
+     */
+    private static final String TP_DEVICES = System.getProperty("jitllm.test.tp.devices", "0:0");
+
+    /**
+     * One KDA layer with a dense feed-forward split by tensor: the KDA heads and the hidden units
+     * across the devices, as close to the host as the plan on one device.
+     */
+    @Test
+    public void aKdaLayerSplitByTensorDecodesLikeTheHost() throws Exception {
+        assertSplitByTensorAsCloseAsOneDevice("model-Q8_0-layer0.gguf");
+    }
+
+    /**
+     * One sparse-attention layer with the mixture of experts split by tensor: the attention heads
+     * and the routed experts across the devices.
+     */
+    @Test
+    public void aSparseAttentionLayerSplitByTensorDecodesLikeTheHost() throws Exception {
+        assertSplitByTensorAsCloseAsOneDevice("model-Q8_0-layer3.gguf");
+    }
+
+    /**
+     * The whole tiny model split by tensor: close from the first token, the same greedy choices.
+     */
+    @Test
+    public void theWholeModelSplitByTensorDecodesLikeTheHost() throws Exception {
+        Result r = runSplitByTensor("model-Q8_0.gguf");
+        assertTrue("first token " + r.errors[0], r.errors[0] < 0.05f);
+        assertTrue("greedy choices agree at " + r.agree, r.agree >= r.errors.length * 9 / 10);
+    }
+
+    /**
+     * The medium model with Q4_0 experts in two stacks, split by tensor: each device's run of
+     * experts cut out of the stacks.
+     */
+    @Test
+    public void theMediumModelWithQ4_0ExpertsSplitByTensorDecodesLikeTheHost() throws Exception {
+        Result r = runSplitByTensor(MEDIUM_Q4_0_EXPERTS);
+        assertTrue("first token " + r.errors[0], r.errors[0] < 0.05f);
+        assertTrue("greedy choices agree at " + r.agree, r.agree >= r.errors.length * 9 / 10);
+    }
+
+    // @formatter:off
+    /**
+     * The model split by tensor is as close to the host as the plan on one device: the devices add
+     * their partial sums in another order, which can flip an int8 rounding the way the host and the
+     * device already differ. On one device the split must decode exactly as the plan without one.
+     */
+    // @formatter:on
+    private static void assertSplitByTensorAsCloseAsOneDevice(String modelFile) throws Exception {
+        Result one = run(modelFile);
+        Result split = runSplitByTensor(modelFile);
+        if (!TP_DEVICES.contains(",")) {
+            assertArrayEquals("errors against the host", one.errors, split.errors, 0f);
+            return;
+        }
+        assertTrue(
+                "split " + max(split.errors) + " against one device " + max(one.errors),
+                max(split.errors) <= 2 * max(one.errors) + 0.01f);
+        assertTrue("worst " + max(split.errors), max(split.errors) < 0.05f);
+    }
+
+    private static Result runSplitByTensor(String modelFile) throws Exception {
+        return run(modelFile, 0, 1, false, TP_DEVICES, true);
+    }
+
     private record Result(float[] errors, int agree) {}
 
     /** Positions from {@code from} whose logits agree with the host to float rounding. */
@@ -248,6 +317,21 @@ public class Glm5NextDecodeParityAccelTest {
     private static Result run(
             String modelFile, int prefill, int chunk, boolean prefillDecode, String devices)
             throws Exception {
+        return run(modelFile, prefill, chunk, prefillDecode, devices, false);
+    }
+
+    /**
+     * {@link #run(String, int, int, boolean, String)}, the split by layer or, with {@code
+     * byTensor}, by tensor over NCCL.
+     */
+    private static Result run(
+            String modelFile,
+            int prefill,
+            int chunk,
+            boolean prefillDecode,
+            String devices,
+            boolean byTensor)
+            throws Exception {
         Path file = resource(modelFile);
         int[] tokens =
                 (int[])
@@ -286,7 +370,10 @@ public class Glm5NextDecodeParityAccelTest {
         }
         if (devices != null) {
             System.setProperty(DeviceSplit.DEVICES_PROPERTY, devices);
-            System.setProperty(DeviceSplit.TRANSPORT_PROPERTY, "host");
+            System.setProperty(DeviceSplit.TRANSPORT_PROPERTY, byTensor ? "nccl" : "host");
+            if (byTensor) {
+                System.setProperty(DeviceSplit.MODE_PROPERTY, "tensor");
+            }
         }
         TornadoVMMasterPlan plan;
         try {
@@ -294,6 +381,7 @@ public class Glm5NextDecodeParityAccelTest {
         } finally {
             System.clearProperty(DeviceSplit.DEVICES_PROPERTY);
             System.clearProperty(DeviceSplit.TRANSPORT_PROPERTY);
+            System.clearProperty(DeviceSplit.MODE_PROPERTY);
         }
 
         float[] errors = new float[tokens.length];
