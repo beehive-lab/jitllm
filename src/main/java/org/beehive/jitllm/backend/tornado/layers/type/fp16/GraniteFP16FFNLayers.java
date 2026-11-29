@@ -23,6 +23,7 @@ import org.beehive.jitllm.backend.tornado.kernels.TransformerComputeKernels;
 import org.beehive.jitllm.backend.tornado.kernels.TransformerComputeKernelsLayered;
 import org.beehive.jitllm.backend.tornado.layers.AbstractTransformerLayerTaskGraphs;
 import org.beehive.jitllm.backend.tornado.layers.GraphNames;
+import org.beehive.jitllm.backend.tornado.scheduling.LaneAttentionPolicy;
 import org.beehive.jitllm.backend.tornado.scheduling.SchedulerDetectionService;
 import org.beehive.jitllm.backend.tornado.scheduling.SchedulerType;
 import org.beehive.jitllm.backend.tornado.scheduling.WorkerGridFactory;
@@ -93,8 +94,17 @@ public class GraniteFP16FFNLayers
                     GraphNames.layer(i) + ".qkv_projection", fusedQKVWorker);
             tornadoForwardScheduler.addWorkerGrid(
                     GraphNames.layer(i) + ".rope_and_kv_cache", ropeWithCacheWorker);
-            tornadoForwardScheduler.addWorkerGrid(
-                    GraphNames.layer(i) + ".attention", parallelAttentionWorker);
+            if (laneAttention()) {
+                tornadoForwardScheduler.addWorkerGrid(
+                        GraphNames.layer(i) + ".attention",
+                        LaneAttentionPolicy.worker(
+                                config.numberOfHeads() * State.SPLIT_KV, config.headSize()));
+                tornadoForwardScheduler.addWorkerGrid(
+                        GraphNames.layer(i) + ".attention_combine", parallelAttentionWorker);
+            } else {
+                tornadoForwardScheduler.addWorkerGrid(
+                        GraphNames.layer(i) + ".attention", parallelAttentionWorker);
+            }
             tornadoForwardScheduler.addWorkerGrid(
                     GraphNames.layer(i) + ".attn_output_proj", configDimRowMajorGlobalWorker);
             // === FFN Block ===
@@ -376,7 +386,14 @@ public class GraniteFP16FFNLayers
             // the kernels reading a mapping that no longer exists, silently.
             unifiedLayer.transferToDevice(
                     DataTransferMode.EVERY_EXECUTION, state.workspace.wrapBlockTable);
+            if (laneAttention()) {
+                unifiedLayer.transferToDevice(
+                        DataTransferMode.FIRST_EXECUTION, state.workspace.wrapAttSplit);
+            }
         } else {
+            if (laneAttention()) {
+                unifiedLayer.consumeFromDevice(state.workspace.wrapAttSplit);
+            }
             // Subsequent layers: Consume data already on device from previous layer
             unifiedLayer.consumeFromDevice(
                     // Kernel context
@@ -405,6 +422,41 @@ public class GraniteFP16FFNLayers
 
     private TaskGraph configureAttention(
             TaskGraph unifiedLayer, int layerIndex, GraniteConfiguration config) {
+        if (laneAttention()) {
+            // Split-KV with the lane-cooperative kernel, scored by Granite's attention multiplier
+            // rather than 1/sqrt(headSize); the combine pass merges the partials. The flash kernel
+            // below runs one workgroup per head and walks the whole context in 16-key tiles,
+            // so its cost grows linearly with depth on a handful of workgroups: on an M4 Pro,
+            // Granite-4.0-1B F16 spent 5.1 ms per layer in it at depth 2048 (92% of decode).
+            unifiedLayer.task(
+                    "attention",
+                    LaneAttentionPolicy.scaledKernel(config.headSize()),
+                    context,
+                    state.workspace.wrapQ,
+                    state.workspace.wrapKeyCacheFP16,
+                    state.workspace.wrapValueCacheFP16,
+                    state.workspace.wrapAttSplit,
+                    config.numberOfHeads(),
+                    config.headSize(),
+                    config.kvDim(),
+                    config.kvMul(),
+                    state.workspace.positionHolder,
+                    layerIndex,
+                    state.workspace.wrapBlockTable,
+                    state.kvBlockCfg,
+                    state.kvBlockStride,
+                    State.SPLIT_KV,
+                    config.attentionScale());
+            return unifiedLayer.task(
+                    "attention_combine",
+                    TransformerComputeKernelsLayered::combineSplitKVAttention,
+                    context,
+                    state.workspace.wrapAttSplit,
+                    state.workspace.wrapXb,
+                    config.numberOfHeads(),
+                    config.headSize(),
+                    State.SPLIT_KV);
+        }
         // Metal runs the flash kernel too: processHeadsParallelGranitePaged produces wrong output
         // there (Granite 3.2 2B and 4.0 1B answered with punctuation in both representations).
         if (schedulerType == SchedulerType.NVIDIA
@@ -473,6 +525,13 @@ public class GraniteFP16FFNLayers
     }
 
     // @formatter:on
+
+    /** Whether attention runs the scaled lane-cooperative split-KV kernel. */
+    protected boolean laneAttention() {
+        return useFp16KVCache()
+                && !packedHalf2Attention
+                && LaneAttentionPolicy.scaledLaneCooperativeAttention(config.headSize());
+    }
 
     /** The key cache every graph of this family binds: FP16 when the state holds one. */
     protected Object keyCache() {
