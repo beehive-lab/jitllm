@@ -866,7 +866,11 @@ public class LlamaQ8_0FFNLayers
                     : 0;
         }
         var partitions = state.executionPolicy().splitKvPartitions();
-        if (schedulerType != SchedulerType.NVIDIA) {
+        // Off NVIDIA, the FP16 cache splits only where the lane-cooperative kernel runs (Metal,
+        // 128-wide heads): the per-key FP16 split kernel needs more threadgroup memory than Metal
+        // allows. Without the split, Llama-3.2-3B Q8_0 on an M4 Pro decoded at 4.6 tok/s at depth
+        // 2048, 87% of it in the one-workgroup-per-head kernel.
+        if (schedulerType != SchedulerType.NVIDIA && !laneAttention(config.headSize())) {
             return 0;
         }
         if (partitions.isEmpty()) {
