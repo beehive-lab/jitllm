@@ -2,7 +2,9 @@ package org.beehive.jitllm.backend.tornado.kernels;
 
 import uk.ac.manchester.tornado.api.KernelContext;
 import uk.ac.manchester.tornado.api.math.TornadoMath;
+import uk.ac.manchester.tornado.api.types.HalfFloat;
 import uk.ac.manchester.tornado.api.types.arrays.FloatArray;
+import uk.ac.manchester.tornado.api.types.arrays.HalfFloatArray;
 import uk.ac.manchester.tornado.api.types.arrays.IntArray;
 
 /** Kernels of a tensor split that the layers' own kernels do not cover. */
@@ -104,6 +106,24 @@ public final class TensorParallelKernels {
                     weights.set(base + slot, 0f);
                 }
             }
+        }
+    }
+
+    /**
+     * {@code half[0, n) = x[0, n)} in FP16: a partial sum the devices then add in half the bytes.
+     */
+    public static void toHalf(KernelContext context, FloatArray x, HalfFloatArray half, int n) {
+        int id = context.globalIdx;
+        if (id < n) {
+            half.set(id, new HalfFloat(x.get(id)));
+        }
+    }
+
+    /** {@code x[0, n) = half[0, n)}: the devices' sum back in FP32. */
+    public static void fromHalf(KernelContext context, HalfFloatArray half, FloatArray x, int n) {
+        int id = context.globalIdx;
+        if (id < n) {
+            x.set(id, half.get(id).getFloat32());
         }
     }
 }
