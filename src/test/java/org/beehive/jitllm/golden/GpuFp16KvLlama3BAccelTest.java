@@ -22,8 +22,8 @@ import org.junit.Test;
 /**
  * Llama with 128-wide heads, whose decode attention over the FP16 cache runs split-KV with the
  * lane-cooperative kernel on Metal as well as NVIDIA. Q8_0 and Q4_0 both reach it through {@code
- * LlamaQ8_0FFNLayers.attentionSplits()}. The 1B fixtures cover the 64-wide kernel; these cover
- * the 128-wide one.
+ * LlamaQ8_0FFNLayers.attentionSplits()}. The 1B fixtures cover the 64-wide kernel; these cover the
+ * 128-wide one.
  */
 public class GpuFp16KvLlama3BAccelTest {
 
