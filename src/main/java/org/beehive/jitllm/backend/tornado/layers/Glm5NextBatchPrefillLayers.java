@@ -1361,7 +1361,12 @@ public class Glm5NextBatchPrefillLayers implements BatchPrefillTransformerLayerT
         task(
                 g,
                 p + "router",
-                lanes(batch * experts * 32, 128),
+                groups(
+                        ((batch + Glm5NextBatchKernels.ROUTER_TILE - 1)
+                                        / Glm5NextBatchKernels.ROUTER_TILE)
+                                * ((experts + Glm5NextBatchKernels.ROUTER_TILE - 1)
+                                        / Glm5NextBatchKernels.ROUTER_TILE),
+                        Glm5NextBatchKernels.ROUTER_THREADS),
                 t ->
                         g.task(
                                 t,
@@ -1418,7 +1423,12 @@ public class Glm5NextBatchPrefillLayers implements BatchPrefillTransformerLayerT
         task(
                 g,
                 p + "router",
-                lanes(batch * experts * 32, 128),
+                groups(
+                        ((batch + Glm5NextBatchKernels.ROUTER_TILE - 1)
+                                        / Glm5NextBatchKernels.ROUTER_TILE)
+                                * ((experts + Glm5NextBatchKernels.ROUTER_TILE - 1)
+                                        / Glm5NextBatchKernels.ROUTER_TILE),
+                        Glm5NextBatchKernels.ROUTER_THREADS),
                 t ->
                         g.task(
                                 t,
