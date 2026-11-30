@@ -4,7 +4,7 @@ import org.beehive.jitllm.backend.tornado.pipeline.PipelineTransport;
 import uk.ac.manchester.tornado.api.TaskGraph;
 import uk.ac.manchester.tornado.api.TornadoExecutionPlan;
 import uk.ac.manchester.tornado.api.common.TornadoDevice;
-import uk.ac.manchester.tornado.api.types.arrays.FloatArray;
+import uk.ac.manchester.tornado.api.types.arrays.TornadoNativeArray;
 import uk.ac.manchester.tornado.nccl.Nccl;
 import uk.ac.manchester.tornado.nccl.NcclCommunicator;
 import uk.ac.manchester.tornado.nccl.NcclPlanGroup;
@@ -25,7 +25,7 @@ public final class NcclCollectives implements TensorParallelCollectives {
     }
 
     @Override
-    public void addAllReduce(TaskGraph graph, String name, FloatArray x) {
+    public void addAllReduce(TaskGraph graph, String name, TornadoNativeArray x) {
         graph.libraryTask(name, Nccl::allReduceInPlace, communicator, x, NcclRedOp.SUM);
     }
 

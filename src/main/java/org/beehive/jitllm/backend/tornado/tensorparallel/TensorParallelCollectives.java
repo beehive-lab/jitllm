@@ -4,7 +4,7 @@ import org.beehive.jitllm.backend.tornado.pipeline.PipelineTransport;
 import uk.ac.manchester.tornado.api.TaskGraph;
 import uk.ac.manchester.tornado.api.TornadoExecutionPlan;
 import uk.ac.manchester.tornado.api.common.TornadoDevice;
-import uk.ac.manchester.tornado.api.types.arrays.FloatArray;
+import uk.ac.manchester.tornado.api.types.arrays.TornadoNativeArray;
 
 // @formatter:off
 /**
@@ -25,8 +25,11 @@ public interface TensorParallelCollectives {
     /** The NCCL implementation, compiled only with {@code -Pnccl}. */
     String NCCL_COLLECTIVES = "org.beehive.jitllm.backend.tornado.tensorparallel.NcclCollectives";
 
-    /** Appends to {@code graph} a task named {@code name} that sums {@code x} over the devices. */
-    void addAllReduce(TaskGraph graph, String name, FloatArray x);
+    /**
+     * Appends to {@code graph} a task named {@code name} that sums {@code x} (FP32 or FP16) over
+     * the devices.
+     */
+    void addAllReduce(TaskGraph graph, String name, TornadoNativeArray x);
 
     /** Runs graphs {@code graphs[d]} of every device's plan {@code plans[d]}, together. */
     void execute(TornadoExecutionPlan[] plans, int[][] graphs, boolean cudaGraphs);
@@ -66,7 +69,7 @@ public interface TensorParallelCollectives {
     final class SingleDevice implements TensorParallelCollectives {
 
         @Override
-        public void addAllReduce(TaskGraph graph, String name, FloatArray x) {}
+        public void addAllReduce(TaskGraph graph, String name, TornadoNativeArray x) {}
 
         @Override
         public void execute(TornadoExecutionPlan[] plans, int[][] graphs, boolean cudaGraphs) {
