@@ -355,7 +355,12 @@ public final class Qwen35MoeBatchKernels {
      * {@code row}, and {@code position[token * used + slot]} the sorted row of that assignment.
      * Which row of its expert's range an assignment gets depends on timing, and nothing computed
      * depends on it: every row of a tile is computed from its own token alone, and {@link #combine}
-     * reads each assignment back through {@code position}. Worker: one block of {@link
+     * reads each assignment back through {@code position}.
+     *
+     * <p>An assignment to an expert id of {@code experts} or more (a device of a tensor split sends
+     * there every assignment to an expert another device holds, with weight 0) is neither counted
+     * nor sorted: it takes row 0 as its position, which {@link #combine} weighs by 0, and does not
+     * queue on one counter with every other such assignment. Worker: one block of {@link
      * #GROUP_THREADS} lanes ({@code experts} at most that).
      */
     // @formatter:on
@@ -378,7 +383,10 @@ public final class Qwen35MoeBatchKernels {
         }
         context.localBarrier();
         for (int a = tid; a < total; a += GROUP_THREADS) {
-            context.atomicAdd(counts, ids.get(a), 1);
+            int e = ids.get(a);
+            if (e < experts) {
+                context.atomicAdd(counts, e, 1);
+            }
         }
         context.localBarrier();
         if (tid == 0) {
@@ -400,14 +408,18 @@ public final class Qwen35MoeBatchKernels {
         context.localBarrier();
         for (int a = tid; a < total; a += GROUP_THREADS) {
             int e = ids.get(a);
-            int expected = cursor[e];
-            int seen = context.atomicCAS(cursor, e, expected, expected + 1);
-            while (seen != expected) {
-                expected = seen;
-                seen = context.atomicCAS(cursor, e, expected, expected + 1);
+            if (e < experts) {
+                int expected = cursor[e];
+                int seen = context.atomicCAS(cursor, e, expected, expected + 1);
+                while (seen != expected) {
+                    expected = seen;
+                    seen = context.atomicCAS(cursor, e, expected, expected + 1);
+                }
+                sortedToken.set(expected, a / used);
+                position.set(a, expected);
+            } else {
+                position.set(a, 0);
             }
-            sortedToken.set(expected, a / used);
-            position.set(a, expected);
         }
     }
 
