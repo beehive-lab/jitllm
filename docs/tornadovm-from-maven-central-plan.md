@@ -255,6 +255,12 @@ Work on a new branch from `main` (for example `feat/tornadovm-from-central`).
    documented: `-Paccel-tests` defaults to CUDA off macOS (`-Daccel.backend=opencl` on a Linux
    machine without CUDA); IDEs show the release's API in SDK mode (for `develop` APIs, install it
    into `~/.m2` and set `-Dtornadovm.version`); default builds need the network or a warm `~/.m2`.
+   Linux test (Ubuntu, RTX 5080 Laptop, CUDA 13, no SDK): build and unit tests on JDK 21 and 25,
+   auto-detected CUDA, `--opencl`, CPU, `jitllm4j`, the notice and `scripts/tornadovm.sh` all work.
+   The full `-Paccel-tests` suite could not start: surefire loads every test class in Maven's JVM
+   to scan it (reuseForks=false), and the test class path had no TornadoVM. The base commit fails
+   the same way with an SDK; the accel profile now keeps only the drivers off the test class path,
+   so the full suite runs from Maven Central (with `-Dtornadovm.sdk`, select classes with `-Dtest`).
 7. **Hardware validation** on Linux NVIDIA (CUDA) and Linux Intel/AMD (OpenCL), both JDK lines:
    auto-detection picks the right backend, outputs match the golden tests, throughput matches SDK
    mode.

@@ -452,12 +452,22 @@
                                 <include>**/*AccelTest.java</include>
                             </includes>
                             <useModulePath>false</useModulePath>
-                            <!-- TornadoVM comes from the argument file's module path only. A copy
-                                     on the class path as well would bring its service files: the
-                                     library bindings (cuBLAS, cuDNN, MLX) the argument file of
-                                     another backend leaves out would be found and started. -->
+                            <!-- TornadoVM runs from the argument file's module path, which shadows any
+                                     class-path copy of its packages. Only the drivers stay off the
+                                     class path: their service files would start the backends the
+                                     argument file of another backend leaves out. The rest stays, as
+                                     on an SDK's module path, which holds every library binding
+                                     (cuBLAS, cuDNN, MLX, NCCL) whatever the backend: with
+                                     reuseForks=false surefire loads each test class in Maven's own JVM
+                                     to scan it, and test classes name TornadoVM API and library
+                                     types. (With -Dtornadovm.sdk there is no TornadoVM on the class
+                                     path, and that scan fails for such classes, as it did before
+                                     builds took TornadoVM from Maven Central.) -->
                             <classpathDependencyExcludes combine.self="override">
-                                <classpathDependencyExclude>io.github.beehive-lab:*</classpathDependencyExclude>
+                                <classpathDependencyExclude>io.github.beehive-lab:tornado-drivers-common</classpathDependencyExclude>
+                                <classpathDependencyExclude>io.github.beehive-lab:tornado-drivers-metal</classpathDependencyExclude>
+                                <classpathDependencyExclude>io.github.beehive-lab:tornado-drivers-opencl</classpathDependencyExclude>
+                                <classpathDependencyExclude>io.github.beehive-lab:tornado-drivers-cuda</classpathDependencyExclude>
                             </classpathDependencyExcludes>
                             <!-- One JVM per test class. Device memory a closed session frees
                                      is returned to TornadoVM's buffer provider but not to the
