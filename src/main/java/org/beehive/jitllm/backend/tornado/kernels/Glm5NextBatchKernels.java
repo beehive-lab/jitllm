@@ -865,7 +865,23 @@ public final class Glm5NextBatchKernels {
 
     // ── Feed-forward ──────────────────────────────────────────────────────────
 
-    /** {@code logits_b[e] = router[e] . x_b}, F32, a warp per (row, expert). */
+    /** Rows, experts and dot-product depth of one {@link #routerLogits} tile. */
+    public static final int ROUTER_TILE = 32;
+
+    /** Lanes of a {@link #routerLogits} workgroup: each computes two rows by two experts. */
+    public static final int ROUTER_THREADS = 256;
+
+    // @formatter:off
+    /**
+     * {@code logits_b[e] = router[e] . x_b}, F32, as a GEMM of the chunk's rows by the router's
+     * rows: a workgroup per tile of {@link #ROUTER_TILE} rows by {@link #ROUTER_TILE} experts,
+     * which stages a {@link #ROUTER_TILE}-wide slice of both in local memory per step, so that each
+     * value of {@code x} and of {@code router} is read from memory once per tile, not once per
+     * logit. The sum stays in F32: the top-k picks experts by these logits, and a coarser sum could
+     * pick others. Worker: {@code ceil(batch / 32) * ceil(experts / 32)} groups of {@link
+     * #ROUTER_THREADS} lanes.
+     */
+    // @formatter:on
     public static void routerLogits(
             KernelContext context,
             FloatArray x,
@@ -874,19 +890,59 @@ public final class Glm5NextBatchKernels {
             int dim,
             int experts,
             int batch) {
-        int warp = context.globalIdx >> 5;
-        int lane = context.localIdx & 31;
-        if (warp < batch * experts) {
-            int b = warp / experts;
-            int e = warp - b * experts;
-            float sum = 0.0f;
-            for (int i = lane; i < dim; i += 32) {
-                sum += router.get(e * dim + i) * x.get(b * dim + i);
+        int tid = context.localIdx;
+        int expertTiles = (experts + ROUTER_TILE - 1) / ROUTER_TILE;
+        int rowBase = (context.groupIdx / expertTiles) * ROUTER_TILE;
+        int expertBase = (context.groupIdx - (rowBase / ROUTER_TILE) * expertTiles) * ROUTER_TILE;
+        // A padded stride keeps the lanes reading one column of a tile on distinct banks.
+        float[] xs = context.allocateFloatLocalArray(ROUTER_TILE * (ROUTER_TILE + 1));
+        float[] rs = context.allocateFloatLocalArray(ROUTER_TILE * (ROUTER_TILE + 1));
+        int tx = tid & 15;
+        int ty = tid >> 4;
+        float s00 = 0.0f;
+        float s01 = 0.0f;
+        float s10 = 0.0f;
+        float s11 = 0.0f;
+        for (int k0 = 0; k0 < dim; k0 += ROUTER_TILE) {
+            for (int j = tid; j < ROUTER_TILE * ROUTER_TILE; j += ROUTER_THREADS) {
+                int r = j >> 5;
+                int c = j & 31;
+                int k = k0 + c;
+                int row = rowBase + r;
+                int e = expertBase + r;
+                xs[r * (ROUTER_TILE + 1) + c] =
+                        row < batch && k < dim ? x.get(row * dim + k) : 0.0f;
+                rs[r * (ROUTER_TILE + 1) + c] =
+                        e < experts && k < dim ? router.get(e * dim + k) : 0.0f;
             }
-            sum = warpSum(context, sum);
-            if (lane == 0) {
-                logits.set(warp, sum);
+            context.localBarrier();
+            for (int c = 0; c < ROUTER_TILE; c++) {
+                float a0 = xs[ty * (ROUTER_TILE + 1) + c];
+                float a1 = xs[(ty + 16) * (ROUTER_TILE + 1) + c];
+                float b0 = rs[tx * (ROUTER_TILE + 1) + c];
+                float b1 = rs[(tx + 16) * (ROUTER_TILE + 1) + c];
+                s00 += a0 * b0;
+                s01 += a0 * b1;
+                s10 += a1 * b0;
+                s11 += a1 * b1;
             }
+            context.localBarrier();
+        }
+        int r0 = rowBase + ty;
+        int r1 = r0 + 16;
+        int e0 = expertBase + tx;
+        int e1 = e0 + 16;
+        if (r0 < batch && e0 < experts) {
+            logits.set(r0 * experts + e0, s00);
+        }
+        if (r0 < batch && e1 < experts) {
+            logits.set(r0 * experts + e1, s01);
+        }
+        if (r1 < batch && e0 < experts) {
+            logits.set(r1 * experts + e0, s10);
+        }
+        if (r1 < batch && e1 < experts) {
+            logits.set(r1 * experts + e1, s11);
         }
     }
 
