@@ -1192,6 +1192,9 @@ public class Glm5NextBatchPrefillLayers implements BatchPrefillTransformerLayerT
             ranges[s] = new int[] {lo, lo + count};
             lo += count;
         }
+        // The experts the stacks hold: all of them, or a device's own run of a tensor split; the
+        // grouping leaves out any assignment to an id past them.
+        final int held = ranges[ranges.length - 1][1];
 
         route(g, p, l);
         expertsChosen(g, l, true);
@@ -1209,7 +1212,7 @@ public class Glm5NextBatchPrefillLayers implements BatchPrefillTransformerLayerT
                                 b.sortedToken,
                                 b.position,
                                 b.tiles,
-                                experts,
+                                held,
                                 used,
                                 batch));
         for (int s = 0; s < ranges.length; s++) {
