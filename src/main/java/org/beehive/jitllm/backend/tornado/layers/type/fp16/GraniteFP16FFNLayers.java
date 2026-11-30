@@ -424,10 +424,7 @@ public class GraniteFP16FFNLayers
             TaskGraph unifiedLayer, int layerIndex, GraniteConfiguration config) {
         if (laneAttention()) {
             // Split-KV with the lane-cooperative kernel, scored by Granite's attention multiplier
-            // rather than 1/sqrt(headSize); the combine pass merges the partials. The flash kernel
-            // below runs one workgroup per head and walks the whole context in 16-key tiles,
-            // so its cost grows linearly with depth on a handful of workgroups: on an M4 Pro,
-            // Granite-4.0-1B F16 spent 5.1 ms per layer in it at depth 2048 (92% of decode).
+            // rather than 1/sqrt(headSize); the combine pass merges the partials.
             unifiedLayer.task(
                     "attention",
                     LaneAttentionPolicy.scaledKernel(config.headSize()),
@@ -528,9 +525,8 @@ public class GraniteFP16FFNLayers
 
     /** Whether attention runs the scaled lane-cooperative split-KV kernel. */
     protected boolean laneAttention() {
-        return useFp16KVCache()
-                && !packedHalf2Attention
-                && LaneAttentionPolicy.scaledLaneCooperativeAttention(config.headSize());
+        return laneAttention(
+                config.headSize(), LaneAttentionPolicy::scaledLaneCooperativeAttention);
     }
 
     /** The key cache every graph of this family binds: FP16 when the state holds one. */

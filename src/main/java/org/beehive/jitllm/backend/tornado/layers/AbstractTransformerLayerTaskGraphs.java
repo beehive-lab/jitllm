@@ -19,6 +19,7 @@ package org.beehive.jitllm.backend.tornado.layers;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.function.IntPredicate;
 import java.util.stream.IntStream;
 import org.beehive.jitllm.backend.tornado.device.TornadoDevices;
 import org.beehive.jitllm.backend.tornado.kernels.TransformerComputeKernelsLayered;
@@ -296,13 +297,20 @@ public abstract class AbstractTransformerLayerTaskGraphs<W extends Weights, C ex
 
     /**
      * Whether split-KV decode attention runs the lane-cooperative kernel for {@code headSize}: an
-     * FP16 cache on the NVIDIA path, no request for the packed-half2 variant, and a head width
-     * {@link LaneAttentionPolicy} has a kernel for. The policy also picks that kernel and its grid.
+     * FP16 cache, no request for the packed-half2 variant, and a head width {@link
+     * LaneAttentionPolicy} has a kernel for. The policy also picks that kernel and its grid.
      */
     protected boolean laneAttention(int headSize) {
-        return useFp16KVCache()
-                && !packedHalf2Attention
-                && LaneAttentionPolicy.laneCooperativeAttention(headSize);
+        return laneAttention(headSize, LaneAttentionPolicy::laneCooperativeAttention);
+    }
+
+    /**
+     * {@link #laneAttention(int)} with the policy question a family needs answered, e.g. {@link
+     * LaneAttentionPolicy#scaledLaneCooperativeAttention} for one whose scores are not scaled by
+     * {@code 1/sqrt(headSize)}.
+     */
+    protected boolean laneAttention(int headSize, IntPredicate kernelFor) {
+        return useFp16KVCache() && !packedHalf2Attention && kernelFor.test(headSize);
     }
 
     // ── Binding a layer's weights from the batched-prefill graph that uploaded them ──────────

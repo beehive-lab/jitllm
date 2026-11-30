@@ -165,9 +165,7 @@ public final class LaneAttentionPolicy {
         }
         // Metal: the FP32-cache twin already runs there on the same shuffles, and the 64-thread
         // per-key FP16 kernel needs 34052 bytes of threadgroup memory, past Metal's 32 KB. The
-        // 128- and 64-wide kernels have been verified there; the 96-wide one has not. Without the
-        // 64-wide kernel, Llama-3.2-1B on an M4 Pro spent 1.0 ms per layer at depth 2048 in the
-        // one-workgroup-per-head kernel, 60% of decode.
+        // 128- and 64-wide kernels have been verified there; the 96-wide one has not.
         return (headSize == SUPPORTED_HEAD_SIZE || headSize == NARROW_HEAD_SIZE)
                 && capabilities.supports(DeviceCapability.SUBGROUP_SHUFFLE_32);
     }

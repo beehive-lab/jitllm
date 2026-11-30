@@ -855,9 +855,10 @@ public class LlamaQ8_0FFNLayers
     /**
      * Split-KV partitions per head for attention, or 0 for one workgroup per head. With an FP32
      * cache, split only where the 32-thread split kernel runs (Metal; see {@link
-     * SplitKvAttentionPolicy}). With an FP16 cache, asked for with {@code
-     * -Djitllm.attention.splitKv=true} (and {@code .count}), or taken by default on the NVIDIA path
-     * where the lane-cooperative kernel runs.
+     * SplitKvAttentionPolicy}). With an FP16 cache, split by default wherever {@link
+     * #laneAttention(int)} holds for the head width, on any backend; elsewhere only on the NVIDIA
+     * path and only when asked for with {@code -Djitllm.attention.splitKv=true} (and {@code
+     * .count}).
      */
     protected int attentionSplits() {
         if (!useFp16KVCache()) {
@@ -866,10 +867,9 @@ public class LlamaQ8_0FFNLayers
                     : 0;
         }
         var partitions = state.executionPolicy().splitKvPartitions();
-        // Off NVIDIA, the FP16 cache splits only where the lane-cooperative kernel runs (Metal,
-        // 128-wide heads): the per-key FP16 split kernel needs more threadgroup memory than Metal
-        // allows. Without the split, Llama-3.2-3B Q8_0 on an M4 Pro decoded at 4.6 tok/s at depth
-        // 2048, 87% of it in the one-workgroup-per-head kernel.
+        // Off NVIDIA, the FP16 cache splits only where the lane-cooperative kernel runs (on Metal,
+        // the head widths LaneAttentionPolicy admits): the per-key FP16 split kernel needs more
+        // threadgroup memory than Metal allows.
         if (schedulerType != SchedulerType.NVIDIA && !laneAttention(config.headSize())) {
             return 0;
         }

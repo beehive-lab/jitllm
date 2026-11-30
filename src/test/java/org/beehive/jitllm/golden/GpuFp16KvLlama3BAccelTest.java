@@ -20,11 +20,12 @@ package org.beehive.jitllm.golden;
 import org.junit.Test;
 
 /**
- * Llama with 128-wide heads, whose Q8_0 decode attention over the FP16 cache runs split-KV with the
- * lane-cooperative kernel on Metal as well as NVIDIA. The 1B fixtures have 64-wide heads and never
- * reach that kernel on Metal.
+ * Llama with 128-wide heads, whose decode attention over the FP16 cache runs split-KV with the
+ * lane-cooperative kernel on Metal as well as NVIDIA. Q8_0 and Q4_0 both reach it through {@code
+ * LlamaQ8_0FFNLayers.attentionSplits()}. The 1B fixtures cover the 64-wide kernel; these cover
+ * the 128-wide one.
  */
-public class GpuFp16KvLlama3BQ8AccelTest {
+public class GpuFp16KvLlama3BAccelTest {
 
     @Test
     public void singleToken() throws Exception {
@@ -36,5 +37,17 @@ public class GpuFp16KvLlama3BQ8AccelTest {
     public void batchedPrefill() throws Exception {
         GpuFp16KvPrecision.check(
                 "Llama-3.2-3B-Instruct-Q8_0.gguf", GpuFp16KvPrecision.Mode.BATCHED);
+    }
+
+    @Test
+    public void singleTokenQ4_0() throws Exception {
+        GpuFp16KvPrecision.check(
+                "Llama-3.2-3B-Instruct-Q4_0.gguf", GpuFp16KvPrecision.Mode.SINGLE_TOKEN);
+    }
+
+    @Test
+    public void batchedPrefillQ4_0() throws Exception {
+        GpuFp16KvPrecision.check(
+                "Llama-3.2-3B-Instruct-Q4_0.gguf", GpuFp16KvPrecision.Mode.BATCHED);
     }
 }
