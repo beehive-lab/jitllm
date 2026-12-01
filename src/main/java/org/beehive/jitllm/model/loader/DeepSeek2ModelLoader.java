@@ -156,7 +156,8 @@ public class DeepSeek2ModelLoader extends AbstractModelLoader<DeepSeek2, DeepSee
         if (config.qLoraRank() == 0) {
             throw new ModelLoadException(
                     DiagnosticCode.MODEL_MALFORMED.prefix()
-                            + "deepseek2 without a compressed query (the Lite form) is not supported");
+                            + "deepseek2 without a compressed query (the Lite form) is not"
+                            + " supported");
         }
         return new DeepSeek2(
                 config,

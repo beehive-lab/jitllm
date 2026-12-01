@@ -36,7 +36,6 @@ import org.beehive.jitllm.inference.weights.tornado.Gemma4TornadoWeights;
 import org.beehive.jitllm.model.format.Gemma4ChatFormat;
 import org.beehive.jitllm.model.gemma4.Gemma4;
 import org.beehive.jitllm.model.gemma4.Gemma4Configuration;
-import org.beehive.jitllm.runtime.diagnostics.DiagnosticCode;
 import org.beehive.jitllm.runtime.tensor.DataType;
 import org.beehive.jitllm.runtime.tensor.LongIndexedTensor;
 import org.beehive.jitllm.tensor.standard.ArrayFloatTensor;
@@ -401,5 +400,4 @@ public class Gemma4ModelLoader extends AbstractModelLoader<Gemma4, Gemma4Configu
 
         return new RopeTables(swa.first(), swa.second(), full.first(), full.second());
     }
-
 }
