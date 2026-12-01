@@ -171,8 +171,7 @@ public class ConversationAccelTest {
             Turn freshDivergent = freshTurn(generation, divergent, LONG_NEW);
             System.out.printf(
                     "[REUSE] llama edited last turn: re-encoded %d of %d prompt tokens%n",
-                    rewound.result().promptTokens(),
-                    freshDivergent.result().promptTokens());
+                    rewound.result().promptTokens(), freshDivergent.result().promptTokens());
 
             assertTrue("nothing was generated", !rewound.tokens().isEmpty());
             assertEquals(

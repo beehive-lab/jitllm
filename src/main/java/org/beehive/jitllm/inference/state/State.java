@@ -320,9 +320,9 @@ public abstract class State {
     private volatile org.beehive.jitllm.inference.ContinuationFeed continuationFeed;
 
     /**
-     * How the loop that last ran on this state places a continued turn's tokens, or {@code null}
-     * if no loop has recorded one. A property of the loop the family and policy select, so it is
-     * the same for every turn and every session executing with this state.
+     * How the loop that last ran on this state places a continued turn's tokens, or {@code null} if
+     * no loop has recorded one. A property of the loop the family and policy select, so it is the
+     * same for every turn and every session executing with this state.
      */
     public org.beehive.jitllm.inference.ContinuationFeed continuationFeed() {
         return continuationFeed;

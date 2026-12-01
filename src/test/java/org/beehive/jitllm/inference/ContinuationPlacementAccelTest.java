@@ -41,8 +41,8 @@ import org.junit.Test;
  * the first sample. Every other run must reach the same logits — bit for bit, on the CPU — through
  * a split: a first turn that ingests {@code E[0..k-1]} and "answers" {@code E[k]} (a forced
  * sample), ended either by a stop token or by the budget, and a second turn that continues from a
- * rewound position. If any slot of the cache holds the wrong token, or a slot is left unwritten, the
- * logits move by whole units.
+ * rewound position. If any slot of the cache holds the wrong token, or a slot is left unwritten,
+ * the logits move by whole units.
  *
  * <p>This pins the mapping {@code DelegatingSession.planContinuation} relies on: rewind to {@code
  * R}, and put {@code E[R]} in slot {@code R} again — as the seed for a {@link
@@ -107,9 +107,7 @@ public class ContinuationPlacementAccelTest {
         State referenceState = singleToken(model);
         run(model, referenceState, 0, e, List.of(), reference, n + 4);
         assertEquals(
-                "the loop records its own convention",
-                expected,
-                referenceState.continuationFeed());
+                "the loop records its own convention", expected, referenceState.continuationFeed());
 
         for (boolean stopEnded : new boolean[] {true, false}) {
             String ending = stopEnded ? "stop" : "budget";
@@ -143,10 +141,7 @@ public class ContinuationPlacementAccelTest {
                         "[PLACEMENT] %s %s-ended, continued at position: maxdiff=%.6f%n",
                         expected, ending, diff);
                 boolean exact = expected == ContinuationFeed.PROMPT_ONLY && stopEnded;
-                assertEquals(
-                        "the old continuation shape (" + ending + ")",
-                        exact,
-                        diff == 0f);
+                assertEquals("the old continuation shape (" + ending + ")", exact, diff == 0f);
             }
         }
     }
