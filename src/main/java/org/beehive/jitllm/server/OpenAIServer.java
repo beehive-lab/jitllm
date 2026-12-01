@@ -341,8 +341,8 @@ public final class OpenAIServer implements AutoCloseable {
                 || java.util.Arrays.asList(args).contains("-h")) {
             System.out.println(
                     "Usage: OpenAIServer [serve] --model FILE [--ctx-size|--ctx N (default: model's"
-                        + " own)] [--host 127.0.0.1] [--port 8080] [--gpu] [--continuous-batching"
-                        + " SLOTS (experimental)] [-v]");
+                            + " own)] [--host 127.0.0.1] [--port 8080] [--gpu] [--continuous-batching"
+                            + " SLOTS (experimental)] [-v]");
             return;
         }
         ServerOptions options = ServerOptions.parse(args);

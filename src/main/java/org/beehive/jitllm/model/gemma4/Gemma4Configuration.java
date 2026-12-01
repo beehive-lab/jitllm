@@ -161,7 +161,7 @@ public record Gemma4Configuration(
     public int kvDim() {
         throw new UnsupportedOperationException(
                 "Gemma4 has per-layer head dimensions; use headDim(layer) *"
-                    + " numberOfKeyValueHeads().");
+                        + " numberOfKeyValueHeads().");
     }
 
     @Override
