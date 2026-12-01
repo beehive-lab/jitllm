@@ -970,11 +970,13 @@ public final class OpenAIServer implements AutoCloseable {
                 options.continuousBatching()
                         ? KeyValueAddressing.largestPooledContext(
                                 described.keyValueLayerCount(),
-                                described.kvDim(),
+                                described.keyValueAddressingWidth(),
                                 block,
                                 options.batchSlots())
                         : KeyValueAddressing.largestPrivateContext(
-                                described.keyValueLayerCount(), described.kvDim(), block);
+                                described.keyValueLayerCount(),
+                                described.keyValueAddressingWidth(),
+                                block);
         if (requested > 0) {
             int effective = Math.min(requested, own);
             if (effective > addressable) {
@@ -1004,7 +1006,7 @@ public final class OpenAIServer implements AutoCloseable {
                         case MODEL -> null;
                         case ADDRESSING ->
                                 "one key/value array (a TornadoVM array is int-indexed) holds at"
-                                    + " most "
+                                        + " most "
                                         + fit.addressableContextLength()
                                         + " tokens of this model";
                         case MEMORY_BUDGET ->

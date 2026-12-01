@@ -63,7 +63,7 @@ final class MemoryPreflight {
         int own = config.contextLength();
         int addressable =
                 KeyValueAddressing.largestPrivateContext(
-                        config.keyValueLayerCount(), config.kvDim(), block);
+                        config.keyValueLayerCount(), config.keyValueAddressingWidth(), block);
         int ceiling = Math.min(own, addressable);
         var limit = ceiling < own ? ContextFit.Limit.ADDRESSING : ContextFit.Limit.MODEL;
         ExecutionPolicy policy = options.executionPolicy();
