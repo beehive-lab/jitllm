@@ -105,14 +105,29 @@ log "comparing  candidate (working tree) vs baseline $BASELINE_REF ($BASELINE_SH
 log "procedure  $WARMUP warm-up per side, then $PAIRS interleaved pairs, max_tokens=$MAX_TOKENS"
 log "results    $RESULTS_DIR"
 
+# Builds run offline, from the local Maven repository, so neither side resolves anything new
+# mid-comparison. A side whose dependencies are not cached yet would fail there: since builds take
+# TornadoVM from Maven Central, a candidate or baseline that names a TornadoVM release (or a build
+# plugin) this machine has never built against cannot build offline. Such a side resolves online
+# once, before any measurement, and the log says so.
+# $1 = repository root to build, $2 = build log, $3 = side label.
+build_side() {
+    local root="$1" build_log="$2" label="$3"
+    if ( cd "$root" && mvn -o -q package -DskipTests ) > "$build_log" 2>&1; then
+        return 0
+    fi
+    log "$label: offline build failed; resolving its dependencies online and building again"
+    ( cd "$root" && mvn -q package -DskipTests ) >> "$build_log" 2>&1
+}
+
 log "building candidate (working tree)"
-( cd "$REPO_ROOT" && mvn -o -q package -DskipTests ) > "$RESULTS_DIR/build-candidate.log" 2>&1 \
+build_side "$REPO_ROOT" "$RESULTS_DIR/build-candidate.log" candidate \
     || die "candidate build failed — see $RESULTS_DIR/build-candidate.log"
 
 log "checking out and building baseline $BASELINE_SHA in a throwaway worktree"
 git -C "$REPO_ROOT" worktree add --detach "$WORKTREE" "$BASELINE_REF" > "$RESULTS_DIR/worktree.log" 2>&1 \
     || die "could not create the baseline worktree — see $RESULTS_DIR/worktree.log"
-( cd "$WORKTREE" && mvn -o -q package -DskipTests ) > "$RESULTS_DIR/build-baseline.log" 2>&1 \
+build_side "$WORKTREE" "$RESULTS_DIR/build-baseline.log" baseline \
     || die "baseline build failed — see $RESULTS_DIR/build-baseline.log"
 
 # TornadoVM for both sides. A build stages TornadoVM from Maven Central in target/tornadovm, and its
