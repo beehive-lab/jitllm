@@ -53,6 +53,8 @@ public enum DiagnosticCode {
     CONTEXT_LENGTH_EXCEEDED("GPUL-MEM-002"),
     /** The key/value pool has no free blocks for a reservation admission allowed. */
     KV_POOL_EXHAUSTED("GPUL-MEM-003"),
+    /** A context whose key/value cache is larger than one device array can address. */
+    KV_CACHE_NOT_ADDRESSABLE("GPUL-MEM-004"),
 
     // ── model files and providers ────────────────────────────────────────────
     /** The file is not a model this build can read, or is truncated. */

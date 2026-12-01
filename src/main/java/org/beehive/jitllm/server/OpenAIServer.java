@@ -39,7 +39,11 @@ import org.beehive.jitllm.api.LocalModel;
 import org.beehive.jitllm.api.LocalModels;
 import org.beehive.jitllm.api.ModelOptions;
 import org.beehive.jitllm.integration.cli.StartupDiagnostics;
+import org.beehive.jitllm.model.Configuration;
 import org.beehive.jitllm.model.Model;
+import org.beehive.jitllm.model.loader.ModelLoader;
+import org.beehive.jitllm.runtime.memory.KeyValueAddressing;
+import org.beehive.jitllm.runtime.memory.KeyValueReservation;
 
 /**
  * OpenAI-compatible HTTP server for jitllm, built on the JDK {@link HttpServer} (no external
@@ -336,7 +340,9 @@ public final class OpenAIServer implements AutoCloseable {
         if (java.util.Arrays.asList(args).contains("--help")
                 || java.util.Arrays.asList(args).contains("-h")) {
             System.out.println(
-                    "Usage: OpenAIServer [serve] --model FILE [--ctx-size|--ctx N (default: model's own)] [--host 127.0.0.1] [--port 8080] [--gpu] [--continuous-batching SLOTS (experimental)] [-v]");
+                    "Usage: OpenAIServer [serve] --model FILE [--ctx-size|--ctx N (default: model's"
+                        + " own)] [--host 127.0.0.1] [--port 8080] [--gpu] [--continuous-batching"
+                        + " SLOTS (experimental)] [-v]");
             return;
         }
         ServerOptions options = ServerOptions.parse(args);
@@ -348,17 +354,19 @@ public final class OpenAIServer implements AutoCloseable {
         Path path = config.model();
         String served = path.getFileName().toString().replaceAll("\\.gguf$", "");
         ModelOptions modelOptions = config.modelOptions();
+        // Decided before any weight is read: an explicit window that cannot fit fails now, and
+        // without --ctx-size the longest window that fits is used rather than the model's own.
+        int chosenContext =
+                chooseContextLength(path, config.contextLength(), options, modelOptions);
+        modelOptions = withContextLength(modelOptions, chosenContext);
         OpenAIServer server;
         if (options.continuousBatching()) {
             System.err.println(ServerOptions.CONTINUOUS_BATCHING_WARNING);
-            Model model =
-                    loadModel(
-                            path, loaderContextLength(config.contextLength()), true, config.gpu());
+            Model model = loadModel(path, loaderContextLength(chosenContext), true, config.gpu());
             long loadNs = System.nanoTime() - startedNs;
             // The engine needs a concrete window; the facade path reads its own back after load.
             int contextLength =
-                    resolveContextLength(
-                            config.contextLength(), model.configuration().contextLength());
+                    resolveContextLength(chosenContext, model.configuration().contextLength());
             if (model.weights().dataType() != org.beehive.jitllm.runtime.tensor.DataType.F16) {
                 throw new IllegalArgumentException(
                         "Continuous batching requires FP16 Llama/Qwen3 weights");
@@ -941,6 +949,102 @@ public final class OpenAIServer implements AutoCloseable {
         } catch (RuntimeException failure) {
             sendError(ex, 500, "decision failed: " + failure.getMessage());
         }
+    }
+
+    /**
+     * The window to load. An explicit {@code requested} window is kept (the loaders clamp it to the
+     * model's own) unless one key/value array cannot hold it, which is a coded error before the
+     * load. Without one ({@code 0}), the longest window that fits: the model's own unless the array
+     * limit or the GPU memory budget is shorter, as {@link LocalModels#largestFittingContext}
+     * predicts from metadata. Says on stderr which it chose and why.
+     */
+    static int chooseContextLength(
+            Path path, int requested, ServerOptions options, ModelOptions modelOptions)
+            throws IOException {
+        Configuration described = ModelLoader.describe(path, -1).configuration();
+        int own = described.contextLength();
+        int block = KeyValueReservation.BLOCK_SIZE_TOKENS;
+        // Continuous batching keeps every slot in one pooled array; the default path gives each
+        // session its own.
+        int addressable =
+                options.continuousBatching()
+                        ? KeyValueAddressing.largestPooledContext(
+                                described.keyValueLayerCount(),
+                                described.kvDim(),
+                                block,
+                                options.batchSlots())
+                        : KeyValueAddressing.largestPrivateContext(
+                                described.keyValueLayerCount(), described.kvDim(), block);
+        if (requested > 0) {
+            int effective = Math.min(requested, own);
+            if (effective > addressable) {
+                throw new IllegalArgumentException(
+                        KeyValueAddressing.tooLongMessage(effective, addressable));
+            }
+            return requested;
+        }
+        int chosen;
+        String why;
+        if (options.continuousBatching()) {
+            chosen = Math.min(own, addressable);
+            if (chosen < own) chosen = chosen >= 4096 ? chosen / 1024 * 1024 : chosen;
+            why =
+                    chosen < own
+                            ? options.batchSlots()
+                                    + " slots of key/value cache in one TornadoVM array hold at"
+                                    + " most "
+                                    + addressable
+                                    + " tokens each"
+                            : null;
+        } else {
+            var fit = LocalModels.largestFittingContext(path, withExtraSession(modelOptions));
+            chosen = fit.contextLength();
+            why =
+                    switch (fit.limitedBy()) {
+                        case MODEL -> null;
+                        case ADDRESSING ->
+                                "one key/value array (a TornadoVM array is int-indexed) holds at"
+                                    + " most "
+                                        + fit.addressableContextLength()
+                                        + " tokens of this model";
+                        case MEMORY_BUDGET ->
+                                "the GPU memory budget ("
+                                        + System.getProperty("tornado.device.memory", "unset")
+                                        + ", --gpu-memory) holds the weights and caches up to this"
+                                        + " window";
+                    };
+        }
+        System.err.println(
+                why == null
+                        ? "[server] context " + chosen + " tokens (the model's own window)"
+                        : "[server] context "
+                                + chosen
+                                + " tokens; the model supports "
+                                + own
+                                + ", but "
+                                + why
+                                + ". Set --ctx-size to choose another.");
+        return chosen;
+    }
+
+    /** {@code options} with its context length set to {@code contextLength}. */
+    private static ModelOptions withContextLength(ModelOptions options, int contextLength) {
+        ModelOptions.Builder b =
+                ModelOptions.builder()
+                        .contextLength(contextLength)
+                        .maxConcurrentSessions(options.maxConcurrentSessions())
+                        .thinkingMode(options.thinkingMode());
+        if (options.executionPolicy() != null
+                && !options.executionPolicy()
+                        .equals(
+                                org.beehive.jitllm.runtime.policy.ExecutionPolicy
+                                        .fromSystemProperties())) {
+            b.executionPolicy(options.executionPolicy());
+        }
+        if (options.storageOptions() != null) b.storageOptions(options.storageOptions());
+        if (options.backend() != null) b.backend(options.backend());
+        if (options.device() != null) b.device(options.device());
+        return b.build();
     }
 
     /** {@code options} with room for one more concurrent session. */
