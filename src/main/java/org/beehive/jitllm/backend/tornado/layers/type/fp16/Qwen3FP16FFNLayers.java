@@ -526,7 +526,7 @@ public class Qwen3FP16FFNLayers
                         state.workspace.wrapBlockTable,
                         state.kvBlockCfg,
                         state.kvBlockStride, // context length
-                        attentionSplits); // number of KV splits per head
+                        laneAttention ? LaneAttentionPolicy.splitsArgument(attentionSplits, nEmbdHead) : attentionSplits); // number of KV splits per head
             } else {
                 unifiedLayer.task(
                         tp + attentionTaskName(),

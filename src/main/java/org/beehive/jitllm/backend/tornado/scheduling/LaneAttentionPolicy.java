@@ -220,6 +220,18 @@ public final class LaneAttentionPolicy {
     static final int WARPS_128 =
             Math.max(1, Math.min(16, Integer.getInteger("jitllm.attention.laneWarps", WARPS_PER_GROUP)));
 
+    /**
+     * The fewest keys a split of the 128-wide FP16-cache kernel takes, from {@code
+     * jitllm.attention.minChunk} (0: every split gets a share of the context). On a short context
+     * the later splits then get no keys and contribute nothing to the combine.
+     */
+    static final int MIN_CHUNK = Math.max(0, Math.min(0x7FFF, Integer.getInteger("jitllm.attention.minChunk", 0)));
+
+    /** The split-count argument of the 128-wide FP16-cache kernel: {@code splits} and {@link #MIN_CHUNK}. */
+    public static int splitsArgument(int splits, int headSize) {
+        return headSize == SUPPORTED_HEAD_SIZE ? splits | (MIN_CHUNK << 16) : splits;
+    }
+
     /** The grid for {@code groups} (head, split) pairs of a {@code headSize}-wide head. */
     public static WorkerGrid worker(int groups, int headSize) {
         int warps =

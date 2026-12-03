@@ -917,8 +917,12 @@ public class TransformerPagedKvKernels {
             IntArray blockTable,
             int blockCfg,
             int blockStride,
-            int nSplits) {
+            int splitsArgument) {
 
+        // splitsArgument: the split count in the low 16 bits and, in the high bits, the fewest keys
+        // a split takes (LaneAttentionPolicy.splitsArgument); 0 spreads the context over every split.
+        final int nSplits = splitsArgument & 0xFFFF;
+        final int minChunk = splitsArgument >>> 16;
         final int MAX_WARPS = 16;
         final int HEAD = 128;
 
@@ -939,7 +943,7 @@ public class TransformerPagedKvKernels {
         int pos = positionHolder.get(0);
         int slot = positionHolder.get(1);
         int seqLen = pos + 1;
-        int chunk = (seqLen + nSplits - 1) / nSplits;
+        int chunk = Math.max((seqLen + nSplits - 1) / nSplits, minChunk);
         int startPos = s * chunk;
         int endPos = Math.min(startPos + chunk, seqLen); // exclusive
 
