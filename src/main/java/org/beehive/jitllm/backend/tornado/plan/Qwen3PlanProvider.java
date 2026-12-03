@@ -136,7 +136,8 @@ public final class Qwen3PlanProvider implements TornadoPlanProvider {
         // Every quantized type through cuBLAS over the same FP16-decoded weights; on MLX only
         // Q8_0 until part 5 (decision 2), so a Metal session with any other file runs the JIT
         // kernels.
-        return BackendId.CUDA.equals(backend)
+        // On HIP the same GEMMs run on hipBLAS.
+        return BackendId.CUDA.equals(backend) || BackendId.HIP.equals(backend)
                 ? TornadoSupportSets.F16_AND_NATIVE_QUANTIZED
                 : Set.of();
     }

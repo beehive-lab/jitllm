@@ -26,7 +26,10 @@ import org.beehive.jitllm.runtime.policy.ExecutionPolicy;
 import uk.ac.manchester.tornado.api.common.LibraryTaskDescriptor;
 import uk.ac.manchester.tornado.api.runtime.TornadoRuntimeProvider;
 import uk.ac.manchester.tornado.api.types.arrays.HalfFloatArray;
+import org.beehive.jitllm.backend.tornado.device.TornadoDevices;
+import org.beehive.jitllm.runtime.backend.BackendId;
 import uk.ac.manchester.tornado.cublas.provider.CuBlasLibraryProvider;
+import uk.ac.manchester.tornado.cublas.provider.HipBlasLibraryProvider;
 import uk.ac.manchester.tornado.cudnn.CuDnn;
 import uk.ac.manchester.tornado.cudnn.provider.CuDnnLibraryProvider;
 import uk.ac.manchester.tornado.runtime.common.TornadoXPUDevice;
@@ -402,15 +405,32 @@ public final class NativePrefillSupport {
      */
     private static final class Probe {
 
-        /** cuBLAS answers for itself: the provider dlopens the library and reports the result. */
+        /** Whether the device in use is an AMD GPU, where hipBLAS stands in for cuBLAS. */
+        private static final boolean HIP = hip();
+
+        /**
+         * cuBLAS (hipBLAS on HIP) answers for itself: the provider dlopens the library and reports
+         * the result.
+         */
         private static final boolean CUBLAS =
-                LibraryProbe.loads(CuBlasLibraryProvider::isAvailable);
+                HIP
+                        ? LibraryProbe.loads(HipBlasLibraryProvider::isAvailable)
+                        : LibraryProbe.loads(CuBlasLibraryProvider::isAvailable);
 
         /**
          * Whether cuDNN itself is reachable. Necessary and <b>not</b> sufficient for the fused
          * attention, which additionally needs a shim that may be absent, stubbed or unusable for
          * the shape — see {@link #nativeAttention(SdpaShape)}.
          */
-        private static final boolean CUDNN = LibraryProbe.loads(CuDnnLibraryProvider::isAvailable);
+        private static final boolean CUDNN =
+                !HIP && LibraryProbe.loads(CuDnnLibraryProvider::isAvailable);
+
+        private static boolean hip() {
+            try {
+                return BackendId.HIP.equals(TornadoDevices.target().backend());
+            } catch (RuntimeException | LinkageError e) {
+                return false;
+            }
+        }
     }
 }
