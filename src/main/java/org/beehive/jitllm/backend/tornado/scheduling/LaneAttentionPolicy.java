@@ -153,8 +153,8 @@ public final class LaneAttentionPolicy {
 
     /**
      * Whether a lane-cooperative kernel may be used for this head width on the active device: CUDA
-     * for every width with a kernel, and Metal for the 128-wide one, where it is the FP16 cache's
-     * split-KV decode attention.
+     * for every width with a kernel, and Metal for the 128- and 64-wide ones, where they are the
+     * FP16 cache's split-KV decode attention.
      *
      * @param headSize the model's head width; anything but 64, 96 or 128 is refused
      */
@@ -164,9 +164,9 @@ public final class LaneAttentionPolicy {
             return headSize == 64 || headSize == 96 || headSize == 128;
         }
         // Metal: the FP32-cache twin already runs there on the same shuffles, and the 64-thread
-        // per-key FP16 kernel needs 34052 bytes of threadgroup memory, past Metal's 32 KB. Only the
-        // 128-wide kernel has been verified there.
-        return headSize == SUPPORTED_HEAD_SIZE
+        // per-key FP16 kernel needs 34052 bytes of threadgroup memory, past Metal's 32 KB. The
+        // 128- and 64-wide kernels have been verified there; the 96-wide one has not.
+        return (headSize == SUPPORTED_HEAD_SIZE || headSize == NARROW_HEAD_SIZE)
                 && capabilities.supports(DeviceCapability.SUBGROUP_SHUFFLE_32);
     }
 

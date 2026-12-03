@@ -30,7 +30,7 @@ application, for one) picks it up:
 
 | File | What it covers |
 |---|---|
-| `META-INF/native-image/io.github.beehive-lab/jitllm/native-image.properties` | builder flags: FFM with shared arenas, `-H:-VectorAPISupport` (incompatible with shared arenas), `-Djitllm.VectorBitSize=0` with `FloatTensor` initialized at build time (the CPU path runs scalar code), and `JitllmNativeImageFeature` |
+| `META-INF/native-image/io.github.beehive-lab/jitllm/native-image.properties` | builder flags: FFM without shared arenas, `-H:-VectorAPISupport` (GraalVM's vector loads from memory-mapped weights crash), `-Djitllm.VectorBitSize=0` with `FloatTensor` initialized at build time (the CPU path runs scalar code), and `JitllmNativeImageFeature` |
 | `JitllmNativeImageFeature` | scans jitllm's classes at build time: every class loadable by name, every class with task lambdas (`$deserializeLambda$`) registered as lambda-capturing — TornadoVM resolves kernels through `SerializedLambda` |
 | `…/jitllm/reachability-metadata.json` | jitllm's class files as resources: TornadoVM compiles kernels from their bytecode |
 | `…/jitllm/tornadovm/reachability-metadata.json` | what TornadoVM 8 and the JDK need (reflection, resources, FFM downcalls), recorded on the CUDA, OpenCL and Metal backends. TornadoVM ships no metadata yet; refresh it with `scripts/native-image.sh trace` after a TornadoVM upgrade |
@@ -48,19 +48,27 @@ soon as on the JVM. Larger models are ready later: Q8_0 models because the image
 for MLX more slowly (Llama-3.2-3B Q8_0: 5.4 s against 3.9 s), and Qwen3-4B F16 in its host-to-device
 uploads (6.0 s against 4.5 s).
 
-The image is built without the Vector API: GraalVM rejects `-H:+VectorAPISupport` together with shared
-arena support ("Support for Arena.ofShared is not available with Vector API support"), and TornadoVM
-opens shared arenas (`CUDAContext`, `OCLContext`, `CuBlasLtNativeLib`). Only jitllm's CPU path uses the
-Vector API; the GPU path is unaffected. In the image the CPU path runs scalar code instead: the
-properties file sets `-Djitllm.VectorBitSize=0` and initializes `FloatTensor` at build time, so the
+The image is built without the Vector API. GraalVM CE 25.2.4 builds it with `-H:+VectorAPISupport`, but
+on macOS/AArch64 every CPU run then crashes with SIGBUS in `ShortVector.fromMemorySegment`, called from
+`FP16FloatTensor.vectorDot`: the faulting address is the memory-mapped weight's native address plus the
+image's heap base, so the image reads the off-heap segment as if it were on the heap. Only jitllm's CPU
+path uses the Vector API; the GPU path is unaffected. In the image the CPU path runs scalar code instead:
+the properties file sets `-Djitllm.VectorBitSize=0` and initializes `FloatTensor` at build time, so the
 width is fixed when the image is built and `-Djitllm.VectorBitSize` at run time has no effect. CPU
 inference in an image is 6-23× slower than on the JVM (Qwen3-0.6B and Llama-3.2-1B, on an RTX 5070 Ti
 machine and on Apple Silicon). This applies to any native image built with the jitllm jar, a Quarkus
 application included; use the GPU path, or the JVM for CPU inference.
 
-Profile-guided optimization (Oracle GraalVM) builds only with sampling: `--pgo-instrument` fails in
-the shared-arena phase (`After inserting all session checks call Unsafe.convEndian was not inlined and
-could access a session`, at a different `MemorySegment` access in each build, TornadoVM's included).
+Shared arenas are no longer the obstacle: TornadoVM 8.2.0 opens an automatic arena instead of a shared
+one when it runs in an image, and jitllm itself uses only automatic arenas, so the image is built
+without `-H:+SharedArenaSupport`. (Earlier TornadoVM releases opened shared arenas, which GraalVM does
+not allow together with the Vector API.)
+
+Profile-guided optimization (Oracle GraalVM) was tested while the image still had shared-arena
+support, and then built only with sampling: `--pgo-instrument` failed in the shared-arena phase
+(`After inserting all session checks call Unsafe.convEndian was not inlined and could access a
+session`, at a different `MemorySegment` access in each build, TornadoVM's included); it has not been
+tried again without that support.
 `--pgo-sampling` works: add it to the `native-image` command, run the image on each model you serve
 with `-XX:ProfilesDumpFile=<model>.iprof`, then rebuild with `--pgo=<the .iprof files, comma-separated>`.
 On the 19 models below it gains nothing over the plain Oracle image (startup +3%, prefill +2%, decode

@@ -417,9 +417,8 @@ public class GraniteQ8_0FFNLayers
 
     /** Whether attention runs the scaled lane-cooperative split-KV kernel. */
     private boolean laneAttention() {
-        return useFp16KVCache()
-                && !packedHalf2Attention
-                && LaneAttentionPolicy.scaledLaneCooperativeAttention(config.headSize());
+        return laneAttention(
+                config.headSize(), LaneAttentionPolicy::scaledLaneCooperativeAttention);
     }
 
     /** Adjacent decode layers per graph, which removes all but one host round trip per group. */

@@ -72,6 +72,10 @@ public class GraniteFP16FFNLayersDecode extends GraniteFP16FFNLayers {
                     state.workspace.wrapXbFP16);
             layer.consumeFromDevice(GraphNames.DECODE_ACTIVATION, keyCache(), valueCache());
             layer.consumeFromDevice(GraphNames.DECODE_ACTIVATION, state.workspace.wrapBlockTable);
+            if (laneAttention()) {
+                layer.transferToDevice(
+                        DataTransferMode.FIRST_EXECUTION, state.workspace.wrapAttSplit);
+            }
         } else {
             String pred = layerGraphName(layerIndex - 1);
             layer.consumeFromDevice(
@@ -89,6 +93,9 @@ public class GraniteFP16FFNLayersDecode extends GraniteFP16FFNLayers {
                     state.workspace.positionHolder,
                     state.workspace.wrapXbFP16);
             layer.consumeFromDevice(pred, state.workspace.wrapBlockTable);
+            if (laneAttention()) {
+                layer.consumeFromDevice(pred, state.workspace.wrapAttSplit);
+            }
         }
         return layer;
     }
