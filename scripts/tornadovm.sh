@@ -9,6 +9,9 @@
 # macOS, else CUDA where the NVIDIA driver library (libcuda) and NVRTC (from the CUDA toolkit) are
 # installed, else OpenCL. With no GPU library at all it warns and uses the OpenCL argfile, which
 # serves CPU runs and builds (a CPU run never starts a TornadoVM driver), as the launchers do.
+# The staged copy is for one JDK line (tornadovm.jdk.suffix): it is refused, with the fix, on a JDK of
+# the other line, checked on TORNADOVM_JAVA_HOME (set it to the JDK the script will run, as
+# native-image.sh does with GRAALVM_HOME) or else JAVA_HOME; neither set skips the check.
 # Written for bash 3.2, macOS's /bin/bash, under set -euo pipefail.
 #
 #   . scripts/tornadovm.sh
@@ -85,10 +88,35 @@ tornadovm_default_backend() {
   esac
 }
 
+tornadovm_java_major() { # <java home>; prints the JDK's feature release (21, 25, ...), or nothing
+  [ -f "$1/release" ] || return 0
+  sed -n 's/^JAVA_VERSION="\{0,1\}\([0-9][0-9]*\).*/\1/p' "$1/release" | head -1
+}
+
+tornadovm_check_jdk() { # <staged dir>; fails, saying why, when the JDK to run cannot read the staged jars
+  local home="${TORNADOVM_JAVA_HOME:-${JAVA_HOME:-}}" suffix major reason=""
+  [ -n "$home" ] || return 0
+  suffix=$(tornadovm_staged_property "$1" tornadovm.jdk.suffix)
+  major=$(tornadovm_java_major "$home")
+  [ -n "$major" ] || return 0
+  # TornadoVM's JDK 21 line is compiled with preview features, which pins it to JDK 21; the
+  # jdk22plus line is Java 22 bytecode. Same rule as the launchers.
+  if [ "$suffix" = "-jdk21" ] && [ "$major" -ne 21 ]; then
+    reason="it was staged for JDK 21 (TornadoVM -jdk21, preview class files), and $home is JDK $major"
+  elif [ "$suffix" = "-jdk22plus" ] && [ "$major" -lt 22 ]; then
+    reason="it was staged for JDK 22 and newer (TornadoVM -jdk22plus), and $home is JDK $major"
+  fi
+  if [ -n "$reason" ]; then
+    echo "cannot run the TornadoVM in $1: $reason. Rebuild with ./mvnw clean package on the JDK you run with." >&2
+    return 1
+  fi
+}
+
 tornadovm_resolve() { # <jitllm root>
   local staged="$1/target/tornadovm"
   if [ -f "$staged/tornadovm.properties" ]; then
     TORNADOVM_SOURCE=central
+    tornadovm_check_jdk "$staged" || return 1
     if [ -n "${JITLLM_BACKEND:-}" ]; then
       TORNADOVM_BACKEND=$JITLLM_BACKEND
     elif TORNADOVM_BACKEND=$(tornadovm_default_backend); then

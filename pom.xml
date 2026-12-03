@@ -895,7 +895,11 @@
                         <groupId>org.apache.maven.plugins</groupId>
                         <artifactId>maven-dependency-plugin</artifactId>
                         <version>3.8.1</version>
-                        <!-- The copy options are set per execution, never on the plugin: plugin-level
+                        <!-- Each execution copies the provided dependencies, TornadoVM's own included
+                                 (a third-party library a future TornadoVM release needs comes along),
+                                 except GraalVM's native-image API, the one provided dependency that is
+                                 not TornadoVM. Test-scope dependencies are not provided, so never copied.
+                                 The copy options are set per execution, never on the plugin: plugin-level
                                  configuration also applies to dependency:* goals run from the command
                                  line (dependency:build-classpath in scripts/regenerate-goldens.sh), and
                                  would win over their -Dmdep.* options. -->
@@ -908,7 +912,8 @@
                                 <phase>generate-resources</phase>
                                 <configuration>
                                     <outputDirectory>${tornadovm.runtime.dir}/common</outputDirectory>
-                                    <includeGroupIds>io.github.beehive-lab</includeGroupIds>
+                                    <includeScope>provided</includeScope>
+                                    <excludeGroupIds>org.graalvm.sdk</excludeGroupIds>
                                     <stripVersion>true</stripVersion>
                                     <overWriteReleases>true</overWriteReleases>
                                     <overWriteSnapshots>true</overWriteSnapshots>
@@ -924,7 +929,8 @@
                                 <phase>generate-resources</phase>
                                 <configuration>
                                     <outputDirectory>${tornadovm.runtime.dir}/metal</outputDirectory>
-                                    <includeGroupIds>io.github.beehive-lab</includeGroupIds>
+                                    <includeScope>provided</includeScope>
+                                    <excludeGroupIds>org.graalvm.sdk</excludeGroupIds>
                                     <stripVersion>true</stripVersion>
                                     <overWriteReleases>true</overWriteReleases>
                                     <overWriteSnapshots>true</overWriteSnapshots>
@@ -940,7 +946,8 @@
                                 <phase>generate-resources</phase>
                                 <configuration>
                                     <outputDirectory>${tornadovm.runtime.dir}/cuda</outputDirectory>
-                                    <includeGroupIds>io.github.beehive-lab</includeGroupIds>
+                                    <includeScope>provided</includeScope>
+                                    <excludeGroupIds>org.graalvm.sdk</excludeGroupIds>
                                     <stripVersion>true</stripVersion>
                                     <overWriteReleases>true</overWriteReleases>
                                     <overWriteSnapshots>true</overWriteSnapshots>
@@ -956,7 +963,8 @@
                                 <phase>generate-resources</phase>
                                 <configuration>
                                     <outputDirectory>${tornadovm.runtime.dir}/opencl</outputDirectory>
-                                    <includeGroupIds>io.github.beehive-lab</includeGroupIds>
+                                    <includeScope>provided</includeScope>
+                                    <excludeGroupIds>org.graalvm.sdk</excludeGroupIds>
                                     <stripVersion>true</stripVersion>
                                     <overWriteReleases>true</overWriteReleases>
                                     <overWriteSnapshots>true</overWriteSnapshots>

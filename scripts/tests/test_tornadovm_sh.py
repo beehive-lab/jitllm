@@ -16,7 +16,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from test_launcher_tornadovm import make_sdk, stage
+from test_launcher_tornadovm import make_java_home, make_sdk, stage
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 BASH = "/bin/bash" if os.path.exists("/bin/bash") else shutil.which("bash")
@@ -38,12 +38,38 @@ class TornadoVMShell(unittest.TestCase):
                       'echo "source=$TORNADOVM_SOURCE backend=$TORNADOVM_BACKEND argfile=$TORNADOVM_ARGFILE '
                       'version=$TORNADOVM_VERSION"')
             run_env = {k: v for k, v in os.environ.items()
-                       if k not in ("TORNADOVM_HOME", "JITLLM_BACKEND", "CUDA_PATH", "CUDA_HOME", "CUDA_ROOT")}
+                       if k not in ("TORNADOVM_HOME", "JITLLM_BACKEND", "CUDA_PATH", "CUDA_HOME", "CUDA_ROOT",
+                                    "JAVA_HOME", "TORNADOVM_JAVA_HOME")}
             run_env["PATH"] = bin_dir + os.pathsep + run_env.get("PATH", "")
             run_env.update(env or {})
             r = subprocess.run([BASH, "-c", script], capture_output=True, text=True, env=run_env, timeout=60)
         fields = dict(kv.split("=", 1) for kv in r.stdout.split() if "=" in kv)
         return r.returncode, fields, r.stderr
+
+    def test_a_jdk22plus_staging_on_jdk_21_says_to_rebuild(self):
+        with tempfile.TemporaryDirectory() as root:
+            stage(root)
+            code, _, err = self.resolve(root, ["libOpenCL.so.1"], env={"JAVA_HOME": make_java_home(root, "21.0.10")})
+        self.assertNotEqual(0, code)
+        self.assertIn("./mvnw clean package", err)
+        self.assertIn("JDK 21", err)
+
+    def test_the_jdk_checked_can_be_another_than_java_home(self):
+        # native-image.sh runs GRAALVM_HOME and points TORNADOVM_JAVA_HOME at it.
+        with tempfile.TemporaryDirectory() as root:
+            stage(root)
+            code, v, err = self.resolve(root, ["libOpenCL.so.1"], env={
+                "JAVA_HOME": make_java_home(root, "21.0.10"),
+                "TORNADOVM_JAVA_HOME": make_java_home(root + "/graal", "25.0.2")})
+        self.assertEqual(0, code, err)
+        self.assertEqual("opencl", v["backend"])
+
+    def test_a_jdk21_staging_on_jdk_21_passes(self):
+        with tempfile.TemporaryDirectory() as root:
+            stage(root, jdk_suffix="-jdk21")
+            code, v, err = self.resolve(root, ["libOpenCL.so.1"], env={"JAVA_HOME": make_java_home(root, "21.0.10")})
+        self.assertEqual(0, code, err)
+        self.assertEqual("8.2.0-jdk21", v["version"])
 
     def test_cuda_with_nvrtc_from_the_linker_cache(self):
         with tempfile.TemporaryDirectory() as root:

@@ -34,6 +34,7 @@ set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 . "$ROOT/scripts/tornadovm.sh"
+TORNADOVM_JAVA_HOME=$GRAALVM_HOME   # the JDK this script runs: check the staged JDK line against it
 tornadovm_resolve "$ROOT" || exit 2
 MAIN=org.beehive.jitllm.JitllmApp
 # The most recently built jar, not the alphabetically first: target/ may still hold one from an older version.

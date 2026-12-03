@@ -290,16 +290,16 @@ jobs:
           if [ "${{ matrix.backend }}" = metal ]; then FLAGS="$FLAGS --fp32-kv-cache"; fi
           ./jitllm run --gpu -v $FLAGS \
             --model "$MODELS_DIR/Qwen3-0.6B-f16.gguf" --prompt "Tell me a joke" \
-            -c 256 --max-new-tokens 32 --seed 42 2>&1 | tee /tmp/maven-central-run.log
-          if ! grep -q "from Maven Central" /tmp/maven-central-run.log; then
+            -c 256 --max-new-tokens 32 --seed 42 2>&1 | tee "$RUNNER_TEMP/maven-central-run.log"
+          if ! grep -q "from Maven Central" "$RUNNER_TEMP/maven-central-run.log"; then
             echo "::error::the launcher did not run the TornadoVM staged from Maven Central"; exit 1
           fi
-          if ! grep -qE "using ${{ matrix.backend }} \(" /tmp/maven-central-run.log; then
+          if ! grep -qE "using ${{ matrix.backend }} \(" "$RUNNER_TEMP/maven-central-run.log"; then
             echo "::error::expected the ${{ matrix.backend }} backend"
-            grep -m1 "TornadoVM" /tmp/maven-central-run.log || true
+            grep -m1 "TornadoVM" "$RUNNER_TEMP/maven-central-run.log" || true
             exit 1
           fi
-          if ! grep -q "achieved tok/s" /tmp/maven-central-run.log; then
+          if ! grep -q "achieved tok/s" "$RUNNER_TEMP/maven-central-run.log"; then
             echo "::error::the run produced no tokens"; exit 1
           fi
 

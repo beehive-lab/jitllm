@@ -141,6 +141,34 @@ def nvrtc_present(env=None, search_system: bool = True) -> bool:
     return False
 
 
+def java_major(java_home: str) -> Optional[int]:
+    """The feature release of the JDK at java_home (21, 25, ...), from its release file, or None."""
+    try:
+        for line in (Path(java_home) / "release").read_text().splitlines():
+            if line.startswith("JAVA_VERSION="):
+                m = re.match(r'"?(\d+)', line.split("=", 1)[1].strip())
+                return int(m.group(1)) if m else None
+    except OSError:
+        pass
+    return None
+
+
+def staged_jdk_mismatch(jdk_suffix: str, major: Optional[int]) -> Optional[str]:
+    """Why the TornadoVM staged for jdk_suffix (-jdk21, -jdk22plus) cannot run on JDK major, or None.
+
+    TornadoVM's JDK 21 line is compiled with preview features, which pins it to JDK 21; the
+    jdk22plus line is Java 22 bytecode. A JDK that cannot read the staged jars fails at startup
+    with InvalidModuleDescriptorException, which names a jar and not the cause.
+    """
+    if major is None or not jdk_suffix:
+        return None
+    if jdk_suffix == "-jdk21" and major != 21:
+        return f"it was staged for JDK 21 (TornadoVM -jdk21, preview class files), and JAVA_HOME is JDK {major}"
+    if jdk_suffix == "-jdk22plus" and major < 22:
+        return f"it was staged for JDK 22 and newer (TornadoVM -jdk22plus), and JAVA_HOME is JDK {major}"
+    return None
+
+
 def backend_available(backend: Backend) -> bool:
     """Whether this machine has what that backend's TornadoVM driver needs: the vendor library,
     and for CUDA also NVRTC."""
@@ -199,6 +227,16 @@ class LlamaRunner:
             return f"TornadoVM SDK at {self.tornado_sdk}"
         version = self._staged_properties().get("tornadovm.artifact.version", "unknown version")
         return f"TornadoVM {version} from Maven Central ({self.staged_tornadovm})"
+
+    def check_staged_jdk(self):
+        """Refuse to start the staged TornadoVM on a JDK of the other line, with the fix."""
+        suffix = self._staged_properties().get("tornadovm.jdk.suffix", "")
+        reason = staged_jdk_mismatch(suffix, java_major(self.java_home))
+        if reason:
+            print(f"Error: cannot run the TornadoVM in {self.staged_tornadovm}: {reason}.\n"
+                  f"  Rebuild with './mvnw clean package' on the JDK you run with, or set JAVA_HOME "
+                  f"to the JDK that built it.")
+            sys.exit(1)
 
     def _staged_properties(self) -> Dict[str, str]:
         """target/tornadovm/tornadovm.properties, written by the build."""
@@ -1123,6 +1161,7 @@ def main():
     # Create the LLaMA runner, find TornadoVM and pick the backend
     runner = LlamaRunner()
     if runner.select_tornadovm_source(args.tornadovm_sdk) == SOURCE_CENTRAL:
+        runner.check_staged_jdk()
         # One backend per JVM, so there is nothing to rank against.
         args.backend, reason = runner.select_staged_backend(args.backend_override, args.use_gpu)
         args.installed_backends = [args.backend]

@@ -18,7 +18,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from test_launcher_tornadovm import make_sdk, stage
+from test_launcher_tornadovm import make_java_home, make_sdk, stage
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -50,9 +50,10 @@ JAVA_HOME = find_java_home()
 @unittest.skipIf(JAVA_HOME is None, "jitllm4j needs JDK 25 or newer")
 class Jitllm4jTornadoVM(unittest.TestCase):
 
-    def launch(self, root, *flags, sdk=None):
+    def launch(self, root, *flags, sdk=None, java_home=None):
         env = {k: v for k, v in os.environ.items() if k != "TORNADOVM_HOME"}
-        env.update(JAVA_HOME=JAVA_HOME, JITLLM_ROOT=str(root))
+        # JAVA_HOME is the JDK the launcher starts; the launcher itself always runs on JAVA_HOME above.
+        env.update(JAVA_HOME=java_home or JAVA_HOME, JITLLM_ROOT=str(root))
         if sdk is not None:
             env["TORNADOVM_HOME"] = sdk
         cmd = [str(Path(JAVA_HOME) / "bin" / "java"), "--source", "25", "--enable-native-access=ALL-UNNAMED",
@@ -103,6 +104,14 @@ class Jitllm4jTornadoVM(unittest.TestCase):
             r = self.launch(root, "--gpu")
         self.assertEqual(1, r.returncode)
         self.assertIn("./mvnw package", r.stderr)
+
+    def test_a_jdk22plus_staging_on_jdk_21_says_to_rebuild(self):
+        with tempfile.TemporaryDirectory() as root:
+            stage(root)
+            r = self.launch(root, "--gpu", "--opencl", java_home=make_java_home(root, "21.0.10"))
+        self.assertEqual(1, r.returncode)
+        self.assertIn("./mvnw clean package", r.stderr)
+        self.assertIn("JDK 21", r.stderr)
 
     def test_hip_needs_an_sdk(self):
         with tempfile.TemporaryDirectory() as root:

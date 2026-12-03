@@ -20,7 +20,7 @@ from test_launcher_flags import launcher
 Backend = launcher.Backend
 
 
-def stage(root, backends=("metal", "cuda", "opencl"), version="8.2.0"):
+def stage(root, backends=("metal", "cuda", "opencl"), version="8.2.0", jdk_suffix="-jdk22plus"):
     """What the tornadovm-central build profile leaves in target/: argfiles, properties, a jar."""
     staged = Path(root) / "target" / "tornadovm"
     staged.mkdir(parents=True)
@@ -28,11 +28,19 @@ def stage(root, backends=("metal", "cuda", "opencl"), version="8.2.0"):
         (staged / f"{backend}.argfile").write_text(f"--module-path {staged}/common:{staged}/{backend}\n")
     (staged / "tornadovm.properties").write_text(
         f"tornadovm.version={version}\n"
-        f"tornadovm.artifact.version={version}-jdk22plus\n"
-        f"tornadovm.jdk.suffix=-jdk22plus\n"
+        f"tornadovm.artifact.version={version}{jdk_suffix}\n"
+        f"tornadovm.jdk.suffix={jdk_suffix}\n"
         f"tornadovm.backends={','.join(backends)}\n")
     (Path(root) / "target" / "jitllm-1.0.0-jdk22plus.jar").write_text("")
     return staged
+
+
+def make_java_home(root, version):
+    """A JDK home as far as the launchers look: its release file."""
+    home = Path(root) / f"jdk-{version}"
+    home.mkdir(parents=True)
+    (home / "release").write_text(f'IMPLEMENTOR="Test"\nJAVA_VERSION="{version}"\n')
+    return str(home)
 
 
 def make_sdk(root):
@@ -99,6 +107,43 @@ class TornadoVMSource(unittest.TestCase):
             runner.select_tornadovm_source(False)
             self.assertEqual((8, 2, 0), runner.tornadovm_version())
             self.assertIn("8.2.0-jdk22plus from Maven Central", runner.describe_tornadovm())
+
+
+class StagedJdkLine(unittest.TestCase):
+    """The staged TornadoVM is one JDK line: refused, with the fix, on a JDK that cannot read it."""
+
+    def test_the_rule(self):
+        self.assertIsNone(launcher.staged_jdk_mismatch("-jdk22plus", 22))
+        self.assertIsNone(launcher.staged_jdk_mismatch("-jdk22plus", 25))
+        self.assertIsNone(launcher.staged_jdk_mismatch("-jdk21", 21))
+        self.assertIn("JDK 22 and newer", launcher.staged_jdk_mismatch("-jdk22plus", 21))
+        # The JDK 21 line is preview class files, pinned to JDK 21.
+        self.assertIn("JDK 21", launcher.staged_jdk_mismatch("-jdk21", 25))
+        # Unknown JDK or an older staging without the suffix: not refused.
+        self.assertIsNone(launcher.staged_jdk_mismatch("-jdk21", None))
+        self.assertIsNone(launcher.staged_jdk_mismatch("", 21))
+
+    def test_java_major_reads_the_release_file(self):
+        with tempfile.TemporaryDirectory() as root:
+            self.assertEqual(21, launcher.java_major(make_java_home(root, "21.0.10")))
+            self.assertEqual(25, launcher.java_major(make_java_home(root, "25")))
+            self.assertIsNone(launcher.java_major(root))
+
+    def test_a_jdk22plus_staging_on_jdk_21_says_to_rebuild(self):
+        with tempfile.TemporaryDirectory() as root:
+            stage(root)
+            runner = runner_for(root)
+            runner.java_home = make_java_home(root, "21.0.10")
+            message = exits(self, runner.check_staged_jdk)
+        self.assertIn("./mvnw clean package", message)
+        self.assertIn("JDK 21", message)
+
+    def test_a_matching_jdk_passes(self):
+        with tempfile.TemporaryDirectory() as root:
+            stage(root, jdk_suffix="-jdk21")
+            runner = runner_for(root)
+            runner.java_home = make_java_home(root, "21.0.10")
+            runner.check_staged_jdk()
 
 
 class MachineBackends(unittest.TestCase):

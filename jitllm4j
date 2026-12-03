@@ -300,6 +300,41 @@ Properties stagedProperties(Path staged) {
     return props;
 }
 
+// The feature release of the JDK at javaHome (21, 25, ...), from its release file, or -1.
+int javaMajor(String javaHome) {
+    try {
+        for (var line : Files.readAllLines(Path.of(javaHome, "release"))) {
+            if (line.startsWith("JAVA_VERSION=")) {
+                var m = java.util.regex.Pattern.compile("\"?(\\d+)").matcher(line.substring("JAVA_VERSION=".length()).strip());
+                return m.lookingAt() ? Integer.parseInt(m.group(1)) : -1;
+            }
+        }
+    } catch (IOException | RuntimeException e) {
+        // No release file: unknown.
+    }
+    return -1;
+}
+
+// Refuse to start the staged TornadoVM on a JDK of the other line, with the fix. TornadoVM's JDK 21
+// line is compiled with preview features, which pins it to JDK 21; the jdk22plus line is Java 22
+// bytecode. A JDK that cannot read the staged jars fails at startup with
+// InvalidModuleDescriptorException, which names a jar and not the cause. Same rule as jitllm.
+void checkStagedJdk(Path staged, String javaHome) {
+    var suffix = stagedProperties(staged).getProperty("tornadovm.jdk.suffix", "");
+    int major = javaMajor(javaHome);
+    String reason = null;
+    if (major > 0 && suffix.equals("-jdk21") && major != 21) {
+        reason = "it was staged for JDK 21 (TornadoVM -jdk21, preview class files), and JAVA_HOME is JDK " + major;
+    } else if (major > 0 && suffix.equals("-jdk22plus") && major < 22) {
+        reason = "it was staged for JDK 22 and newer (TornadoVM -jdk22plus), and JAVA_HOME is JDK " + major;
+    }
+    if (reason != null) {
+        System.err.println("Error: cannot run the TornadoVM in " + staged + ": " + reason + ".");
+        System.err.println("  Rebuild with './mvnw clean package' on the JDK you run with, or set JAVA_HOME to the JDK that built it.");
+        System.exit(1);
+    }
+}
+
 // The backends the build staged an argument file for.
 List<Backend> stagedBackends(Path staged) {
     var backends = new ArrayList<Backend>();
@@ -685,6 +720,7 @@ void main(String... args) {
     String argfile;
     List<Backend> installedBackends;
     if (!usesSdk(cfg.tornadovmSdk(), tornadoSdk, staged)) {
+        checkStagedJdk(staged, javaHome);
         var choice = selectStagedBackend(cfg.backendOverride(), cfg.useGpu(), staged);
         backend = choice.backend();
         // One backend per JVM, so there is nothing to rank against.
