@@ -20,6 +20,7 @@ package org.beehive.jitllm.backend.tornado.layers;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import org.beehive.jitllm.backend.tornado.kernels.FragmentGemmKernels;
 import org.beehive.jitllm.backend.tornado.kernels.Gemma4BatchPrefillKernels;
 import org.beehive.jitllm.backend.tornado.kernels.Qwen35MMAKernels;
 import org.beehive.jitllm.backend.tornado.kernels.TransformerBatchPrefillKernels;
@@ -157,7 +158,8 @@ public final class SplitKGemm {
         }
         int blocks = (m / 128) * (n / 128);
         int s = 1;
-        while (s < MAX_SLICES && blocks * s < MIN_BLOCKS && (k / (s * 2)) % 16 == 0) {
+        int depthStep = PrefillFragments.enabled() ? 32 : 16;
+        while (s < MAX_SLICES && blocks * s < MIN_BLOCKS && (k / (s * 2)) % depthStep == 0) {
             s *= 2;
         }
         chosen.put(shape, s);
@@ -197,6 +199,10 @@ public final class SplitKGemm {
             return;
         }
         int s = slices(m, n, k);
+        if (PrefillFragments.enabled() && k % (32 * s) == 0) {
+            gemmFragments(layer, task, a, b, c, m, n, k, s);
+            return;
+        }
         if (s == 1) {
             layer.task(task, TransformerBatchPrefillKernels::gemmMMA, context, a, b, c, m, n, k);
             return;
@@ -215,10 +221,43 @@ public final class SplitKGemm {
     }
 
     /**
+     * {@link #gemm} on {@link FragmentGemmKernels#gemm}: unsplit into {@code c}, or split into the
+     * partial products and summed. Unsplit, the grid is the caller's.
+     */
+    private void gemmFragments(
+            TaskGraph layer,
+            String task,
+            HalfFloatArray a,
+            HalfFloatArray b,
+            FloatArray c,
+            int m,
+            int n,
+            int k,
+            int s) {
+        if (s == 1) {
+            layer.task(task, FragmentGemmKernels::gemm, context, a, b, c, m, n, k, 1, n, 0);
+            return;
+        }
+        layer.task(task, FragmentGemmKernels::gemm, context, a, b, partial, m, n, k, s, n, 0);
+        layer.task(
+                task + "Reduce",
+                Gemma4BatchPrefillKernels::splitKReduce,
+                context,
+                partial,
+                c,
+                m * n,
+                s);
+        splitTasks.put(layer.getTaskGraphName() + "." + task, new int[] {m, n, s});
+    }
+
+    /**
      * Whether {@link #gemmTiled} can multiply this shape: unsplit, or split into slices whose depth
      * {@link Qwen35MMAKernels#gemmMMATiledBStaged} steps through.
      */
     boolean tiled(int m, int n, int k) {
+        if (PrefillFragments.enabled()) {
+            return false;
+        }
         int s = slices(m, n, k);
         return s == 1 || (k / s) % 32 == 0;
     }
