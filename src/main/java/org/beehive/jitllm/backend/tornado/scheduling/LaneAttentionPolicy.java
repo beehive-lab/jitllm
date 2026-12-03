@@ -213,13 +213,20 @@ public final class LaneAttentionPolicy {
         };
     }
 
+    /**
+     * Warps per (head, split) for the 128-wide kernels: {@link #WARPS_PER_GROUP} unless {@code
+     * jitllm.attention.laneWarps} sets it (1 to 16, the kernels' local arrays hold 16).
+     */
+    static final int WARPS_128 =
+            Math.max(1, Math.min(16, Integer.getInteger("jitllm.attention.laneWarps", WARPS_PER_GROUP)));
+
     /** The grid for {@code groups} (head, split) pairs of a {@code headSize}-wide head. */
     public static WorkerGrid worker(int groups, int headSize) {
         int warps =
                 switch (headSize) {
                     case 64 -> HEAD64_WARPS_PER_GROUP;
                     case 96 -> HEAD96_WARPS_PER_GROUP;
-                    default -> WARPS_PER_GROUP;
+                    default -> WARPS_128;
                 };
         return WorkerGridFactory.createLaneAttentionWorker(groups, warps);
     }

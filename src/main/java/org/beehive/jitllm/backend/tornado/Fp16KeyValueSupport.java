@@ -95,6 +95,11 @@ public final class Fp16KeyValueSupport {
         }
     }
 
+    private static final BackendId HIP = BackendId.of("hip");
+
+    /** Opts TornadoVM's HIP backend into the FP16 key/value cache. */
+    static final String HIP_PROPERTY = "jitllm.hip.fp16KeyValue";
+
     /** Why FP16 cannot be used here, or empty when it can. */
     public static Optional<String> unsupported(Combination c) {
         if (BackendId.CPU.equals(c.backend())) {
@@ -106,9 +111,12 @@ public final class Fp16KeyValueSupport {
         }
         // CUDA, and OpenCL on an NVIDIA-class device, where the FP16 kernels were measured; Metal
         // above.
+        // TornadoVM's HIP backend runs the same FP16 kernels; on AMD they are opt-in
+        // (-Djitllm.hip.fp16KeyValue=true) until the parity gates cover them.
         boolean verifiedBackend =
                 BackendId.CUDA.equals(c.backend())
-                        || (BackendId.OPENCL.equals(c.backend()) && c.nvidiaDevice());
+                        || (BackendId.OPENCL.equals(c.backend()) && c.nvidiaDevice())
+                        || (HIP.equals(c.backend()) && Boolean.getBoolean(HIP_PROPERTY));
         if (!verifiedBackend) {
             return Optional.of(
                     "the "
