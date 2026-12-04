@@ -197,38 +197,72 @@ public final class FragmentAttentionKernels {
                 MatrixFragmentAcc s2 = ctx.fragmentZero();
                 MatrixFragmentAcc s3 = ctx.fragmentZero();
                 int kRow = kvBase + key0 * HEAD;
-                s0 = ctx.fragmentMultiplyAccumulate(q0, ctx.fragmentLoadBKMajor(keys, 0, kRow + 0, HEAD), s0);
-                s1 = ctx.fragmentMultiplyAccumulate(q0, ctx.fragmentLoadBKMajor(keys, 16, kRow + 0, HEAD), s1);
-                s2 = ctx.fragmentMultiplyAccumulate(q0, ctx.fragmentLoadBKMajor(keys, 32, kRow + 0, HEAD), s2);
-                s3 = ctx.fragmentMultiplyAccumulate(q0, ctx.fragmentLoadBKMajor(keys, 48, kRow + 0, HEAD), s3);
-                s0 = ctx.fragmentMultiplyAccumulate(q1, ctx.fragmentLoadBKMajor(keys, 0, kRow + 16, HEAD), s0);
-                s1 = ctx.fragmentMultiplyAccumulate(q1, ctx.fragmentLoadBKMajor(keys, 16, kRow + 16, HEAD), s1);
-                s2 = ctx.fragmentMultiplyAccumulate(q1, ctx.fragmentLoadBKMajor(keys, 32, kRow + 16, HEAD), s2);
-                s3 = ctx.fragmentMultiplyAccumulate(q1, ctx.fragmentLoadBKMajor(keys, 48, kRow + 16, HEAD), s3);
-                s0 = ctx.fragmentMultiplyAccumulate(q2, ctx.fragmentLoadBKMajor(keys, 0, kRow + 32, HEAD), s0);
-                s1 = ctx.fragmentMultiplyAccumulate(q2, ctx.fragmentLoadBKMajor(keys, 16, kRow + 32, HEAD), s1);
-                s2 = ctx.fragmentMultiplyAccumulate(q2, ctx.fragmentLoadBKMajor(keys, 32, kRow + 32, HEAD), s2);
-                s3 = ctx.fragmentMultiplyAccumulate(q2, ctx.fragmentLoadBKMajor(keys, 48, kRow + 32, HEAD), s3);
-                s0 = ctx.fragmentMultiplyAccumulate(q3, ctx.fragmentLoadBKMajor(keys, 0, kRow + 48, HEAD), s0);
-                s1 = ctx.fragmentMultiplyAccumulate(q3, ctx.fragmentLoadBKMajor(keys, 16, kRow + 48, HEAD), s1);
-                s2 = ctx.fragmentMultiplyAccumulate(q3, ctx.fragmentLoadBKMajor(keys, 32, kRow + 48, HEAD), s2);
-                s3 = ctx.fragmentMultiplyAccumulate(q3, ctx.fragmentLoadBKMajor(keys, 48, kRow + 48, HEAD), s3);
-                s0 = ctx.fragmentMultiplyAccumulate(q4, ctx.fragmentLoadBKMajor(keys, 0, kRow + 64, HEAD), s0);
-                s1 = ctx.fragmentMultiplyAccumulate(q4, ctx.fragmentLoadBKMajor(keys, 16, kRow + 64, HEAD), s1);
-                s2 = ctx.fragmentMultiplyAccumulate(q4, ctx.fragmentLoadBKMajor(keys, 32, kRow + 64, HEAD), s2);
-                s3 = ctx.fragmentMultiplyAccumulate(q4, ctx.fragmentLoadBKMajor(keys, 48, kRow + 64, HEAD), s3);
-                s0 = ctx.fragmentMultiplyAccumulate(q5, ctx.fragmentLoadBKMajor(keys, 0, kRow + 80, HEAD), s0);
-                s1 = ctx.fragmentMultiplyAccumulate(q5, ctx.fragmentLoadBKMajor(keys, 16, kRow + 80, HEAD), s1);
-                s2 = ctx.fragmentMultiplyAccumulate(q5, ctx.fragmentLoadBKMajor(keys, 32, kRow + 80, HEAD), s2);
-                s3 = ctx.fragmentMultiplyAccumulate(q5, ctx.fragmentLoadBKMajor(keys, 48, kRow + 80, HEAD), s3);
-                s0 = ctx.fragmentMultiplyAccumulate(q6, ctx.fragmentLoadBKMajor(keys, 0, kRow + 96, HEAD), s0);
-                s1 = ctx.fragmentMultiplyAccumulate(q6, ctx.fragmentLoadBKMajor(keys, 16, kRow + 96, HEAD), s1);
-                s2 = ctx.fragmentMultiplyAccumulate(q6, ctx.fragmentLoadBKMajor(keys, 32, kRow + 96, HEAD), s2);
-                s3 = ctx.fragmentMultiplyAccumulate(q6, ctx.fragmentLoadBKMajor(keys, 48, kRow + 96, HEAD), s3);
-                s0 = ctx.fragmentMultiplyAccumulate(q7, ctx.fragmentLoadBKMajor(keys, 0, kRow + 112, HEAD), s0);
-                s1 = ctx.fragmentMultiplyAccumulate(q7, ctx.fragmentLoadBKMajor(keys, 16, kRow + 112, HEAD), s1);
-                s2 = ctx.fragmentMultiplyAccumulate(q7, ctx.fragmentLoadBKMajor(keys, 32, kRow + 112, HEAD), s2);
-                s3 = ctx.fragmentMultiplyAccumulate(q7, ctx.fragmentLoadBKMajor(keys, 48, kRow + 112, HEAD), s3);
+                // The keys in batches of eight fragments loaded before their products, so the loads
+                // overlap rather than each waiting for the one before.
+                MatrixFragmentB k00x0 = ctx.fragmentLoadBKMajor(keys, 0, kRow + 0, HEAD);
+                MatrixFragmentB k01x0 = ctx.fragmentLoadBKMajor(keys, 16, kRow + 0, HEAD);
+                MatrixFragmentB k02x0 = ctx.fragmentLoadBKMajor(keys, 32, kRow + 0, HEAD);
+                MatrixFragmentB k03x0 = ctx.fragmentLoadBKMajor(keys, 48, kRow + 0, HEAD);
+                MatrixFragmentB k10x0 = ctx.fragmentLoadBKMajor(keys, 0, kRow + 16, HEAD);
+                MatrixFragmentB k11x0 = ctx.fragmentLoadBKMajor(keys, 16, kRow + 16, HEAD);
+                MatrixFragmentB k12x0 = ctx.fragmentLoadBKMajor(keys, 32, kRow + 16, HEAD);
+                MatrixFragmentB k13x0 = ctx.fragmentLoadBKMajor(keys, 48, kRow + 16, HEAD);
+                s0 = ctx.fragmentMultiplyAccumulate(q0, k00x0, s0);
+                s1 = ctx.fragmentMultiplyAccumulate(q0, k01x0, s1);
+                s2 = ctx.fragmentMultiplyAccumulate(q0, k02x0, s2);
+                s3 = ctx.fragmentMultiplyAccumulate(q0, k03x0, s3);
+                s0 = ctx.fragmentMultiplyAccumulate(q1, k10x0, s0);
+                s1 = ctx.fragmentMultiplyAccumulate(q1, k11x0, s1);
+                s2 = ctx.fragmentMultiplyAccumulate(q1, k12x0, s2);
+                s3 = ctx.fragmentMultiplyAccumulate(q1, k13x0, s3);
+                MatrixFragmentB k00x1 = ctx.fragmentLoadBKMajor(keys, 0, kRow + 32, HEAD);
+                MatrixFragmentB k01x1 = ctx.fragmentLoadBKMajor(keys, 16, kRow + 32, HEAD);
+                MatrixFragmentB k02x1 = ctx.fragmentLoadBKMajor(keys, 32, kRow + 32, HEAD);
+                MatrixFragmentB k03x1 = ctx.fragmentLoadBKMajor(keys, 48, kRow + 32, HEAD);
+                MatrixFragmentB k10x1 = ctx.fragmentLoadBKMajor(keys, 0, kRow + 48, HEAD);
+                MatrixFragmentB k11x1 = ctx.fragmentLoadBKMajor(keys, 16, kRow + 48, HEAD);
+                MatrixFragmentB k12x1 = ctx.fragmentLoadBKMajor(keys, 32, kRow + 48, HEAD);
+                MatrixFragmentB k13x1 = ctx.fragmentLoadBKMajor(keys, 48, kRow + 48, HEAD);
+                s0 = ctx.fragmentMultiplyAccumulate(q2, k00x1, s0);
+                s1 = ctx.fragmentMultiplyAccumulate(q2, k01x1, s1);
+                s2 = ctx.fragmentMultiplyAccumulate(q2, k02x1, s2);
+                s3 = ctx.fragmentMultiplyAccumulate(q2, k03x1, s3);
+                s0 = ctx.fragmentMultiplyAccumulate(q3, k10x1, s0);
+                s1 = ctx.fragmentMultiplyAccumulate(q3, k11x1, s1);
+                s2 = ctx.fragmentMultiplyAccumulate(q3, k12x1, s2);
+                s3 = ctx.fragmentMultiplyAccumulate(q3, k13x1, s3);
+                MatrixFragmentB k00x2 = ctx.fragmentLoadBKMajor(keys, 0, kRow + 64, HEAD);
+                MatrixFragmentB k01x2 = ctx.fragmentLoadBKMajor(keys, 16, kRow + 64, HEAD);
+                MatrixFragmentB k02x2 = ctx.fragmentLoadBKMajor(keys, 32, kRow + 64, HEAD);
+                MatrixFragmentB k03x2 = ctx.fragmentLoadBKMajor(keys, 48, kRow + 64, HEAD);
+                MatrixFragmentB k10x2 = ctx.fragmentLoadBKMajor(keys, 0, kRow + 80, HEAD);
+                MatrixFragmentB k11x2 = ctx.fragmentLoadBKMajor(keys, 16, kRow + 80, HEAD);
+                MatrixFragmentB k12x2 = ctx.fragmentLoadBKMajor(keys, 32, kRow + 80, HEAD);
+                MatrixFragmentB k13x2 = ctx.fragmentLoadBKMajor(keys, 48, kRow + 80, HEAD);
+                s0 = ctx.fragmentMultiplyAccumulate(q4, k00x2, s0);
+                s1 = ctx.fragmentMultiplyAccumulate(q4, k01x2, s1);
+                s2 = ctx.fragmentMultiplyAccumulate(q4, k02x2, s2);
+                s3 = ctx.fragmentMultiplyAccumulate(q4, k03x2, s3);
+                s0 = ctx.fragmentMultiplyAccumulate(q5, k10x2, s0);
+                s1 = ctx.fragmentMultiplyAccumulate(q5, k11x2, s1);
+                s2 = ctx.fragmentMultiplyAccumulate(q5, k12x2, s2);
+                s3 = ctx.fragmentMultiplyAccumulate(q5, k13x2, s3);
+                MatrixFragmentB k00x3 = ctx.fragmentLoadBKMajor(keys, 0, kRow + 96, HEAD);
+                MatrixFragmentB k01x3 = ctx.fragmentLoadBKMajor(keys, 16, kRow + 96, HEAD);
+                MatrixFragmentB k02x3 = ctx.fragmentLoadBKMajor(keys, 32, kRow + 96, HEAD);
+                MatrixFragmentB k03x3 = ctx.fragmentLoadBKMajor(keys, 48, kRow + 96, HEAD);
+                MatrixFragmentB k10x3 = ctx.fragmentLoadBKMajor(keys, 0, kRow + 112, HEAD);
+                MatrixFragmentB k11x3 = ctx.fragmentLoadBKMajor(keys, 16, kRow + 112, HEAD);
+                MatrixFragmentB k12x3 = ctx.fragmentLoadBKMajor(keys, 32, kRow + 112, HEAD);
+                MatrixFragmentB k13x3 = ctx.fragmentLoadBKMajor(keys, 48, kRow + 112, HEAD);
+                s0 = ctx.fragmentMultiplyAccumulate(q6, k00x3, s0);
+                s1 = ctx.fragmentMultiplyAccumulate(q6, k01x3, s1);
+                s2 = ctx.fragmentMultiplyAccumulate(q6, k02x3, s2);
+                s3 = ctx.fragmentMultiplyAccumulate(q6, k03x3, s3);
+                s0 = ctx.fragmentMultiplyAccumulate(q7, k10x3, s0);
+                s1 = ctx.fragmentMultiplyAccumulate(q7, k11x3, s1);
+                s2 = ctx.fragmentMultiplyAccumulate(q7, k12x3, s2);
+                s3 = ctx.fragmentMultiplyAccumulate(q7, k13x3, s3);
                 // Softmax on the score fragments: a lane holds one key column of several rows, and
                 // the 16 lanes holding one row's columns combine their maxima and sums by shuffles.
                 for (int e = 0; e < ctx.fragmentElements(); e++) {
@@ -239,13 +273,13 @@ public final class FragmentAttentionKernels {
                     float v1 = c + 16 <= limit ? ctx.fragmentGet(s1, e) * scale : -1.0e30f;
                     float v2 = c + 32 <= limit ? ctx.fragmentGet(s2, e) * scale : -1.0e30f;
                     float v3 = c + 48 <= limit ? ctx.fragmentGet(s3, e) * scale : -1.0e30f;
-                    float mx = Math.max(Math.max(v0, v1), Math.max(v2, v3));
-                    mx = Math.max(mx, ctx.simdShuffle(mx, lane ^ 1));
-                    mx = Math.max(mx, ctx.simdShuffle(mx, lane ^ 2));
-                    mx = Math.max(mx, ctx.simdShuffle(mx, lane ^ 4));
-                    mx = Math.max(mx, ctx.simdShuffle(mx, lane ^ 8));
+                    float mx = fastMax(fastMax(v0, v1), fastMax(v2, v3));
+                    mx = fastMax(mx, ctx.simdShuffle(mx, lane ^ 1));
+                    mx = fastMax(mx, ctx.simdShuffle(mx, lane ^ 2));
+                    mx = fastMax(mx, ctx.simdShuffle(mx, lane ^ 4));
+                    mx = fastMax(mx, ctx.simdShuffle(mx, lane ^ 8));
                     float mOld = ctx.fragmentGet(mRow, e);
-                    float newMax = Math.max(mOld, mx);
+                    float newMax = fastMax(mOld, mx);
                     float a = TornadoMath.exp(mOld - newMax);
                     float p0 = c <= limit ? TornadoMath.exp(v0 - newMax) : 0.0f;
                     float p1 = c + 16 <= limit ? TornadoMath.exp(v1 - newMax) : 0.0f;
@@ -276,14 +310,22 @@ public final class FragmentAttentionKernels {
                 for (int kk = 0; kk < KEYS; kk += F) {
                     MatrixFragmentA p = ctx.fragmentLoadA(pTile, gRow, kk, P_LD);
                     int vRow = g * paddedPositions + key0 + kk;
-                    o0 = ctx.fragmentMultiplyAccumulate(p, ctx.fragmentLoadBNMajor(values, vRow, 0, HEAD), o0);
-                    o1 = ctx.fragmentMultiplyAccumulate(p, ctx.fragmentLoadBNMajor(values, vRow, 16, HEAD), o1);
-                    o2 = ctx.fragmentMultiplyAccumulate(p, ctx.fragmentLoadBNMajor(values, vRow, 32, HEAD), o2);
-                    o3 = ctx.fragmentMultiplyAccumulate(p, ctx.fragmentLoadBNMajor(values, vRow, 48, HEAD), o3);
-                    o4 = ctx.fragmentMultiplyAccumulate(p, ctx.fragmentLoadBNMajor(values, vRow, 64, HEAD), o4);
-                    o5 = ctx.fragmentMultiplyAccumulate(p, ctx.fragmentLoadBNMajor(values, vRow, 80, HEAD), o5);
-                    o6 = ctx.fragmentMultiplyAccumulate(p, ctx.fragmentLoadBNMajor(values, vRow, 96, HEAD), o6);
-                    o7 = ctx.fragmentMultiplyAccumulate(p, ctx.fragmentLoadBNMajor(values, vRow, 112, HEAD), o7);
+                    MatrixFragmentB v0 = ctx.fragmentLoadBNMajor(values, vRow, 0, HEAD);
+                    MatrixFragmentB v1 = ctx.fragmentLoadBNMajor(values, vRow, 16, HEAD);
+                    MatrixFragmentB v2 = ctx.fragmentLoadBNMajor(values, vRow, 32, HEAD);
+                    MatrixFragmentB v3 = ctx.fragmentLoadBNMajor(values, vRow, 48, HEAD);
+                    MatrixFragmentB v4 = ctx.fragmentLoadBNMajor(values, vRow, 64, HEAD);
+                    MatrixFragmentB v5 = ctx.fragmentLoadBNMajor(values, vRow, 80, HEAD);
+                    MatrixFragmentB v6 = ctx.fragmentLoadBNMajor(values, vRow, 96, HEAD);
+                    MatrixFragmentB v7 = ctx.fragmentLoadBNMajor(values, vRow, 112, HEAD);
+                    o0 = ctx.fragmentMultiplyAccumulate(p, v0, o0);
+                    o1 = ctx.fragmentMultiplyAccumulate(p, v1, o1);
+                    o2 = ctx.fragmentMultiplyAccumulate(p, v2, o2);
+                    o3 = ctx.fragmentMultiplyAccumulate(p, v3, o3);
+                    o4 = ctx.fragmentMultiplyAccumulate(p, v4, o4);
+                    o5 = ctx.fragmentMultiplyAccumulate(p, v5, o5);
+                    o6 = ctx.fragmentMultiplyAccumulate(p, v6, o6);
+                    o7 = ctx.fragmentMultiplyAccumulate(p, v7, o7);
                 }
                 ctx.localBarrier();
             }
@@ -486,6 +528,14 @@ public final class FragmentAttentionKernels {
                 partialML.set(ml + 1, l);
             }
         }
+    }
+
+    /**
+     * {@code a > b ? a : b}: the larger of two scores that are never NaN. {@link Math#max} keeps Java's
+     * NaN and signed-zero rules, which the HIP compiler turns into branches around every call.
+     */
+    private static float fastMax(float a, float b) {
+        return a > b ? a : b;
     }
 
     // @formatter:off
