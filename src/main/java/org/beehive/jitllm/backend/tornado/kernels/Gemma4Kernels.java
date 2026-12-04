@@ -1021,6 +1021,87 @@ public class Gemma4Kernels {
         }
     }
 
+    // @formatter:off
+    /**
+     * {@link #matrixVectorQ8_0Warp} over FP32 weights: one warp per output row, {@value
+     * #WARP_ROWS_PER_GROUP} rows per workgroup, each lane taking every 32nd element of its row with
+     * four loads in flight, then a shuffle tree over the lanes. For the narrow per-layer-embedding
+     * projections, where a workgroup and a shared-memory tree per row leave most lanes idle.
+     * Worker: {@code ceil(rows / 8) * 256} lanes, local 256.
+     */
+    // @formatter:on
+    public static void matrixVectorF32Warp(
+            KernelContext context, FloatArray x, FloatArray out, FloatArray w, int n, int rows) {
+        int warp = context.localIdx >> 5;
+        int lane = context.localIdx & 31;
+        int row = context.groupIdx * WARP_ROWS_PER_GROUP + warp;
+        if (row < rows) {
+            int rowBase = row * n;
+            float s0 = 0.0f;
+            float s1 = 0.0f;
+            float s2 = 0.0f;
+            float s3 = 0.0f;
+            int j = lane;
+            for (; j + 96 < n; j += 128) {
+                s0 += w.get(rowBase + j) * x.get(j);
+                s1 += w.get(rowBase + j + 32) * x.get(j + 32);
+                s2 += w.get(rowBase + j + 64) * x.get(j + 64);
+                s3 += w.get(rowBase + j + 96) * x.get(j + 96);
+            }
+            for (; j < n; j += 32) {
+                s0 += w.get(rowBase + j) * x.get(j);
+            }
+            float sum = (s0 + s1) + (s2 + s3);
+            sum += context.simdShuffleDown(sum, 16);
+            sum += context.simdShuffleDown(sum, 8);
+            sum += context.simdShuffleDown(sum, 4);
+            sum += context.simdShuffleDown(sum, 2);
+            sum += context.simdShuffleDown(sum, 1);
+            if (lane == 0) {
+                out.set(row, sum);
+            }
+        }
+    }
+
+    /** {@link #matrixVectorF32Warp} over FP16 weights. */
+    public static void matrixVectorF16Warp(
+            KernelContext context,
+            FloatArray x,
+            FloatArray out,
+            HalfFloatArray w,
+            int n,
+            int rows) {
+        int warp = context.localIdx >> 5;
+        int lane = context.localIdx & 31;
+        int row = context.groupIdx * WARP_ROWS_PER_GROUP + warp;
+        if (row < rows) {
+            int rowBase = row * n;
+            float s0 = 0.0f;
+            float s1 = 0.0f;
+            float s2 = 0.0f;
+            float s3 = 0.0f;
+            int j = lane;
+            for (; j + 96 < n; j += 128) {
+                s0 += w.get(rowBase + j).getFloat32() * x.get(j);
+                s1 += w.get(rowBase + j + 32).getFloat32() * x.get(j + 32);
+                s2 += w.get(rowBase + j + 64).getFloat32() * x.get(j + 64);
+                s3 += w.get(rowBase + j + 96).getFloat32() * x.get(j + 96);
+            }
+            for (; j < n; j += 32) {
+                s0 += w.get(rowBase + j).getFloat32() * x.get(j);
+            }
+            float sum = (s0 + s1) + (s2 + s3);
+            sum += context.simdShuffleDown(sum, 16);
+            sum += context.simdShuffleDown(sum, 8);
+            sum += context.simdShuffleDown(sum, 4);
+            sum += context.simdShuffleDown(sum, 2);
+            sum += context.simdShuffleDown(sum, 1);
+            if (lane == 0) {
+                out.set(row, sum);
+            }
+        }
+    }
+
     /**
      * {@code dst[0, n) = src[0, n)}: the values of a layer without a value projection, which are
      * its keys as projected. Worker: {@code n} lanes rounded up to the local size.

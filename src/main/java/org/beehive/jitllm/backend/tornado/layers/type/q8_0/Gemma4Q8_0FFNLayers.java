@@ -1412,6 +1412,30 @@ public class Gemma4Q8_0FFNLayers
                     d);
             return;
         }
+        if (floatWarpProjection(w)) {
+            if (w.dataType() == DataType.F32) {
+                tg.task(
+                        taskName,
+                        Gemma4Kernels::matrixVectorF32Warp,
+                        context,
+                        in,
+                        out,
+                        w.asFloatArray(),
+                        n,
+                        d);
+            } else {
+                tg.task(
+                        taskName,
+                        Gemma4Kernels::matrixVectorF16Warp,
+                        context,
+                        in,
+                        out,
+                        w.asHalfFloatArray(),
+                        n,
+                        d);
+            }
+            return;
+        }
         switch (w.dataType()) {
             case Q8_0 ->
                     tg.task(
@@ -1516,6 +1540,16 @@ public class Gemma4Q8_0FFNLayers
                 && SchedulerDetectionService.isShuffleReducedFp16GemvSupported();
     }
 
+    /**
+     * Whether an FP32 or FP16 projection takes a warp per row: where the device's shuffle
+     * reduction is verified, as for {@link #warpProjection}.
+     */
+    private boolean floatWarpProjection(TornadoTensor w) {
+        return (w.dataType() == DataType.F32 || w.dataType() == DataType.F16)
+                && !shouldUseFinalNormalization()
+                && SchedulerDetectionService.isShuffleReducedFp16GemvSupported();
+    }
+
     /** The worker grid of a projection of {@code rows} outputs, matching its kernel. */
     private WorkerGrid projectionGrid(TornadoTensor w, int rows) {
         if (prepackedQ4(w)) {
@@ -1526,7 +1560,7 @@ public class Gemma4Q8_0FFNLayers
                                     .TransformerComputeKernelsQ4_0Packed.LOCAL,
                     TransformerComputeKernelsQ4_0Packed.LOCAL);
         }
-        if (warpProjection(w)) {
+        if (warpProjection(w) || floatWarpProjection(w)) {
             int groups =
                     (rows + Gemma4Kernels.WARP_ROWS_PER_GROUP - 1)
                             / Gemma4Kernels.WARP_ROWS_PER_GROUP;
@@ -1580,8 +1614,12 @@ public class Gemma4Q8_0FFNLayers
         gridScheduler.addWorkerGrid("layer_0.scale_embedding", dimElementWiseWorker);
         gridScheduler.addWorkerGrid(
                 "layer_0.ple_model_proj",
-                WorkerGridFactory.genericWorker(
-                        pleTotal * projectionLocalSize(pleTotal), projectionLocalSize(pleTotal)));
+                weights.perLayerModelProj != null
+                                && floatWarpProjection(weights.perLayerModelProj)
+                        ? projectionGrid(weights.perLayerModelProj, pleTotal)
+                        : WorkerGridFactory.genericWorker(
+                                pleTotal * projectionLocalSize(pleTotal),
+                                projectionLocalSize(pleTotal)));
         gridScheduler.addWorkerGrid(
                 "layer_0.ple_proj_scale_norm",
                 WorkerGridFactory.genericWorker(
@@ -1699,9 +1737,21 @@ public class Gemma4Q8_0FFNLayers
             gridScheduler.addWorkerGrid(prefix + "post_ffn_reduce", rmsReduceWorker);
             gridScheduler.addWorkerGrid(prefix + "post_ffn_apply", normApplyWorker);
 
-            gridScheduler.addWorkerGrid(prefix + "ple_gate_proj", pleGateProjWorker);
+            gridScheduler.addWorkerGrid(
+                    prefix + "ple_gate_proj",
+                    weights.perLayerInpGate != null
+                                    && weights.perLayerInpGate[i] != null
+                                    && floatWarpProjection(weights.perLayerInpGate[i])
+                            ? projectionGrid(weights.perLayerInpGate[i], nEmbdPerLayer)
+                            : pleGateProjWorker);
             gridScheduler.addWorkerGrid(prefix + "ple_gate_gelu_mul", pleGateGeluWorker);
-            gridScheduler.addWorkerGrid(prefix + "ple_proj", woProjWorker);
+            gridScheduler.addWorkerGrid(
+                    prefix + "ple_proj",
+                    weights.perLayerProj != null
+                                    && weights.perLayerProj[i] != null
+                                    && floatWarpProjection(weights.perLayerProj[i])
+                            ? projectionGrid(weights.perLayerProj[i], dim)
+                            : woProjWorker);
             gridScheduler.addWorkerGrid(prefix + "ple_post_reduce", rmsReduceWorker);
             gridScheduler.addWorkerGrid(prefix + "ple_post_apply", normApplyWorker);
 
