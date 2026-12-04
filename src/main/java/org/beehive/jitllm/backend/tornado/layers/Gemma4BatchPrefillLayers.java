@@ -75,6 +75,7 @@ import uk.ac.manchester.tornado.api.WorkerGrid3D;
 import uk.ac.manchester.tornado.api.enums.DataTransferMode;
 import uk.ac.manchester.tornado.api.types.arrays.FloatArray;
 import uk.ac.manchester.tornado.api.types.arrays.HalfFloatArray;
+import uk.ac.manchester.tornado.api.types.arrays.IntArray;
 
 // @formatter:off
 /**
@@ -975,6 +976,58 @@ public class Gemma4BatchPrefillLayers
         projectionGrids.put(layer.getTaskGraphName() + "." + task, grid);
     }
 
+    /**
+     * Whether each Q8_0 projection decoded for the fragment GEMMs keeps its own FP16 copy, decoded
+     * on the first chunk only, rather than decoding into the shared scratch every chunk: on HIP with
+     * matrix fragments, as the residency resolves ({@link FP16Projections#resident}). The narrow
+     * family, which may allocate only its twin's arrays, keeps the scratch.
+     */
+    private boolean residentDecodes() {
+        return PrefillFragments.enabled()
+                && !family.isNarrow()
+                && FP16Projections.resident(state.executionPolicy(), config.projectionWeights());
+    }
+
+    /** The resident copy the decodes of the current GEMM write, or null for the shared scratch. */
+    private HalfFloatArray decodeCopy;
+
+    /** That copy's decoded flag. */
+    private IntArray decodeFlag;
+
+    private int decodeMarkCount;
+
+    /**
+     * Starts the decodes of one GEMM's weight of {@code elements} halves: into a resident copy of
+     * its own when the residency allows, otherwise into the shared scratch. A weight that is not
+     * all Q8_0 decodes into the scratch, as before.
+     */
+    private void beginDecode(TaskGraph layer, long elements, TornadoTensor... decoded) {
+        decodeCopy = null;
+        decodeFlag = null;
+        if (residentDecodes() && allQ8(decoded)) {
+            decodeCopy = new HalfFloatArray(Math.toIntExact(elements));
+            decodeFlag = new IntArray(1);
+            layer.transferToDevice(DataTransferMode.FIRST_EXECUTION, decodeCopy, decodeFlag);
+        }
+    }
+
+    /**
+     * The weight operand of the GEMM after {@link #beginDecode}: the resident copy, whose decoded
+     * flag is set after the decodes, or the shared scratch.
+     */
+    private HalfFloatArray decodeTarget(TaskGraph layer) {
+        if (decodeCopy == null) {
+            return state.workspace.contiguousF16WeightsScratch;
+        }
+        HalfFloatArray copy = decodeCopy;
+        String mark = "decoded" + decodeMarkCount++;
+        projectionGrid(layer, mark, elementwise(1, 1));
+        layer.task(mark, TransformerBatchPrefillKernels::markDecoded, context, decodeFlag, 0);
+        decodeCopy = null;
+        decodeFlag = null;
+        return copy;
+    }
+
     // @formatter:off
     /**
      * Decodes one projection into the shared FP16 scratch, choosing the decoder from the tensor's
@@ -987,6 +1040,25 @@ public class Gemma4BatchPrefillLayers
             // projections are not open to it).
             throw WeightPrepacking.noPrepackedKernel(
                     "gemma4 batch-prefill task '" + taskName + "'");
+        }
+        if (decodeCopy != null && w.dataType() == DataType.Q8_0) {
+            int n = Math.toIntExact(w.shape().elementCount());
+            projectionGrid(
+                    layer,
+                    taskName,
+                    elementwise(
+                            Math.min(n, TransformerBatchPrefillKernels.DECODE_ONCE_LANES), 256));
+            layer.task(
+                    taskName,
+                    TransformerBatchPrefillKernels::dequantizeQ8_0ToFP16Once,
+                    context,
+                    w.asByteArray(),
+                    decodeCopy,
+                    destOffset,
+                    n,
+                    decodeFlag,
+                    0);
+            return;
         }
         // A lane per weight.
         projectionGrid(
@@ -2289,6 +2361,7 @@ public class Gemma4BatchPrefillLayers
                 // Query, key and value laid end to end make one [qDim + 2*kvDim, dim] matrix, so a
                 // single plain GEMM writes exactly the packed [q|k|v] row the head norms and the
                 // rotation already read.
+                beginDecode(layer, (qDim + 2 * kvDim) * (dim), weights.wqLayered[layerIndex], weights.wkLayered[layerIndex], valueWeights(layerIndex));
                 addDequant(layer, "qDequant", weights.wqLayered[layerIndex], 0);
                 addDequant(layer, "kDequant", weights.wkLayered[layerIndex], qDim * dim);
                 addDequant(layer, "vDequant", valueWeights(layerIndex), (qDim + kvDim) * dim);
@@ -2296,7 +2369,7 @@ public class Gemma4BatchPrefillLayers
                     layer,
                     "qkvProj",
                     xbFP16,
-                    state.workspace.contiguousF16WeightsScratch,
+                    decodeTarget(layer),
                     state.workspace.qkvResultBatch,
                     paddedBatch,
                     qDim + 2 * kvDim,
@@ -2365,12 +2438,13 @@ public class Gemma4BatchPrefillLayers
                         dim);
                 projectionGrid(layer, "qkvProj", mmaGrid(paddedBatch, qDim));
             } else {
+                beginDecode(layer, (qDim) * (dim), weights.wqLayered[layerIndex]);
                 addDequant(layer, "qDequant", weights.wqLayered[layerIndex], 0);
                 plainGemm(
                     layer,
                     "qkvProj",
                     xbFP16,
-                    state.workspace.contiguousF16WeightsScratch,
+                    decodeTarget(layer),
                     state.workspace.qkvResultBatch,
                     paddedBatch,
                     qDim,
@@ -2417,12 +2491,13 @@ public class Gemma4BatchPrefillLayers
                     dim,
                     qDim);
         } else if (SPLIT_K && (DEQUANT_SPLIT_K || !allQ8(weights.woLayered[layerIndex]))) {
+            beginDecode(layer, (dim) * (qDim), weights.woLayered[layerIndex]);
             addDequant(layer, "woDequant", weights.woLayered[layerIndex], 0);
             splitGemm(
                     layer,
                     "woProj",
                     state.workspace.attnOutFP16,
-                    state.workspace.contiguousF16WeightsScratch,
+                    decodeTarget(layer),
                     state.workspace.splitKPartialBatch,
                     paddedBatch,
                     dim,
@@ -2538,13 +2613,14 @@ public class Gemma4BatchPrefillLayers
             // Gate into the first half of the scratch and up into the second, so the pair is one
             // contiguous [2*ffnLen, dim] matrix and one GEMM produces the packed [gate|up] rows the
             // activation expects — no second kernel, and the same output layout as before.
+            beginDecode(layer, (2 * ffnLen) * (dim), weights.w1Layered[layerIndex], weights.w3Layered[layerIndex]);
             addDequant(layer, "gateDequant", weights.w1Layered[layerIndex], 0);
             addDequant(layer, "upDequant", weights.w3Layered[layerIndex], ffnLen * dim);
             plainGemm(
                     layer,
                     "gateUpProj",
                     normedFFNFP16,
-                    state.workspace.contiguousF16WeightsScratch,
+                    decodeTarget(layer),
                     state.workspace.gateUpResultBatch,
                     paddedBatch,
                     2 * ffnLen,
@@ -2603,12 +2679,13 @@ public class Gemma4BatchPrefillLayers
                     dim,
                     ffnLen);
         } else if (SPLIT_K && (DEQUANT_SPLIT_K || !allQ8(weights.w2Layered[layerIndex]))) {
+            beginDecode(layer, (dim) * (ffnLen), weights.w2Layered[layerIndex]);
             addDequant(layer, "w2Dequant", weights.w2Layered[layerIndex], 0);
             splitGemm(
                     layer,
                     "w2Proj",
                     state.workspace.wrapHbFP16Batch,
-                    state.workspace.contiguousF16WeightsScratch,
+                    decodeTarget(layer),
                     state.workspace.splitKPartialBatch,
                     paddedBatch,
                     dim,
