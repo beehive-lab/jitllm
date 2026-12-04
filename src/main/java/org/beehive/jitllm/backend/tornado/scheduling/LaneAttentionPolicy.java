@@ -19,6 +19,7 @@ package org.beehive.jitllm.backend.tornado.scheduling;
 
 import org.beehive.jitllm.backend.tornado.device.TornadoDevices;
 import org.beehive.jitllm.backend.tornado.kernels.TransformerPagedKvKernels;
+import org.beehive.jitllm.runtime.backend.BackendId;
 import org.beehive.jitllm.runtime.backend.DeviceCapability;
 import uk.ac.manchester.tornado.api.KernelContext;
 import uk.ac.manchester.tornado.api.WorkerGrid;
@@ -92,6 +93,18 @@ public final class LaneAttentionPolicy {
      * (Llama-3.2-1B, tg128 at depths 0 and 680).
      */
     public static final int HEAD64_WARPS_PER_GROUP = 4;
+
+    /**
+     * Warps per (head, split) for the 64-wide kernel: {@link #HEAD64_WARPS_PER_GROUP} unless {@code
+     * jitllm.attention.laneWarps64} sets it (1 to 16, the kernel's local arrays hold 16).
+     */
+    static final int WARPS_64 =
+            Math.max(
+                    1,
+                    Math.min(
+                            16,
+                            Integer.getInteger(
+                                    "jitllm.attention.laneWarps64", HEAD64_WARPS_PER_GROUP)));
 
     /**
      * Warps per (head, split) for the 96-wide kernel: eight measured fastest of four, eight and
@@ -170,11 +183,32 @@ public final class LaneAttentionPolicy {
                 && capabilities.supports(DeviceCapability.SUBGROUP_SHUFFLE_32);
     }
 
+    /**
+     * Whether the 64-wide head runs the four-keys-per-warp kernel: on HIP, unless {@code
+     * -Djitllm.attention.quad64=false}.
+     */
+    static final boolean QUAD_64 = quad64();
+
+    private static boolean quad64() {
+        if ("false".equals(System.getProperty("jitllm.attention.quad64"))) {
+            return false;
+        }
+        try {
+            return BackendId.HIP.equals(TornadoDevices.target().backend());
+        } catch (RuntimeException | LinkageError e) {
+            return false;
+        }
+    }
+
     /** The kernel for {@code headSize}, which {@link #laneCooperativeAttention} admitted. */
     public static Kernel kernel(int headSize) {
         return switch (headSize) {
             case 64 ->
-                    TransformerPagedKvKernels::processHeadsFlashAttentionSplitKVFP16PagedLaneHead64;
+                    QUAD_64
+                            ? TransformerPagedKvKernels
+                                    ::processHeadsFlashAttentionSplitKVFP16PagedQuadHead64
+                            : TransformerPagedKvKernels
+                                    ::processHeadsFlashAttentionSplitKVFP16PagedLaneHead64;
             case 96 ->
                     TransformerPagedKvKernels::processHeadsFlashAttentionSplitKVFP16PagedLaneHead96;
             case 128 ->
@@ -236,7 +270,7 @@ public final class LaneAttentionPolicy {
     public static WorkerGrid worker(int groups, int headSize) {
         int warps =
                 switch (headSize) {
-                    case 64 -> HEAD64_WARPS_PER_GROUP;
+                    case 64 -> WARPS_64;
                     case 96 -> HEAD96_WARPS_PER_GROUP;
                     default -> WARPS_128;
                 };

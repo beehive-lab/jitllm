@@ -24,6 +24,7 @@ import uk.ac.manchester.tornado.api.types.arrays.FloatArray;
 import uk.ac.manchester.tornado.api.types.arrays.HalfFloatArray;
 import uk.ac.manchester.tornado.api.types.arrays.IntArray;
 import uk.ac.manchester.tornado.api.types.vectors.Half2;
+import uk.ac.manchester.tornado.api.types.vectors.Half4;
 
 /**
  * Llama single-token KV kernels that address the cache through a block table.
@@ -1161,6 +1162,173 @@ public class TransformerPagedKvKernels {
 
     // @formatter:off
     /**
+     * Split-KV decode attention over the FP16 cache for heads 64 wide, four keys per warp: each
+     * group of 8 lanes takes one key, a lane reading 8 of its 64 values as two {@link Half4} loads,
+     * and the score is reduced across the 8 lanes with three shuffles. Every 8-lane group keeps its
+     * own running maximum, sum and 8 output values; the groups are merged at the end in local
+     * memory. Same arguments, grid shape and output layout as {@link
+     * #processHeadsFlashAttentionSplitKVFP16PagedLaneHead64}, whose one key per warp leaves a long
+     * chain of dependent load, reduce and exponential per key.
+     */
+    // @formatter:on
+    public static void processHeadsFlashAttentionSplitKVFP16PagedQuadHead64(
+            KernelContext context,
+            FloatArray q,
+            HalfFloatArray key_cache,
+            HalfFloatArray value_cache,
+            FloatArray att,
+            int nHeads,
+            int headSize,
+            int kvDim,
+            int kvMul,
+            IntArray positionHolder,
+            int layer,
+            IntArray blockTable,
+            int blockCfg,
+            int blockStride,
+            int nSplits) {
+        float[] partial = context.allocateFloatLocalArray(64 * 64);
+        float[] mShared = context.allocateFloatLocalArray(64);
+        float[] lShared = context.allocateFloatLocalArray(64);
+
+        int tid = context.localIdx;
+        int blockSize = context.localGroupSizeX;
+        int lane = tid & 31;
+        int warp = tid >> 5;
+        int nWarps = blockSize >> 5;
+        int sub = lane >> 3;
+        int g = context.groupIdx;
+
+        // Uniform across the group, so every lane of a group takes the same branch.
+        if (g < nHeads * nSplits) {
+            int h = g / nSplits;
+            int s = g % nSplits;
+
+            int pos = positionHolder.get(0);
+            int slot = positionHolder.get(1);
+            int seqLen = pos + 1;
+            int chunk = (seqLen + nSplits - 1) / nSplits;
+            int startPos = s * chunk;
+            int endPos = Math.min(startPos + chunk, seqLen); // exclusive
+
+            int layerOff = KvBlockAddress.layerOffset(layer, kvDim, blockCfg);
+            int kvHeadIdx = h / kvMul;
+            float scale = 1.0f / TornadoMath.sqrt(headSize);
+
+            int d = (lane & 7) * 8;
+            int qBase = h * headSize + d;
+            float q0 = q.get(qBase);
+            float q1 = q.get(qBase + 1);
+            float q2 = q.get(qBase + 2);
+            float q3 = q.get(qBase + 3);
+            float q4 = q.get(qBase + 4);
+            float q5 = q.get(qBase + 5);
+            float q6 = q.get(qBase + 6);
+            float q7 = q.get(qBase + 7);
+
+            float a0 = 0.0f;
+            float a1 = 0.0f;
+            float a2 = 0.0f;
+            float a3 = 0.0f;
+            float a4 = 0.0f;
+            float a5 = 0.0f;
+            float a6 = 0.0f;
+            float a7 = 0.0f;
+            float m = Float.NEGATIVE_INFINITY;
+            float l = 0.0f;
+
+            // The loop bound is uniform across the warp; a key past the end is read clamped and
+            // given no weight, so the shuffles never run with some lanes switched off.
+            for (int p0 = startPos + warp * 4; p0 < endPos; p0 += nWarps * 4) {
+                int p = p0 + sub;
+                boolean valid = p < endPos;
+                int pc = valid ? p : startPos;
+                int base =
+                        KvBlockAddress.offset(
+                                        blockTable, slot, pc, layerOff, kvDim, blockCfg, blockStride)
+                                + kvHeadIdx * headSize
+                                + d;
+                Half4 k0 = key_cache.getHalf4(base);
+                Half4 k1 = key_cache.getHalf4(base + 4);
+                Half4 v0 = value_cache.getHalf4(base);
+                Half4 v1 = value_cache.getHalf4(base + 4);
+                float part =
+                        q0 * k0.getX().getFloat32()
+                                + q1 * k0.getY().getFloat32()
+                                + q2 * k0.getZ().getFloat32()
+                                + q3 * k0.getW().getFloat32()
+                                + q4 * k1.getX().getFloat32()
+                                + q5 * k1.getY().getFloat32()
+                                + q6 * k1.getZ().getFloat32()
+                                + q7 * k1.getW().getFloat32();
+                part += context.simdShuffle(part, lane ^ 1);
+                part += context.simdShuffle(part, lane ^ 2);
+                part += context.simdShuffle(part, lane ^ 4);
+                float score = part * scale;
+
+                float newM = valid && score > m ? score : m;
+                float corr = (m == Float.NEGATIVE_INFINITY) ? 0.0f : TornadoMath.exp(m - newM);
+                float e = valid ? TornadoMath.exp(score - newM) : 0.0f;
+                a0 = a0 * corr + e * v0.getX().getFloat32();
+                a1 = a1 * corr + e * v0.getY().getFloat32();
+                a2 = a2 * corr + e * v0.getZ().getFloat32();
+                a3 = a3 * corr + e * v0.getW().getFloat32();
+                a4 = a4 * corr + e * v1.getX().getFloat32();
+                a5 = a5 * corr + e * v1.getY().getFloat32();
+                a6 = a6 * corr + e * v1.getZ().getFloat32();
+                a7 = a7 * corr + e * v1.getW().getFloat32();
+                l = l * corr + e;
+                m = newM;
+            }
+
+            int quad = warp * 4 + sub;
+            int row = quad * 64 + d;
+            partial[row] = a0;
+            partial[row + 1] = a1;
+            partial[row + 2] = a2;
+            partial[row + 3] = a3;
+            partial[row + 4] = a4;
+            partial[row + 5] = a5;
+            partial[row + 6] = a6;
+            partial[row + 7] = a7;
+            if ((lane & 7) == 0) {
+                mShared[quad] = m;
+                lShared[quad] = l;
+            }
+            context.localBarrier();
+
+            int quads = nWarps * 4;
+            int headBase = h * nSplits * (headSize + 2);
+            float blockMax = Float.NEGATIVE_INFINITY;
+            for (int w = 0; w < quads; w++) {
+                float mw = mShared[w];
+                blockMax = mw > blockMax ? mw : blockMax;
+            }
+            float denom = 0.0f;
+            for (int w = 0; w < quads; w++) {
+                float mw = mShared[w];
+                float f = (mw == Float.NEGATIVE_INFINITY) ? 0.0f : TornadoMath.exp(mw - blockMax);
+                denom += f * lShared[w];
+            }
+            for (int dd = tid; dd < headSize; dd += blockSize) {
+                float sum = 0.0f;
+                for (int w = 0; w < quads; w++) {
+                    float mw = mShared[w];
+                    float f =
+                            (mw == Float.NEGATIVE_INFINITY) ? 0.0f : TornadoMath.exp(mw - blockMax);
+                    sum += f * partial[w * 64 + dd];
+                }
+                att.set(headBase + s * headSize + dd, sum);
+            }
+            if (tid == 0) {
+                att.set(headBase + nSplits * headSize + s, blockMax);
+                att.set(headBase + nSplits * headSize + nSplits + s, denom);
+            }
+        }
+    }
+
+    // @formatter:off
+    /**
      * Lane-cooperative split-KV attention for a 64-wide head over an FP16 paged cache.
      *
      * <p>{@link #processHeadsFlashAttentionSplitKVFP16PagedLaneHead128} for a 64-wide head. Lane
@@ -1245,7 +1413,8 @@ public class TransformerPagedKvKernels {
                 part += context.simdShuffleDown(part, 1);
                 float score = context.simdBroadcastFirst(part) * invSqrt;
 
-                float newM = Math.max(m, score);
+                // A plain compare: Math.max keeps Java's NaN rules, which HIP compiles to branches.
+                float newM = score > m ? score : m;
                 float corr = (m == Float.NEGATIVE_INFINITY) ? 0.0f : TornadoMath.exp(m - newM);
                 float e = TornadoMath.exp(score - newM);
 
