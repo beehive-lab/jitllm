@@ -2973,7 +2973,9 @@ public class Qwen35BatchPrefillLayers
         layer.task(
                 "ssm_delta_rule",
                 warpScan(headV)
-                        ? Qwen35BatchKernels::deltaRuleScanWarp
+                        ? (segmentedScan()
+                                ? Qwen35BatchKernels::deltaRuleScanSegmented
+                                : Qwen35BatchKernels::deltaRuleScanWarp)
                         : Qwen35BatchKernels.deltaSharedEligible(headV)
                                 ? Qwen35BatchKernels::deltaRuleScanShared
                                 : Qwen35BatchKernels::deltaRuleScan,
@@ -3408,6 +3410,15 @@ public class Qwen35BatchPrefillLayers
      * Whether the batched delta-rule scan is the warp-per-column form: a 128-wide state, on the
      * backend whose warp shuffle is verified correct — CUDA, the tensor-core guard.
      */
+    /**
+     * Whether the warp scan runs eight lanes a column instead of a warp a column: on HIP, where it
+     * is measured faster ({@code -Djitllm.qwen35.segmentedScan=false} keeps the warp a column).
+     */
+    private static boolean segmentedScan() {
+        return BackendId.HIP.equals(TornadoDevices.current().backend())
+                && Boolean.parseBoolean(System.getProperty("jitllm.qwen35.segmentedScan", "true"));
+    }
+
     private static boolean warpScan(int stateDim) {
         return Qwen35BatchKernels.deltaWarpEligible(stateDim)
                 && TensorCoreSupport.isTensorCoreCapableBackend();
@@ -3515,7 +3526,13 @@ public class Qwen35BatchPrefillLayers
         // scan's is one lane per (head, column) in 128-lane groups. Same lane count, different
         // grouping, so the grid has to match the kernel that was dispatched.
         WorkerGrid deltaColumns =
-                warpScan(config.headValueDim())
+                warpScan(config.headValueDim()) && segmentedScan()
+                        ? WorkerGridFactory.genericWorker(
+                                config.numberOfValueHeads()
+                                        * config.headValueDim()
+                                        * Qwen35BatchKernels.DELTA_SEGMENT_LANES,
+                                128)
+                        : warpScan(config.headValueDim())
                         ? WorkerGridFactory.genericWorker(
                                 Qwen35BatchKernels.deltaWarpThreads(
                                         config.numberOfValueHeads(), config.headValueDim()),
