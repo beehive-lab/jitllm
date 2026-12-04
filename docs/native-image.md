@@ -1,10 +1,12 @@
 # Native image and AOT cache
 
 Two ways to start jitllm faster than a plain JVM: a GraalVM native image (no JVM at run time) or a
-Leyden AOT cache (JDK 25+, keeps HotSpot). Both need a **jdk22plus** TornadoVM SDK in `TORNADOVM_HOME`.
-GPU kernels are compiled by TornadoVM at run time in both cases, and cached in
-`$TORNADOVM_HOME/var/cuda-codecache` — keep `TORNADOVM_HOME` exported when running, or the cache goes to
-`./null/var` in the current directory.
+Leyden AOT cache (JDK 25+, keeps HotSpot). Both need a **jdk22plus** build of jitllm, and take
+TornadoVM where the launchers do (`scripts/tornadovm.sh`): the copy `./mvnw package` stages from Maven
+Central in `target/tornadovm`, for one backend (`JITLLM_BACKEND`; default Metal on macOS, else CUDA where
+`libcuda` and NVRTC are installed, else OpenCL; with no GPU library, the OpenCL argfile with a warning), or after a `-Dtornadovm.sdk` build the jdk22plus SDK in
+`TORNADOVM_HOME`. GPU kernels are compiled by TornadoVM at run time in both cases, and cached under
+TornadoVM's home: `tornado.home`, else `$TORNADOVM_HOME`, else `~/.tornadovm`.
 
 ## Native image
 
@@ -14,11 +16,12 @@ export GRAALVM_HOME=<GraalVM for JDK 25 with native-image>
                                              # (libjsvml.so on Linux, libsleef.dylib on macOS): ship them together
 ```
 
-`scripts/native-image.sh build` does the same without Maven. Run the image with the system
-properties the `jitllm` launcher would pass, plus the library path:
+`scripts/native-image.sh build` does the same without Maven. The image holds the one TornadoVM backend
+it was built with. Run it with the system properties the `jitllm` launcher would pass (built from an SDK,
+add `-Djava.library.path=$TORNADOVM_HOME/lib`):
 
 ```bash
-./target/jitllm -Duse.tornadovm=true -Djava.library.path=$TORNADOVM_HOME/lib \
+./target/jitllm -Duse.tornadovm=true \
     -Dtornado.tvm.maxbytecodesize=65536 -Xmx20g -m model.gguf -p "Tell me a joke" --instruct
 ```
 
@@ -85,9 +88,10 @@ profiles but no compiled code, so TornadoVM's kernel compilation still starts co
 The cache does not store the resolved module graph for jitllm (the JVM logs "archivedBootLayer not
 available, disabling full module graph"). JDK 25 archives the boot layer only when it contains no
 incubator module, and jitllm's contains `jdk.incubator.vector` twice over: jitllm adds it for its CPU
-Vector API code, and the TornadoVM SDK keeps `tornado-unittests.jar` in `share/java/tornado`, which
+Vector API code, and a TornadoVM SDK keeps `tornado-unittests.jar` in `share/java/tornado`, which
 provides a `TornadoLibraryProvider` service that `tornado.runtime` uses, so service binding pulls
-`tornado.unittests` (which requires `jdk.incubator.vector`) into the boot layer. Without both, the
+`tornado.unittests` (which requires `jdk.incubator.vector`) into the boot layer. TornadoVM from Maven
+Central has no `tornado-unittests`, but jitllm's own use is enough to disable it. Without both, the
 graph is stored and saves about 50 ms per start (the same module set on a trivial main: 20 ms against
 68 ms); against jitllm's 2-3 s startup that is about 2%.
 

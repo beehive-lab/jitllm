@@ -70,8 +70,14 @@ done
 [ -n "$MACHINE" ] || MACHINE="${PERF_MACHINE:-$(hostname -s)}"
 [ -n "$GPU" ]     || GPU="$(nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | head -1)"
 [ -n "$GPU" ]     || die "could not detect the GPU; pass --gpu"
+# The launcher runs the TornadoVM the build staged in target/tornadovm (Maven Central) when it
+# exists, else the SDK at TORNADOVM_HOME (see scripts/tornadovm.sh); the tuple names that one.
+. "$REPO_ROOT/scripts/tornadovm.sh"
 if [ -z "$TORNADOVM_VERSION" ]; then
-    [ -n "$TORNADOVM_HOME" ] || die "TORNADOVM_HOME is unset; source setvars.sh or pass --tornadovm-version"
+    TORNADOVM_VERSION="$(tornadovm_staged_property "$REPO_ROOT/target/tornadovm" tornadovm.artifact.version)"
+fi
+if [ -z "$TORNADOVM_VERSION" ]; then
+    [ -n "$TORNADOVM_HOME" ] || die "no target/tornadovm and TORNADOVM_HOME is unset; build with ./mvnw package, source setvars.sh, or pass --tornadovm-version"
     # An SDK prepared by scripts/tornadovm-dev.sh carries its provenance four levels up
     # (<install>/TornadoVM/dist/<bundle>/<sdk>): the runtime id is the artifact version plus
     # the commit, because the version alone names every develop commit alike.
