@@ -18,12 +18,14 @@
 package org.beehive.jitllm.backend.tornado.layers;
 
 import org.beehive.jitllm.backend.tornado.TensorCoreSupport;
+import org.beehive.jitllm.backend.tornado.device.TornadoDevices;
 import org.beehive.jitllm.backend.tornado.kernels.BatchMmaKernels;
 import org.beehive.jitllm.backend.tornado.kernels.FragmentAttentionKernels;
 import org.beehive.jitllm.backend.tornado.kernels.TensorCoreAttentionKernels;
 import org.beehive.jitllm.backend.tornado.scheduling.WorkerGridFactory;
 import org.beehive.jitllm.backend.tornado.workspace.TornadoWorkspaces;
 import org.beehive.jitllm.inference.state.State;
+import org.beehive.jitllm.runtime.backend.BackendId;
 import uk.ac.manchester.tornado.api.GridScheduler;
 import uk.ac.manchester.tornado.api.KernelContext;
 import uk.ac.manchester.tornado.api.TaskGraph;
@@ -80,6 +82,34 @@ public final class TensorCoreBatchAttention {
      */
     private static final boolean LOCAL_SOFTMAX =
             "local".equals(System.getProperty("jitllm.prefill.attentionSoftmax"));
+
+    /**
+     * Whether the 128-wide fragment attention reads keys and values from the paged cache directly
+     * instead of gathering them first: on HIP, unless {@code -Djitllm.prefill.pagedAttention=false};
+     * {@code =true} turns it on elsewhere.
+     */
+    private static final boolean PAGED_DEFAULT = pagedDefault();
+
+    private static boolean pagedDefault() {
+        String v = System.getProperty("jitllm.prefill.pagedAttention");
+        if (v != null) {
+            return Boolean.parseBoolean(v);
+        }
+        try {
+            return BackendId.HIP.equals(TornadoDevices.target().backend());
+        } catch (RuntimeException | LinkageError e) {
+            return false;
+        }
+    }
+
+    /** Whether this layer's attention runs {@link FragmentAttentionKernels#flashHead128Paged}. */
+    private boolean paged() {
+        return fragments
+                && PAGED_DEFAULT
+                && headSize == 128
+                && !LOCAL_SOFTMAX
+                && (state.kvBlockCfg & 0xFFFF) % 16 == 0;
+    }
 
     private final State state;
     private final int qDim;
@@ -469,6 +499,40 @@ public final class TensorCoreBatchAttention {
 
     private void appendFragmentTasks(
             TaskGraph layer, KernelContext context, int kvLayer, String tp, int qkvStride) {
+        if (paged()) {
+            layer.task(
+                    tp + "attn_q16",
+                    TensorCoreAttentionKernels::queriesToHalf,
+                    context,
+                    state.workspace.qkvResultBatch,
+                    queries,
+                    qDim,
+                    qkvStride,
+                    rows * qDim);
+            layer.task(
+                    tp + "attn_flash",
+                    FragmentAttentionKernels::flashHead128Paged,
+                    context,
+                    state.workspace.batchStartPosHolder,
+                    queries,
+                    state.workspace.wrapKeyCacheFP16,
+                    state.workspace.wrapValueCacheFP16,
+                    partialO,
+                    partialML,
+                    heads,
+                    kvMul,
+                    qDim,
+                    rows / FragmentAttentionKernels.ROWS,
+                    splits,
+                    (float) (1.0 / Math.sqrt(headSize)),
+                    kvLayer,
+                    kvDim,
+                    state.workspace.wrapBlockTable,
+                    state.kvBlockCfg,
+                    state.kvBlockStride);
+            appendCombine(layer, context, tp);
+            return;
+        }
         layer.task(
                 tp + "attn_gather",
                 FragmentAttentionKernels::gatherPagedKeyValues,
@@ -549,6 +613,10 @@ public final class TensorCoreBatchAttention {
                     splits,
                     (float) (1.0 / Math.sqrt(headSize)));
         }
+        appendCombine(layer, context, tp);
+    }
+
+    private void appendCombine(TaskGraph layer, KernelContext context, String tp) {
         layer.task(
                 tp + "attn_combine",
                 FragmentAttentionKernels::combine,
@@ -572,7 +640,9 @@ public final class TensorCoreBatchAttention {
     /** {@link #addGrids(GridScheduler, String)} for task ids prefixed by {@code tp}. */
     public void addGrids(GridScheduler scheduler, String graph, String tp) {
         String p = graph + "." + tp;
-        scheduler.addWorkerGrid(p + "attn_gather", elementwise(paddedPositions * kvDim));
+        if (!paged()) {
+            scheduler.addWorkerGrid(p + "attn_gather", elementwise(paddedPositions * kvDim));
+        }
         scheduler.addWorkerGrid(p + "attn_q16", elementwise(rows * qDim));
         if (fragments) {
             int threads = FragmentAttentionKernels.THREADS;
