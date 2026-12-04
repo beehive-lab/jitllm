@@ -221,6 +221,45 @@ public final class SplitKGemm {
     }
 
     /**
+     * {@code c[r][offset + j] = a[r][.] . b[j][.]} for {@code r < m}, {@code j < n}, with {@code c}
+     * rows {@code ldc} wide: one native GEMM into a column block of a wider output, so separate
+     * weights fill side-by-side slices of each row without being copied together first. Native
+     * libraries only.
+     */
+    public void gemmInto(
+            TaskGraph layer,
+            String task,
+            HalfFloatArray a,
+            HalfFloatArray b,
+            FloatArray c,
+            int m,
+            int n,
+            int k,
+            int ldc,
+            int offset) {
+        if (!nativeGemm) {
+            throw new IllegalStateException("gemmInto needs the native GEMM: " + task);
+        }
+        layer.libraryTask(
+                task,
+                CuBlas::cublasGemmExFP16FP32At,
+                1,
+                0,
+                n,
+                m,
+                k,
+                1.0f,
+                b,
+                k,
+                a,
+                k,
+                0.0f,
+                c,
+                ldc,
+                offset);
+    }
+
+    /**
      * {@link #gemm} on {@link FragmentGemmKernels#gemm}: unsplit into {@code c}, or split into the
      * partial products and summed. Unsplit, the grid is the caller's.
      */
