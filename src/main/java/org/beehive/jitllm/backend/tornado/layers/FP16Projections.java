@@ -91,8 +91,8 @@ public final class FP16Projections {
 
     /**
      * The FP16 bytes up to which the backend keeps every projection decoded when the policy leaves
-     * it the choice. A load that knows its budget resolves the choice against it first ({@code
-     * TornadoMemoryModel.resolveDecodedProjections}).
+     * it the choice and no budget is known. A load that knows its budget resolves the choice
+     * against the budget alone ({@code MemoryPreflight.resolveDecodedProjections}).
      */
     public static final long RESIDENT_BYTES = 6L << 30;
 
