@@ -74,6 +74,13 @@ public final class TensorCoreBatchAttention {
 
     private static final int MAX_SPLITS = 16;
 
+    /**
+     * {@code -Djitllm.prefill.attentionSoftmax=local}: the fragment attention's softmax through local
+     * memory, one lane per row, instead of on the score fragments.
+     */
+    private static final boolean LOCAL_SOFTMAX =
+            "local".equals(System.getProperty("jitllm.prefill.attentionSoftmax"));
+
     private final State state;
     private final int qDim;
     private final int kvDim;
@@ -487,23 +494,43 @@ public final class TensorCoreBatchAttention {
                 qDim,
                 qkvStride,
                 rows * qDim);
-        layer.task(
-                tp + "attn_flash",
-                FragmentAttentionKernels::flashHead128,
-                context,
-                state.workspace.batchStartPosHolder,
-                queries,
-                keys,
-                valuesT,
-                partialO,
-                partialML,
-                heads,
-                kvMul,
-                qDim,
-                rows / FragmentAttentionKernels.ROWS,
-                paddedPositions,
-                splits,
-                (float) (1.0 / Math.sqrt(headSize)));
+        if (LOCAL_SOFTMAX) {
+            layer.task(
+                    tp + "attn_flash",
+                    FragmentAttentionKernels::flashHead128LocalSoftmax,
+                    context,
+                    state.workspace.batchStartPosHolder,
+                    queries,
+                    keys,
+                    valuesT,
+                    partialO,
+                    partialML,
+                    heads,
+                    kvMul,
+                    qDim,
+                    rows / FragmentAttentionKernels.ROWS,
+                    paddedPositions,
+                    splits,
+                    (float) (1.0 / Math.sqrt(headSize)));
+        } else {
+            layer.task(
+                    tp + "attn_flash",
+                    FragmentAttentionKernels::flashHead128,
+                    context,
+                    state.workspace.batchStartPosHolder,
+                    queries,
+                    keys,
+                    valuesT,
+                    partialO,
+                    partialML,
+                    heads,
+                    kvMul,
+                    qDim,
+                    rows / FragmentAttentionKernels.ROWS,
+                    paddedPositions,
+                    splits,
+                    (float) (1.0 / Math.sqrt(headSize)));
+        }
         layer.task(
                 tp + "attn_combine",
                 FragmentAttentionKernels::combine,
