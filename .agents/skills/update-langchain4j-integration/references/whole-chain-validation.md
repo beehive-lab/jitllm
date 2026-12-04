@@ -112,7 +112,32 @@ release before relying on it:
 
 The two 3.1.0 Metal failures are `should_execute_a_tool_then_answer`, sync and streaming: the
 model answers the weather question itself instead of calling the tool. It does the same on
-the CPU and on jitllm 1.0.2, so it is fixture behaviour, not a regression.
+the CPU and on jitllm 1.0.2, so it is fixture behaviour, not a regression — the false negative
+the bigger-fixture rerun below exists to rule out.
+
+### Run the tool tests on a bigger fixture
+
+`Qwen3-0.6B` is too small to judge tool calling: it decides on its own whether to call a tool,
+and often answers instead, so its tool failures are false negatives. Keep it for the full run,
+which it finishes quickly, then rerun the tool tests on a larger Qwen3 — `Qwen3-4B-Q8_0` or
+bigger. It must be a model with a reasoning phase, for the `.think(false)` reason above.
+
+The tests that make the model call a tool are the inherited `should_execute_*tool*` methods
+(with arguments, without arguments, several in parallel, and with a JSON response schema),
+in both IT classes:
+
+```bash
+cd "$LANGCHAIN4J_DIR/langchain4j-jitllm"
+MODEL=/path/to/Qwen3-4B-Q8_0.gguf ../mvnw -P run-tests \
+  "-Dit.selection=--select-class=dev.langchain4j.model.jitllm.JitLLMChatModelIT \
+  --select-class=dev.langchain4j.model.jitllm.JitLLMStreamingChatModelIT \
+  --include-methodname=.*should_execute.*tool.*"
+```
+
+Run only these on the bigger model: the whole suite on it takes far longer and needs a larger
+device budget in `tornado-jvm.args`. A tool test that passes on the bigger fixture and fails on
+`Qwen3-0.6B` is fixture behaviour; one that fails on both needs the triage below. Report the
+tool-test counts with the bigger fixture's name, next to the full-run counts with the small one.
 
 Before recording a failure as an adapter defect, establish which it is: rerun the test on the
 CPU (`-Duse.tornadovm=false` in a copy of `tornado-jvm.args`) and on the previous release in a
@@ -163,5 +188,5 @@ but it is not a failure.
 ## Record
 
 Java and TornadoVM versions, backend and device, resolved dependencies, the fixture, test
-counts with the fixture that produced them, build results, and every demo command with its
+counts with the fixture that produced them, the tool-test counts with the bigger fixture, build results, and every demo command with its
 result.
