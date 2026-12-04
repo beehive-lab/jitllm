@@ -33,37 +33,43 @@ import org.beehive.jitllm.auxiliary.Pair;
  * reads.
  */
 public final class RopeFrequencies {
+    /** The plain table: pair {@code i} of a head rotates at {@code theta^(-2i/headSize)}. */
     public static Pair<float[], float[]> precomputeFreqsCis(
-            int contextLength,
-            int headSize,
-            double theta,
-            boolean ropeScaling,
-            float scaleFactor,
-            float loFreqFactor,
-            float hiFreqFactor,
-            float oldContextLength) {
+            int contextLength, int headSize, double theta) {
+        return precomputeFreqsCis(contextLength, headSize, theta, null);
+    }
+
+    /**
+     * The table with each pair's base frequency divided by its entry in {@code freqFactors}, as
+     * llama.cpp applies a GGUF's {@code rope_freqs.weight} tensor ({@code ggml_rope_ext}'s {@code
+     * freq_factors}). That tensor is how a GGUF carries Llama 3.1/3.2's "llama3" long-context
+     * scaling (factors of 1 for the high-frequency pairs, the scale factor - 32 - for the
+     * low-frequency ones, and a smooth ramp between) and Gemma 4's partial rotation (factors of
+     * 1e30, which stop a pair rotating).
+     *
+     * @param freqFactors one divisor per rotated pair ({@code headSize / 2} of them), or {@code
+     *     null} for none
+     */
+    public static Pair<float[], float[]> precomputeFreqsCis(
+            int contextLength, int headSize, double theta, float[] freqFactors) {
         assert headSize % 2 == 0;
+        if (freqFactors != null && freqFactors.length != headSize / 2) {
+            throw new IllegalArgumentException(
+                    "rope frequency factors: expected "
+                            + headSize / 2
+                            + " (one per rotated pair of a "
+                            + headSize
+                            + "-wide head), got "
+                            + freqFactors.length);
+        }
         float[] cr = new float[contextLength * (headSize / 2)];
         float[] ci = new float[contextLength * (headSize / 2)];
         int n = 0;
         for (int pos = 0; pos < contextLength; ++pos) {
             for (int i = 0; i < headSize; i += 2) {
                 float freq = (float) (1.0 / Math.pow(theta, i / (double) headSize));
-                if (ropeScaling) {
-                    // Llama 3.1 scaling
-                    float loFreqWavelen = oldContextLength / loFreqFactor;
-                    float hiFreqWavelen = oldContextLength / hiFreqFactor;
-                    float wavelen = (float) (2.0 * Math.PI / freq);
-                    if (wavelen < hiFreqWavelen) {
-                        freq = freq;
-                    } else if (wavelen > loFreqWavelen) {
-                        freq = freq / scaleFactor;
-                    } else {
-                        float smooth =
-                                (oldContextLength / wavelen - loFreqFactor)
-                                        / (hiFreqFactor - loFreqFactor);
-                        freq = (1.0f - smooth) * freq / scaleFactor + smooth * freq;
-                    }
+                if (freqFactors != null) {
+                    freq = freq / freqFactors[i / 2];
                 }
                 float val = pos * freq;
                 cr[n] = (float) Math.cos(val);

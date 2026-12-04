@@ -117,14 +117,7 @@ public class Qwen2ModelLoader extends AbstractModelLoader<Qwen2, Qwen2Configurat
     @Override
     protected Pair<float[], float[]> precomputeRopeFrequencies(Qwen2Configuration config) {
         return RopeFrequencies.precomputeFreqsCis(
-                config.contextLengthModel(),
-                config.headSize(),
-                config.ropeTheta(),
-                false,
-                8,
-                1,
-                3,
-                8192);
+                config.contextLengthModel(), config.headSize(), config.ropeTheta());
     }
 
     // @formatter:off

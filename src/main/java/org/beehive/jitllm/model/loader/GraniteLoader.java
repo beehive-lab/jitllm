@@ -35,6 +35,7 @@ import org.beehive.jitllm.inference.weights.tornado.GraniteTornadoWeights;
 import org.beehive.jitllm.model.format.GraniteChatFormat;
 import org.beehive.jitllm.model.granite.Granite;
 import org.beehive.jitllm.model.granite.GraniteConfiguration;
+import org.beehive.jitllm.runtime.diagnostics.DiagnosticCode;
 import org.beehive.jitllm.runtime.tensor.DataType;
 import org.beehive.jitllm.tensor.standard.ArrayFloatTensor;
 import org.beehive.jitllm.tokenizer.GraniteTokenizer;
@@ -110,15 +111,17 @@ public class GraniteLoader extends AbstractModelLoader<Granite, GraniteConfigura
 
     @Override
     protected Pair<float[], float[]> precomputeRopeFrequencies(GraniteConfiguration config) {
+        // No Granite checkpoint ships rope_freqs.weight, and the Granite device kernels compute
+        // their angles from rope_theta rather than reading this table, so a file that did carry
+        // per-pair factors would rotate differently on the CPU and the GPU. Refuse it instead.
+        if (ropeFrequencyFactors() != null) {
+            throw new ModelLoadException(
+                    DiagnosticCode.MODEL_MALFORMED.prefix()
+                            + "this Granite file carries rope_freqs.weight (per-pair RoPE"
+                            + " frequency factors), which jitLLM's Granite kernels do not apply");
+        }
         return RopeFrequencies.precomputeFreqsCis(
-                config.contextLength(),
-                config.dim() / config.numberOfHeads(),
-                config.ropeTheta(),
-                false,
-                1.0f,
-                1.0f,
-                1.0f,
-                config.contextLength());
+                config.contextLength(), config.dim() / config.numberOfHeads(), config.ropeTheta());
     }
 
     // @formatter:on
