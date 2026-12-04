@@ -24,6 +24,7 @@ package org.beehive.jitllm.inference.state;
 
 import org.beehive.jitllm.backend.tornado.workspace.TornadoWorkspaces;
 import org.beehive.jitllm.model.Configuration;
+import org.beehive.jitllm.runtime.memory.KeyValueAddressing;
 import org.beehive.jitllm.tensor.standard.FloatTensor;
 
 /**
@@ -541,7 +542,19 @@ public abstract class State {
         // Its own arrays, laid out [block][layer][posInBlock][c] — a permutation of the contiguous
         // layout plus at most blockSize-1 positions of padding.
         int blocksPerSeq = (config.contextLength() + KV_BLOCK_SIZE - 1) / KV_BLOCK_SIZE;
-        int kvElements = blocksPerSeq * kvLayers * KV_BLOCK_SIZE * kvDim;
+        // Counted in long: an int product wrapped negative for long windows (Llama-3.2-3B at its
+        // full 131,072 tokens is 3.76e9 elements) and failed deep inside the array constructor.
+        long elements =
+                KeyValueAddressing.privateElements(
+                        config.contextLength(), kvLayers, kvDim, KV_BLOCK_SIZE);
+        if (elements > KeyValueAddressing.MAX_ARRAY_ELEMENTS) {
+            throw new IllegalArgumentException(
+                    KeyValueAddressing.tooLongMessage(
+                            config.contextLength(),
+                            KeyValueAddressing.largestPrivateContext(
+                                    kvLayers, kvDim, KV_BLOCK_SIZE)));
+        }
+        int kvElements = (int) elements;
         fields.kvBlockCfg = KV_BLOCK_SIZE | (blocksPerSeq << 16);
         fields.kvBlockStride = kvLayers * KV_BLOCK_SIZE * kvDim;
         // One sequence's private table, identity-mapped: logical block i is physical block i.
