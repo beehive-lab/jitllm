@@ -58,6 +58,57 @@ public class Gemma4Kernels {
         }
     }
 
+    // @formatter:off
+    /**
+     * {@link TransformerComputeKernelsLayered#reductionOneBlockWithLayerSingleGroup} and then
+     * {@link #applyRmsNorm} (or, with {@code residual} 1, {@link #rmsNormApplyWithResidual}) in one
+     * workgroup: the same strided partial sums and the same tree, after which every lane forms the
+     * scale from the same reduced value and applies it to the elements it owns. Bit-identical to the
+     * two kernels; one launch instead of two. {@code temp[0]} still receives the scale. Worker: one
+     * workgroup of {@code localMemSize} lanes, a power of two.
+     */
+    // @formatter:on
+    public static void rmsNormFused(
+            KernelContext context,
+            FloatArray temp,
+            FloatArray input,
+            FloatArray target,
+            FloatArray weight,
+            int size,
+            float eps,
+            int localMemSize,
+            int residual) {
+        int lid = context.localIdx;
+        int groupSize = context.localGroupSizeX;
+        float[] localX = context.allocateFloatLocalArray(localMemSize);
+
+        float partial = 0.0f;
+        for (int j = lid; j < size; j += groupSize) {
+            float v = input.get(j);
+            partial += v * v;
+        }
+        localX[lid] = partial;
+        for (int stride = groupSize / 2; stride > 0; stride /= 2) {
+            context.localBarrier();
+            if (lid < stride) {
+                localX[lid] += localX[lid + stride];
+            }
+        }
+        context.localBarrier();
+        float scale = 1.0f / TornadoMath.sqrt(localX[0] / size + eps);
+        if (lid == 0) {
+            temp.set(0, scale);
+        }
+        for (int j = lid; j < size; j += groupSize) {
+            float normalized = weight.get(j) * (scale * input.get(j));
+            if (residual == 1) {
+                target.set(j, target.get(j) + normalized);
+            } else {
+                target.set(j, normalized);
+            }
+        }
+    }
+
     /**
      * {@code x[i] *= scaleTensor[0]} -- like {@link TransformerComputeKernels#scaleInPlace}, but
      * the (learned, per-layer) scale is read from a 1-element tensor at kernel time.

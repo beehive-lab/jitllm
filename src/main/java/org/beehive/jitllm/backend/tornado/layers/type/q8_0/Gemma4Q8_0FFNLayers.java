@@ -1088,6 +1088,21 @@ public class Gemma4Q8_0FFNLayers
             FloatArray target,
             FloatArray weight,
             boolean residual) {
+        if (fusedNorms()) {
+            graph.task(
+                    tn(layerIndex, name + "_reduce"),
+                    Gemma4Kernels::rmsNormFused,
+                    context,
+                    temp,
+                    input,
+                    target,
+                    weight,
+                    dim,
+                    config.rmsNormEps(),
+                    gemma4State.localSize,
+                    residual ? 1 : 0);
+            return;
+        }
         graph.task(
                 tn(layerIndex, name + "_reduce"),
                 rmsReduceKernel(),
@@ -1127,6 +1142,16 @@ public class Gemma4Q8_0FFNLayers
                     temp,
                     dim);
         }
+    }
+
+    /**
+     * Whether each RMS norm runs as one fused single-workgroup task rather than a reduction and an
+     * apply: on the single-workgroup reduction path, unless {@code
+     * -Djitllm.gemma4.fusedNorms=false}. Bit-identical either way.
+     */
+    private boolean fusedNorms() {
+        return !shouldUseFinalNormalization()
+                && !"false".equalsIgnoreCase(System.getProperty("jitllm.gemma4.fusedNorms"));
     }
 
     /** Configure data transfers for first and subsequent layers. */
@@ -1660,7 +1685,9 @@ public class Gemma4Q8_0FFNLayers
                                     LOCAL_WORK_GROUP_SIZE_ALLOC);
 
             gridScheduler.addWorkerGrid(prefix + "attn_norm_reduce", rmsReduceWorker);
-            gridScheduler.addWorkerGrid(prefix + "attn_norm_apply", normApplyWorker);
+            if (!fusedNorms()) {
+                gridScheduler.addWorkerGrid(prefix + "attn_norm_apply", normApplyWorker);
+            }
             if (packedFor(i)) {
                 WorkerGrid quantizeWorker = WorkerGridFactory.genericWorker(dim, 32);
                 gridScheduler.addWorkerGrid(prefix + "attn_quantize", quantizeWorker);
@@ -1717,10 +1744,14 @@ public class Gemma4Q8_0FFNLayers
             gridScheduler.addWorkerGrid(
                     prefix + "wo_proj", projectionGrid(weights.woLayered[i], dim));
             gridScheduler.addWorkerGrid(prefix + "post_attn_reduce", rmsReduceWorker);
-            gridScheduler.addWorkerGrid(prefix + "post_attn_apply", normApplyWorker);
+            if (!fusedNorms()) {
+                gridScheduler.addWorkerGrid(prefix + "post_attn_apply", normApplyWorker);
+            }
 
             gridScheduler.addWorkerGrid(prefix + "ffn_norm_reduce", rmsReduceWorker);
-            gridScheduler.addWorkerGrid(prefix + "ffn_norm_apply", normApplyWorker);
+            if (!fusedNorms()) {
+                gridScheduler.addWorkerGrid(prefix + "ffn_norm_apply", normApplyWorker);
+            }
             if (splitGateUp(i)) {
                 gridScheduler.addWorkerGrid(
                         prefix + "ffn_gate", projectionGrid(weights.w1Layered[i], ffnLen));
@@ -1735,7 +1766,9 @@ public class Gemma4Q8_0FFNLayers
             gridScheduler.addWorkerGrid(
                     prefix + "ffn_down_proj", projectionGrid(weights.w2Layered[i], dim));
             gridScheduler.addWorkerGrid(prefix + "post_ffn_reduce", rmsReduceWorker);
-            gridScheduler.addWorkerGrid(prefix + "post_ffn_apply", normApplyWorker);
+            if (!fusedNorms()) {
+                gridScheduler.addWorkerGrid(prefix + "post_ffn_apply", normApplyWorker);
+            }
 
             gridScheduler.addWorkerGrid(
                     prefix + "ple_gate_proj",
@@ -1753,7 +1786,9 @@ public class Gemma4Q8_0FFNLayers
                             ? projectionGrid(weights.perLayerProj[i], dim)
                             : woProjWorker);
             gridScheduler.addWorkerGrid(prefix + "ple_post_reduce", rmsReduceWorker);
-            gridScheduler.addWorkerGrid(prefix + "ple_post_apply", normApplyWorker);
+            if (!fusedNorms()) {
+                gridScheduler.addWorkerGrid(prefix + "ple_post_apply", normApplyWorker);
+            }
 
             if (shouldUseFinalNormalization()) {
                 gridScheduler.addWorkerGrid(prefix + "attn_norm_finalize", rmsNormWorker);
