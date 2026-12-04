@@ -455,6 +455,21 @@ public final class GGUF {
                 }
                 return floats;
             }
+            case UINT64, INT64 -> {
+                // qwen4exp stores its PLE hash multipliers and head ranges at this width.
+                long[] longs = new long[len];
+                for (int i = 0; i < len; ++i) {
+                    longs[i] = readLong(fileChannel);
+                }
+                return longs;
+            }
+            case FLOAT64 -> {
+                double[] doubles = new double[len];
+                for (int i = 0; i < len; ++i) {
+                    doubles[i] = readDouble(fileChannel);
+                }
+                return doubles;
+            }
             case BOOL -> {
                 boolean[] booleans = new boolean[len];
                 for (int i = 0; i < len; ++i) {

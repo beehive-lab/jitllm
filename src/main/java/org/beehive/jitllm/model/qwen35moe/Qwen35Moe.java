@@ -37,7 +37,7 @@ import org.beehive.jitllm.tokenizer.Tokenizer;
  * describes the experts themselves.
  */
 // @formatter:on
-public final class Qwen35Moe extends Qwen35 {
+public class Qwen35Moe extends Qwen35 {
 
     private static final ArchitectureId ARCHITECTURE = ArchitectureId.of("qwen35moe");
 

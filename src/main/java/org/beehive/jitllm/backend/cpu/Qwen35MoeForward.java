@@ -61,7 +61,7 @@ public final class Qwen35MoeForward {
      * plus its shared-expert branch.
      */
     // @formatter:on
-    private static void mixtureOfExperts(
+    static void mixtureOfExperts(
             Qwen35Experts experts,
             int dim,
             Qwen35MoeStandardWeights weights,

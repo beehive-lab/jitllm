@@ -33,7 +33,7 @@ import org.beehive.jitllm.tensor.standard.FloatTensor;
  * workspace for a batched prefill.
  */
 // @formatter:on
-public final class Qwen35MoeState extends Qwen35State {
+public class Qwen35MoeState extends Qwen35State {
 
     /** Router scores, one per expert; softmaxed in place by the router. */
     public final FloatTensor expertScores;
