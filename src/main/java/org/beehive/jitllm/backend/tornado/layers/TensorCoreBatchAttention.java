@@ -58,7 +58,8 @@ import uk.ac.manchester.tornado.api.types.arrays.HalfFloatArray;
  * scores on chip: no scores, probabilities or FP32 output in memory.
  *
  * <p>Where the prefill GEMMs run on matrix fragments ({@link PrefillFragments}), a head 128 wide
- * runs {@link FragmentAttentionKernels#flashHead128} (64 wide, {@code flashHead64}) instead, over the keys and values in plain
+ * runs {@link FragmentAttentionKernels#flashHead128} (64 and 96 wide, {@code flashHead64} and
+ * {@code flashHead96}) instead, over the keys and values in plain
  * order. Each query head's 64-row block is split over the key blocks into {@link #splits} parts,
  * enough work-groups to fill the device, which {@link FragmentAttentionKernels#combine} merges.
  */
@@ -238,11 +239,11 @@ public final class TensorCoreBatchAttention {
     }
 
     /**
-     * Whether a head this wide runs the fragment attention: 128 or 64 wide, on fragments, unless
+     * Whether a head this wide runs the fragment attention: 128, 96 or 64 wide, on fragments, unless
      * {@code -Djitllm.prefill.fragmentAttention=false}.
      */
     private static boolean fragments(int headSize) {
-        return (headSize == 128 || headSize == 64)
+        return (headSize == 128 || headSize == 96 || headSize == 64)
                 && PrefillFragments.enabled()
                 && !"false".equalsIgnoreCase(System.getProperty("jitllm.prefill.fragmentAttention"));
     }
@@ -569,10 +570,12 @@ public final class TensorCoreBatchAttention {
                 qDim,
                 qkvStride,
                 rows * qDim);
-        if (headSize == 64) {
+        if (headSize == 64 || headSize == 96) {
             layer.task(
                     tp + "attn_flash",
-                    FragmentAttentionKernels::flashHead64,
+                    headSize == 64
+                            ? FragmentAttentionKernels::flashHead64
+                            : FragmentAttentionKernels::flashHead96,
                     context,
                     state.workspace.batchStartPosHolder,
                     queries,
