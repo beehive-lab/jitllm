@@ -27,6 +27,7 @@ import org.beehive.jitllm.backend.tornado.kernels.NativeProjectionKernels;
 import org.beehive.jitllm.backend.tornado.kernels.Qwen35BatchKernels;
 import org.beehive.jitllm.backend.tornado.kernels.Qwen35MMAKernels;
 import org.beehive.jitllm.backend.tornado.kernels.Qwen4ExpKernels;
+import org.beehive.jitllm.backend.tornado.kernels.FragmentGemmKernels;
 import org.beehive.jitllm.backend.tornado.kernels.TransformerBatchPrefillKernels;
 import org.beehive.jitllm.backend.tornado.kernels.TransformerBatchPrefillSimdgroupKernels;
 import org.beehive.jitllm.backend.tornado.kernels.TransformerComputeKernelsQ4_0;
@@ -867,7 +868,10 @@ public class Qwen35BatchPrefillLayers
         for (Qwen35PrefillRegions.Projection p : projections) {
             for (int layer = firstLayer; layer < endLayer; layer++) {
                 TornadoTensor tensor = p.tensor(layer);
-                if (tensor != null && kQuantPair(tensor, null, p.outputs(), p.inputs())) {
+                if (tensor != null
+                        && (kQuantPair(tensor, null, p.outputs(), p.inputs())
+                                || (tensor.dataType() == DataType.Q8_0
+                                        && q8FragmentShape(p.outputs(), p.inputs())))) {
                     halves = Math.max(halves, (long) p.outputs() * p.inputs());
                 }
             }
@@ -1595,6 +1599,78 @@ public class Qwen35BatchPrefillLayers
         return int8TaskFilterForTests.test(task) && int8Quantizes(k) && outputs % GEMM_TILE == 0;
     }
 
+    /**
+     * Whether a Q8_0 projection of {@code outputs} over {@code k} inputs has the shape of the
+     * fragment GEMM: on HIP with matrix fragments ({@link PrefillFragments}), the chunk and the
+     * outputs in whole 128-row tiles and the inputs in whole 32-deep steps.
+     */
+    private boolean q8FragmentShape(int outputs, int k) {
+        return TENSOR_CORES
+                && PrefillFragments.enabled()
+                && Qwen35Configuration.dequantGemmWidth(batchSize)
+                && batchSize % GEMM_TILE == 0
+                && outputs % GEMM_TILE == 0
+                && k % 32 == 0;
+    }
+
+    /**
+     * Whether a Q8_0 projection runs as the weight decoded to FP16 in the shared scratch, then the
+     * fragment GEMM: its shape fits, the scratch holds the weight, and the input can be read as
+     * FP16.
+     */
+    private boolean q8FragmentEligible(FloatArray xBatch, int outputs, int k) {
+        return q8FragmentShape(outputs, k)
+                && state.workspace.wrapDequantScratchFP16 != null
+                && (long) outputs * k <= state.workspace.wrapDequantScratchFP16.getSize()
+                && fp16Readable(xBatch, k);
+    }
+
+    /**
+     * {@code out (+)= w . x} for a Q8_0 {@code w} on matrix fragments: {@code x} in FP16, {@code w}
+     * decoded to FP16 into the shared scratch in its row-major order, then the fragment GEMM. The
+     * GEMM stores, so a residual projection, which adds into {@code wrapXBatch}, stores into
+     * {@code wrapFFNDownBatch} and adds in a pass of its own.
+     */
+    private void q8FragmentProjection(
+            TaskGraph graph,
+            int layer,
+            String task,
+            TornadoTensor w,
+            FloatArray xBatch,
+            FloatArray outBatch,
+            int n,
+            int d,
+            boolean residual) {
+        String qualified = family.batchLayer(layer) + "." + task;
+        HalfFloatArray a = fp16Input(graph, layer, task, xBatch, n);
+        dequantTasks.put(qualified + "_dequant", n * d);
+        gemmTasks.put(qualified, d);
+        graph.task(
+                task + "_dequant",
+                TransformerBatchPrefillKernels::dequantizeQ8_0ToFP16,
+                context,
+                w.asByteArray(),
+                state.workspace.wrapDequantScratchFP16,
+                0,
+                n * d);
+        graph.task(
+                task,
+                FragmentGemmKernels::gemm,
+                context,
+                a,
+                state.workspace.wrapDequantScratchFP16,
+                residual ? state.workspace.wrapFFNDownBatch : outBatch,
+                batchSize,
+                d,
+                n,
+                1,
+                d,
+                0);
+        if (residual) {
+            residualPass(graph, layer, task.replace("_proj", "_residual"));
+        }
+    }
+
     /** Quantizes {@code x} into the int8 scratch unless the scratch already holds it. */
     private void quantizeInput(TaskGraph graph, int layer, String task, FloatArray x, int k) {
         if (quantizedInput != x) {
@@ -1688,6 +1764,10 @@ public class Qwen35BatchPrefillLayers
                         0,
                         batchSize);
             }
+            return;
+        }
+        if (q8FragmentEligible(xBatch, d, n)) {
+            q8FragmentProjection(graph, layer, task, w, xBatch, outBatch, n, d, residual);
             return;
         }
         FloatArray scratch = state.workspace.wrapDequantScratchF32;
