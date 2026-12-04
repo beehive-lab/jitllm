@@ -18,11 +18,14 @@
 package org.beehive.jitllm.backend.tornado.kernels;
 
 import uk.ac.manchester.tornado.api.KernelContext;
+import uk.ac.manchester.tornado.api.math.TornadoMath;
+import uk.ac.manchester.tornado.api.types.HalfFloat;
 import uk.ac.manchester.tornado.api.types.arrays.FloatArray;
 import uk.ac.manchester.tornado.api.types.arrays.HalfFloatArray;
 import uk.ac.manchester.tornado.api.types.matrix.MatrixFragmentA;
 import uk.ac.manchester.tornado.api.types.matrix.MatrixFragmentAcc;
 import uk.ac.manchester.tornado.api.types.matrix.MatrixFragmentB;
+import uk.ac.manchester.tornado.api.types.vectors.Half4;
 
 // @formatter:off
 /**
@@ -31,25 +34,27 @@ import uk.ac.manchester.tornado.api.types.matrix.MatrixFragmentB;
  * of {@link TransformerBatchPrefillKernels} rebuild the PTX {@code m16n8k16} layout around them. On
  * RDNA 4 that rebuild costs dozens of lane shuffles per instruction.
  *
- * <p>A work-group of eight 32-lane fragment groups computes a 128 x 128 tile of the output. Per
- * 32-deep step it copies the step's 128 x 32 tiles of A and B into local memory with 16-byte
- * copies, into the stage the previous step did not read, while the fragment groups multiply the
- * other stage: one barrier pair per step. Local rows are 40 halves, so that the fragment loads of a
- * group do not meet in the same banks. Each group computes a 64 x 32 sub-tile, four by two
- * accumulators.
+ * <p>A work-group of eight 32-lane fragment groups computes a 128 x 128 tile of the output, each
+ * group a 64 x 32 sub-tile, four by two accumulators, in 32-deep steps over two local-memory
+ * stages. Each step loads the next step's 128 x 32 tiles of A and B from global memory into
+ * registers first, multiplies the current stage, then stores the registers into the other stage:
+ * one barrier per step. HIP has no asynchronous copy into local memory, so a copy issued straight
+ * into the next stage waits out the load before the multiplies start; the registers carry it over
+ * them instead. A {@link KernelContext#schedulingBarrier} after the loads keeps the device compiler
+ * from sinking them back next to their stores. Local rows are 40 halves, so that the fragment loads
+ * of a group do not meet in the same banks.
  */
 // @formatter:on
 public final class FragmentGemmKernels {
 
-    /** The output tile of a work-group, the depth of a step, and the local row in halves and ints. */
+    /** The output tile of a work-group, the depth of a step, and the local row in halves. */
     private static final int TILE = 128;
 
     private static final int STEP = 32;
     private static final int ROW_HALVES = STEP + 8;
-    private static final int ROW_INTS = ROW_HALVES / 2;
 
-    /** Ints of one stage of one operand: a 128-row tile. */
-    private static final int STAGE_INTS = TILE * ROW_INTS;
+    /** Halves of one stage of one operand: a 128-row tile. */
+    private static final int STAGE = TILE * ROW_HALVES;
 
     /** The fragment edge. */
     private static final int F = 16;
@@ -85,9 +90,9 @@ public final class FragmentGemmKernels {
         int blockCol = TILE * ctx.groupIdy;
         if (blockRow < M && blockCol < N) {
             int tid = ctx.localIdx;
-            int[] aTile = ctx.allocateIntLocalArray(2 * STAGE_INTS);
-            int[] bTile = ctx.allocateIntLocalArray(2 * STAGE_INTS);
-            // Each lane copies two 16-byte chunks of each operand per step: rows r and r + 64.
+            HalfFloat[] aTile = ctx.allocateHalfFloatLocalArray(2 * STAGE);
+            HalfFloat[] bTile = ctx.allocateHalfFloatLocalArray(2 * STAGE);
+            // Each lane moves eight halves of each operand per step from rows r and r + 64.
             int r0 = tid >> 2;
             int r1 = r0 + 64;
             int chunk = (tid & 3) << 3;
@@ -97,13 +102,14 @@ public final class FragmentGemmKernels {
             int gA1 = (blockRow + r1) * K + kBase + chunk;
             int gB0 = (blockCol + r0) * K + kBase + chunk;
             int gB1 = (blockCol + r1) * K + kBase + chunk;
-            int s0 = r0 * ROW_INTS + ((tid & 3) << 2);
-            int s1 = r1 * ROW_INTS + ((tid & 3) << 2);
-            ctx.asyncCopyToLocal16(aTile, s0, A, gA0);
-            ctx.asyncCopyToLocal16(aTile, s1, A, gA1);
-            ctx.asyncCopyToLocal16(bTile, s0, B, gB0);
-            ctx.asyncCopyToLocal16(bTile, s1, B, gB1);
-            ctx.asyncCopyCommit();
+            int s0 = r0 * ROW_HALVES + chunk;
+            int s1 = r1 * ROW_HALVES + chunk;
+            // The first step into stage 0.
+            copy8(aTile, s0, A, gA0);
+            copy8(aTile, s1, A, gA1);
+            copy8(bTile, s0, B, gB0);
+            copy8(bTile, s1, B, gB1);
+            ctx.localBarrier();
 
             int g = ctx.fragmentGroupId();
             int gr = (g >> 2) * 64;
@@ -119,20 +125,18 @@ public final class FragmentGemmKernels {
             int steps = kSlice / STEP;
             for (int step = 0; step < steps; step++) {
                 int stage = step & 1;
-                if (step + 1 < steps) {
-                    // The other stage was last read before the previous step's closing barrier.
-                    int next = (1 - stage) * STAGE_INTS;
-                    int kOff = (step + 1) * STEP;
-                    ctx.asyncCopyToLocal16(aTile, next + s0, A, gA0 + kOff);
-                    ctx.asyncCopyToLocal16(aTile, next + s1, A, gA1 + kOff);
-                    ctx.asyncCopyToLocal16(bTile, next + s0, B, gB0 + kOff);
-                    ctx.asyncCopyToLocal16(bTile, next + s1, B, gB1 + kOff);
-                    ctx.asyncCopyCommit();
-                    ctx.asyncCopyWaitGroup(1);
-                } else {
-                    ctx.asyncCopyWaitGroup(0);
-                }
-                ctx.localBarrier();
+                // The next step's operands, in registers while this step multiplies. The last step
+                // loads its own again and stores them into a stage nothing reads afterwards.
+                int kOff = TornadoMath.min(step + 1, steps - 1) * STEP;
+                Half4 pa0 = A.getHalf4(gA0 + kOff);
+                Half4 pa1 = A.getHalf4(gA0 + kOff + 4);
+                Half4 pa2 = A.getHalf4(gA1 + kOff);
+                Half4 pa3 = A.getHalf4(gA1 + kOff + 4);
+                Half4 pb0 = B.getHalf4(gB0 + kOff);
+                Half4 pb1 = B.getHalf4(gB0 + kOff + 4);
+                Half4 pb2 = B.getHalf4(gB1 + kOff);
+                Half4 pb3 = B.getHalf4(gB1 + kOff + 4);
+                ctx.schedulingBarrier();
                 int base = stage * TILE;
                 for (int kk = 0; kk < STEP; kk += F) {
                     MatrixFragmentA a0 = ctx.fragmentLoadA(aTile, base + gr, kk, ROW_HALVES);
@@ -153,6 +157,16 @@ public final class FragmentGemmKernels {
                     c30 = ctx.fragmentMultiplyAccumulate(a3, b0, c30);
                     c31 = ctx.fragmentMultiplyAccumulate(a3, b1, c31);
                 }
+                // The other stage was last read in the previous step, before its closing barrier.
+                int next = (1 - stage) * STAGE;
+                put4(aTile, next + s0, pa0);
+                put4(aTile, next + s0 + 4, pa1);
+                put4(aTile, next + s1, pa2);
+                put4(aTile, next + s1 + 4, pa3);
+                put4(bTile, next + s0, pb0);
+                put4(bTile, next + s0 + 4, pb1);
+                put4(bTile, next + s1, pb2);
+                put4(bTile, next + s1 + 4, pb3);
                 ctx.localBarrier();
             }
             int row = ctx.groupIdz * M + blockRow + gr;
@@ -166,5 +180,19 @@ public final class FragmentGemmKernels {
             ctx.fragmentStore(c30, C, row + 3 * F, col, ldc);
             ctx.fragmentStore(c31, C, row + 3 * F, col + F, ldc);
         }
+    }
+
+    /** Eight halves of {@code src} from {@code srcIndex} into {@code tile} from {@code dst}. */
+    private static void copy8(HalfFloat[] tile, int dst, HalfFloatArray src, int srcIndex) {
+        put4(tile, dst, src.getHalf4(srcIndex));
+        put4(tile, dst + 4, src.getHalf4(srcIndex + 4));
+    }
+
+    /** Four halves into {@code tile} from {@code dst}. */
+    private static void put4(HalfFloat[] tile, int dst, Half4 h) {
+        tile[dst] = h.getX();
+        tile[dst + 1] = h.getY();
+        tile[dst + 2] = h.getZ();
+        tile[dst + 3] = h.getW();
     }
 }
