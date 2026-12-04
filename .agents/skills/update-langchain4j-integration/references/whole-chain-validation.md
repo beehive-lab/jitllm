@@ -107,13 +107,14 @@ release before relying on it:
 | jitllm / TornadoVM | Fixture | Result |
 | --- | --- | --- |
 | 3.1.0 / 8.2.0 | `Qwen3-0.6B-F16` | 75/77 on JDK 25 Metal and JDK 21 Metal (Apple M4 Pro); 3 skipped |
+| 3.1.0 / 8.2.0 | `Qwen3-4B-Q8_0` | tool tests only: 6/6 on JDK 25 Metal (Apple M4 Pro); 2 skipped |
 | 1.0.0 / 7.0.1 | `Qwen3-0.6B-F16` | 42/42 on JDK 25 CUDA, JDK 21 CUDA and JDK 25 OpenCL |
 | 1.0.0 / 7.0.1 | `Llama-3.2-3B-Instruct-Q8_0` | 36/42: the six tool tests call the tool correctly, but the final answer lacks the expected text |
 
 The two 3.1.0 Metal failures are `should_execute_a_tool_then_answer`, sync and streaming: the
 model answers the weather question itself instead of calling the tool. It does the same on
 the CPU and on jitllm 1.0.2, so it is fixture behaviour, not a regression — the false negative
-the bigger-fixture rerun below exists to rule out.
+the bigger-fixture rerun below exists to rule out. On `Qwen3-4B-Q8_0` both pass.
 
 ### Run the tool tests on a bigger fixture
 
@@ -122,9 +123,10 @@ and often answers instead, so its tool failures are false negatives. Keep it for
 which it finishes quickly, then rerun the tool tests on a larger Qwen3 — `Qwen3-4B-Q8_0` or
 bigger. It must be a model with a reasoning phase, for the `.think(false)` reason above.
 
-The tests that make the model call a tool are the inherited `should_execute_*tool*` methods
-(with arguments, without arguments, several in parallel, and with a JSON response schema),
-in both IT classes:
+The tests that make the model call a tool are the inherited `should_execute_*tool*` methods,
+in both IT classes: with arguments, without arguments, and several in parallel. The fourth,
+with a JSON response schema, is skipped, because the adapter does not combine tools with a
+schema; a clean run is 6 passed and 2 skipped. It takes about a minute on an M4 Pro:
 
 ```bash
 cd "$LANGCHAIN4J_DIR/langchain4j-jitllm"
