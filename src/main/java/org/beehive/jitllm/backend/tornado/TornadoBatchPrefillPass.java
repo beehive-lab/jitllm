@@ -148,6 +148,13 @@ public final class TornadoBatchPrefillPass {
         }
         for (int off = 0; off < count; off += batch) {
             int size = Math.min(batch, count - off);
+            if (off > 0) {
+                // A replayed graph reads its per-chunk inputs (start position, active rows,
+                // embeddings) from host memory when it runs, not when it is launched. Where graph
+                // launches return before the graph has run (HIP with asynchronous launch), staging
+                // the next chunk would overwrite the inputs of layers still queued for this one.
+                plan.awaitBatchPrefill();
+            }
             batchPrefill(
                     model,
                     state,
