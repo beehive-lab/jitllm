@@ -22,6 +22,7 @@ import java.util.Map;
 import org.beehive.jitllm.auxiliary.Pair;
 import org.beehive.jitllm.format.DataTypeMapping;
 import org.beehive.jitllm.format.GGMLTensorEntry;
+import org.beehive.jitllm.format.GGMLType;
 import org.beehive.jitllm.format.GGUF;
 import org.beehive.jitllm.inference.weights.Weights;
 import org.beehive.jitllm.inference.weights.standard.Qwen35MoeStandardWeights;
@@ -89,9 +90,23 @@ public final class Qwen4ExpModelLoader extends Qwen35MoeModelLoader {
                 indexerHeads > 0 && indexerHeadDim > 0 && indexerTopK > 0,
                 p + "attention.indexer.* must all be greater than zero");
         int[] ratios = perLayer(metadata.get(p + "attention.compress_ratios"), layers);
+        // One block size for the whole model, above one, dividing the budget into whole blocks.
+        int kpool = 0;
         for (int r : ratios) {
             require(r >= 0 && r <= 64, p + "attention.compress_ratios entries must be in [0, 64]");
+            if (r != 0) {
+                require(
+                        kpool == 0 || r == kpool,
+                        "QSA layers must share one compress ratio, got " + kpool + " and " + r);
+                kpool = r;
+            }
         }
+        require(
+                kpool == 0 || (kpool > 1 && indexerTopK % kpool == 0),
+                "QSA needs a compress ratio above 1 that divides the budget, got "
+                        + kpool
+                        + " and "
+                        + indexerTopK);
 
         int pleLayer = -1;
         int ngram = 0;
@@ -173,12 +188,20 @@ public final class Qwen4ExpModelLoader extends Qwen35MoeModelLoader {
             return interval == null ? 4 : ((Number) interval).intValue();
         }
         boolean[] recurrent = booleansOf(listed);
+        // The list covers the MTP blocks too, which are full attention by construction; the
+        // pattern is a property of the trunk only.
+        int trunk = recurrent.length;
+        Object blocks = metadata.get(prefix + "block_count");
+        Object nextn = metadata.get(prefix + "nextn_predict_layers");
+        if (blocks instanceof Number b) {
+            trunk = Math.min(trunk, b.intValue() - (nextn instanceof Number n ? n.intValue() : 0));
+        }
         int first = 0;
         while (first < recurrent.length && recurrent[first]) {
             first++;
         }
         int period = first + 1;
-        for (int i = 0; i < recurrent.length; i++) {
+        for (int i = 0; i < trunk; i++) {
             require(
                     recurrent[i] == ((i + 1) % period != 0),
                     prefix
@@ -207,6 +230,7 @@ public final class Qwen4ExpModelLoader extends Qwen35MoeModelLoader {
             Pair<float[], float[]> ropeFreqs,
             GGMLTensorEntry tokenEmbeddings,
             GGMLTensorEntry outputWeight) {
+        tensorEntries = withMergedProjectionsSplit(tensorEntries, config);
         var trunk =
                 (Qwen35MoeStandardWeights)
                         super.createStandardWeights(
@@ -239,6 +263,9 @@ public final class Qwen4ExpModelLoader extends Qwen35MoeModelLoader {
                     "PLE layer " + hp.pleLayer() + " is not a linear attention layer");
             String blk = "blk." + hp.pleLayer() + ".";
             GGMLTensorEntry table = entry(tensorEntries, "per_layer_token_embd.weight");
+            // An FP8 table keeps its checkpoint bytes and states a per-tensor scale.
+            GGMLTensorEntry scale = tensorEntries.get("per_layer_token_embd.scale");
+            float tableScale = scale == null ? 1f : ModelLoader.loadTensor(scale).getFloat(0);
             ple =
                     new Ple(
                             new LongIndexedTensor(
@@ -249,7 +276,8 @@ public final class Qwen4ExpModelLoader extends Qwen35MoeModelLoader {
                             tensor(tensorEntries, blk + "ple_norm_key.weight"),
                             tensor(tensorEntries, blk + "ple_norm_query.weight"),
                             tensor(tensorEntries, blk + "ple_norm_conv.weight"),
-                            tensor(tensorEntries, blk + "ple_conv1d.weight"));
+                            tensor(tensorEntries, blk + "ple_conv1d.weight"),
+                            tableScale);
         }
 
         return new Qwen4ExpStandardWeights(trunk, hcAttn, hcFfn, hcHead, indexer, ple);
@@ -265,6 +293,110 @@ public final class Qwen4ExpModelLoader extends Qwen35MoeModelLoader {
         throw new UnsupportedOperationException(
                 "qwen4exp has no accelerator layer graphs yet (hyper-connections, PLE and"
                         + " block-sparse attention); load it on the CPU backend");
+    }
+
+    // @formatter:off
+    /**
+     * The tensors as the trunk loader names them, with the converter's merged projections split.
+     *
+     * <p>llama.cpp's converter writes matmuls that read the same input as one tensor, the rows of
+     * the first output followed by the rows of the second:
+     *
+     * <pre>
+     *   attn_qkv_gate      = attn_qkv (q|k|v conv channels) ; attn_gate (z)
+     *   ssm_beta_alpha     = ssm_beta ; ssm_alpha
+     *   hc_attn_down_inject = hc_attn_down ; hc_attn_inject      (and hc_ffn_*)
+     * </pre>
+     *
+     * <p>A row is contiguous in every block layout, so each half is a slice of the same mapped
+     * bytes: nothing is copied or decoded. A file that stores the halves separately is used as is.
+     */
+    // @formatter:on
+    private Map<String, GGMLTensorEntry> withMergedProjectionsSplit(
+            Map<String, GGMLTensorEntry> entries, Qwen35Configuration config) {
+        Map<String, GGMLTensorEntry> out = new java.util.HashMap<>(entries);
+        int hc = hyperparameters.hcCount();
+        int lowRank = hyperparameters.hcLowRank();
+        for (int l = 0; l < config.numberOfBlocks(); l++) {
+            String blk = "blk." + l + ".";
+            if (config.isRecurrentLayer(l)) {
+                splitRows(
+                        out,
+                        blk + "attn_qkv_gate",
+                        blk + "attn_qkv",
+                        config.deltaNetConvDim(),
+                        blk + "attn_gate",
+                        config.deltaNetValueDim());
+                splitRows(
+                        out,
+                        blk + "ssm_beta_alpha",
+                        blk + "ssm_beta",
+                        config.numberOfValueHeads(),
+                        blk + "ssm_alpha",
+                        config.numberOfValueHeads());
+            }
+            splitRows(
+                    out,
+                    blk + "hc_attn_down_inject",
+                    blk + "hc_attn_down",
+                    lowRank,
+                    blk + "hc_attn_inject",
+                    hc);
+            splitRows(
+                    out,
+                    blk + "hc_ffn_down_inject",
+                    blk + "hc_ffn_down",
+                    lowRank,
+                    blk + "hc_ffn_inject",
+                    hc);
+        }
+        return out;
+    }
+
+    /** Adds {@code first.weight} and {@code second.weight} as row slices of {@code merged}. */
+    private static void splitRows(
+            Map<String, GGMLTensorEntry> entries,
+            String merged,
+            String first,
+            int firstRows,
+            String second,
+            int secondRows) {
+        GGMLTensorEntry whole = entries.get(merged + ".weight");
+        if (whole == null || entries.containsKey(first + ".weight")) {
+            return;
+        }
+        int[] shape = whole.shape();
+        require(
+                shape.length == 2 && shape[1] == firstRows + secondRows,
+                merged
+                        + " is "
+                        + java.util.Arrays.toString(shape)
+                        + ", expected [in, "
+                        + (firstRows + secondRows)
+                        + "]");
+        int columns = shape[0];
+        GGMLType type = whole.ggmlType();
+        require(
+                columns % type.getBlockSize() == 0,
+                merged + " rows are not a whole number of " + type + " blocks");
+        long rowBytes = (long) columns / type.getBlockSize() * type.getTypeSize();
+        long splitAt = rowBytes * firstRows;
+        entries.put(
+                first + ".weight",
+                new GGMLTensorEntry(
+                        whole.mappedFile(),
+                        first + ".weight",
+                        type,
+                        new int[] {columns, firstRows},
+                        whole.memorySegment().asSlice(0, splitAt)));
+        entries.put(
+                second + ".weight",
+                new GGMLTensorEntry(
+                        whole.mappedFile(),
+                        second + ".weight",
+                        type,
+                        new int[] {columns, secondRows},
+                        whole.memorySegment().asSlice(splitAt, rowBytes * secondRows)));
     }
 
     private static HyperConnection hyperConnection(

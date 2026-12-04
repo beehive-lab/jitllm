@@ -55,7 +55,8 @@ public enum GGMLType {
     IQ2_XS(Integer.MAX_VALUE),
     IQ3_XXS(Integer.MAX_VALUE),
     IQ1_S(Integer.MAX_VALUE),
-    IQ4_NL(Integer.MAX_VALUE),
+    // An FP16 scale, then 32 indices into kvalues_iq4nl as nibbles (low nibbles first).
+    IQ4_NL(GGMLType.FLOAT16_BYTES + 16 * Byte.BYTES, 32),
     IQ3_S(Integer.MAX_VALUE),
     IQ2_S(Integer.MAX_VALUE),
     IQ4_XS(

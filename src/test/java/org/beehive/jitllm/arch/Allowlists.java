@@ -147,6 +147,7 @@ public final class Allowlists {
                     "org.beehive.jitllm.tensor.standard.Q5_KFloatTensor",
                     "org.beehive.jitllm.tensor.standard.Q6_KFloatTensor",
                     "org.beehive.jitllm.tensor.standard.IQ4_XSFloatTensor",
+                    "org.beehive.jitllm.tensor.standard.IQ4_NLFloatTensor",
                     "org.beehive.jitllm.tensor.standard.MXFP4FloatTensor",
                     "org.beehive.jitllm.tensor.standard.Q8_0FloatTensor",
                     "org.beehive.jitllm.backend.tornado.tensor.TornadoTensor",

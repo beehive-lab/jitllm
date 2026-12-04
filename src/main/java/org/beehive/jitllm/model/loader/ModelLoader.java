@@ -233,6 +233,7 @@ public final class ModelLoader {
             case Q5_K -> new Q5_KFloatTensor(size, data);
             case Q6_K -> new Q6_KFloatTensor(size, data);
             case IQ4_XS -> new IQ4_XSFloatTensor(size, data);
+            case IQ4_NL -> new IQ4_NLFloatTensor(size, data);
             case MXFP4 -> new MXFP4FloatTensor(size, data);
             case F16 -> new FP16FloatTensor(size, data);
             case BF16 -> new BF16FloatTensor(size, data);

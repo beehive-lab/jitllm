@@ -245,6 +245,9 @@ public final class Qwen4ExpForward {
             CpuOperations.embeddingLookupLongIndexed(
                     ple.table(), state.pleRows[h], headDim, state.pleEmbedding, h * headDim);
         }
+        if (ple.tableScale() != 1f) {
+            CpuOperations.scale(state.pleEmbedding, ple.tableScale());
+        }
     }
 
     /**
@@ -425,9 +428,9 @@ public final class Qwen4ExpForward {
      * <p>Keys are scored per block of {@code r} positions: one indexer key per block, the mean of
      * its members' raw keys, then normalized and rotated at the block's first position. A query
      * block's score is the sum over indexer heads of the rectified dot product. The incomplete tail
-     * block, {@code [(position + 1) / r * r, position]}, is always visible. The budget is {@code
-     * indexerTopK + r - 1} positions, filled by the tail and then by blocks in descending score;
-     * when everything visible fits, attention is dense.
+     * block, {@code [(position + 1) / r * r, position]}, is always visible, plus the {@code
+     * indexerTopK / r} complete blocks of highest score; when every complete block fits, attention
+     * is dense.
      *
      * <p>Mirrors {@code build_qsa_top_k} and {@code llama_memory_hybrid_idx::set_input_qsa} for a
      * single sequence.
@@ -481,20 +484,20 @@ public final class Qwen4ExpForward {
             }
         }
 
+        // The complete blocks, then the incomplete tail, which is always kept. When every complete
+        // block fits the budget, the selection is everything visible: dense attention.
         final int visible = position + 1;
-        final int width = hp.indexerTopK() + r - 1;
-        if (visible <= width) {
+        final int tailStart = visible / r * r;
+        final int blocks = tailStart / r;
+        final int topBlocks = hp.indexerTopK() / r;
+        if (blocks <= topBlocks) {
             java.util.Arrays.fill(state.attendable, 0, visible, true);
             return;
         }
         java.util.Arrays.fill(state.attendable, 0, visible, false);
-
-        final int tailStart = visible / r * r;
         for (int t = tailStart; t < visible; t++) {
             state.attendable[t] = true;
         }
-        int budget = width - (visible - tailStart);
-        final int blocks = tailStart / r;
 
         CpuOperations.matVec(
                 indexer.queryProjection(), state.xb, state.indexerQuery, idxHeads * idxDim, dim);
@@ -516,6 +519,7 @@ public final class Qwen4ExpForward {
                 weights.freqCisReal,
                 weights.freqCisImag);
 
+        final float scoreScale = (float) (1.0 / Math.sqrt(idxDim));
         final float[] scores = state.indexerBlockScores;
         for (int b = 0; b < blocks; b++) {
             float score = 0f;
@@ -526,11 +530,13 @@ public final class Qwen4ExpForward {
                 }
                 score += Math.max(d, 0f);
             }
-            scores[b] = score;
+            // The lightning indexer with every head weighted 1/sqrt(head_dim), as llama.cpp
+            // scores it; uniform, so it orders blocks exactly as the unscaled sum would.
+            scores[b] = score * scoreScale;
         }
 
-        // Blocks in descending score; a tie keeps the earlier block.
-        while (budget > 0) {
+        // The top blocks in descending score; a tie keeps the earlier block.
+        for (int picked = 0; picked < topBlocks; picked++) {
             int best = -1;
             for (int b = 0; b < blocks; b++) {
                 if (scores[b] != Float.NEGATIVE_INFINITY
@@ -542,11 +548,9 @@ public final class Qwen4ExpForward {
                 break;
             }
             scores[best] = Float.NEGATIVE_INFINITY;
-            int take = Math.min(r, budget);
-            for (int j = 0; j < take; j++) {
+            for (int j = 0; j < r; j++) {
                 state.attendable[best * r + j] = true;
             }
-            budget -= take;
         }
     }
 

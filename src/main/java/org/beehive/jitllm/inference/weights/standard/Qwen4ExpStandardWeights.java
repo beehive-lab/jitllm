@@ -63,7 +63,8 @@ public final class Qwen4ExpStandardWeights extends Qwen35MoeStandardWeights {
             FloatTensor normKey,
             FloatTensor normQuery,
             FloatTensor normConv,
-            FloatTensor conv1d) {}
+            FloatTensor conv1d,
+            float tableScale) {}
 
     public final HyperConnection[] hcAttn;
     public final HyperConnection[] hcFfn;
