@@ -56,7 +56,7 @@ import uk.ac.manchester.tornado.api.types.arrays.HalfFloatArray;
  * scores on chip: no scores, probabilities or FP32 output in memory.
  *
  * <p>Where the prefill GEMMs run on matrix fragments ({@link PrefillFragments}), a head 128 wide
- * runs {@link FragmentAttentionKernels#flashHead128} instead, over the keys and values in plain
+ * runs {@link FragmentAttentionKernels#flashHead128} (64 wide, {@code flashHead64}) instead, over the keys and values in plain
  * order. Each query head's 64-row block is split over the key blocks into {@link #splits} parts,
  * enough work-groups to fill the device, which {@link FragmentAttentionKernels#combine} merges.
  */
@@ -208,11 +208,11 @@ public final class TensorCoreBatchAttention {
     }
 
     /**
-     * Whether a head this wide runs the fragment attention: 128 wide, on fragments, unless {@code
-     * -Djitllm.prefill.fragmentAttention=false}.
+     * Whether a head this wide runs the fragment attention: 128 or 64 wide, on fragments, unless
+     * {@code -Djitllm.prefill.fragmentAttention=false}.
      */
     private static boolean fragments(int headSize) {
-        return headSize == 128
+        return (headSize == 128 || headSize == 64)
                 && PrefillFragments.enabled()
                 && !"false".equalsIgnoreCase(System.getProperty("jitllm.prefill.fragmentAttention"));
     }
@@ -494,7 +494,25 @@ public final class TensorCoreBatchAttention {
                 qDim,
                 qkvStride,
                 rows * qDim);
-        if (LOCAL_SOFTMAX) {
+        if (headSize == 64) {
+            layer.task(
+                    tp + "attn_flash",
+                    FragmentAttentionKernels::flashHead64,
+                    context,
+                    state.workspace.batchStartPosHolder,
+                    queries,
+                    keys,
+                    valuesT,
+                    partialO,
+                    partialML,
+                    heads,
+                    kvMul,
+                    qDim,
+                    rows / FragmentAttentionKernels.ROWS,
+                    paddedPositions,
+                    splits,
+                    (float) (1.0 / Math.sqrt(headSize)));
+        } else if (LOCAL_SOFTMAX) {
             layer.task(
                     tp + "attn_flash",
                     FragmentAttentionKernels::flashHead128LocalSoftmax,
@@ -542,7 +560,8 @@ public final class TensorCoreBatchAttention {
                 heads,
                 qDim,
                 rows,
-                splits);
+                splits,
+                headSize);
     }
 
     /** Registers the grids of {@link #appendTasks} for the layer graph named {@code graph}. */

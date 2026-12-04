@@ -208,7 +208,7 @@ public class NativeLibrarySupportTest {
     }
 
     @Test
-    public void qwen3BatchedPrefillIsAdmittedOnHipOtherFamiliesAreNot() {
+    public void qwen3AndLlamaBatchedPrefillIsAdmittedOnHipOtherFamiliesAreNot() {
         assertEquals(
                 Optional.empty(),
                 check("qwen3", DataType.F16, ExecutionMode.BATCH_PREFILL_DECODE, BackendId.HIP, true));
@@ -218,8 +218,14 @@ public class NativeLibrarySupportTest {
         assertTrue(
                 check("qwen3", DataType.F16, ExecutionMode.BATCH_PREFILL_DECODE, BackendId.HIP, false)
                         .isPresent());
+        assertEquals(
+                Optional.empty(),
+                check("llama", DataType.F16, ExecutionMode.BATCH_PREFILL_DECODE, BackendId.HIP, true));
+        assertEquals(
+                Optional.empty(),
+                check("llama", DataType.Q8_0, ExecutionMode.BATCH_PREFILL_DECODE, BackendId.HIP, true));
         assertTrue(
-                check("llama", DataType.F16, ExecutionMode.BATCH_PREFILL_DECODE, BackendId.HIP, true)
+                check("mistral", DataType.F16, ExecutionMode.BATCH_PREFILL_DECODE, BackendId.HIP, true)
                         .isPresent());
     }
 

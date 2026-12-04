@@ -29,7 +29,7 @@ import uk.ac.manchester.tornado.api.types.matrix.MatrixFragmentB;
 
 // @formatter:off
 /**
- * Causal batched-prefill attention for heads 128 wide on matrix fragments, split along the keys.
+ * Causal batched-prefill attention for heads 128 or 64 wide on matrix fragments, split along the keys.
  *
  * <p>{@link #gatherPagedKeyValues} copies the cached keys and values of the positions so far into
  * plain rows, {@code [g][t][d]} for key/value head {@code g}. {@link #flashHead128} gives a
@@ -51,6 +51,7 @@ public final class FragmentAttentionKernels {
 
     private static final int KEYS = 64;
     private static final int HEAD = 128;
+    private static final int HEAD64 = 64;
 
     /** Lanes per work-group: four fragment groups of 32. */
     public static final int THREADS = 128;
@@ -351,6 +352,178 @@ public final class FragmentAttentionKernels {
 
     // @formatter:off
     /**
+     * {@link #flashHead128} for heads 64 wide: four query and output fragments per group, the keys
+     * in two batches of eight. Same work-groups, shares and outputs.
+     */
+    // @formatter:on
+    public static void flashHead64(
+            KernelContext ctx,
+            IntArray batchInfo,
+            HalfFloatArray queries,
+            HalfFloatArray keys,
+            HalfFloatArray values,
+            FloatArray partialO,
+            FloatArray partialML,
+            int heads,
+            int kvMul,
+            int qDim,
+            int rowBlocks,
+            int paddedPositions,
+            int splits,
+            float scale) {
+        int w = ctx.groupIdx;
+        int h = w % heads;
+        int rowBlock = (w / heads) % rowBlocks;
+        int share = w / (heads * rowBlocks);
+        if (share < splits) {
+            int tid = ctx.localIdx;
+            int rows = rowBlocks * ROWS;
+            int start = batchInfo.get(0);
+            int tokens = batchInfo.get(1);
+            int wgRow = rowBlock * ROWS;
+            int lastRow = Math.min(wgRow + ROWS, tokens);
+            int seen = lastRow > wgRow ? (start + lastRow + KEYS - 1) / KEYS : 0;
+            int spanned = (start + tokens + KEYS - 1) / KEYS;
+            int perShare = (spanned + splits - 1) / splits;
+            int first = share * perShare;
+            int last = Math.min(first + perShare, seen);
+
+            HalfFloat[] pTile = ctx.allocateHalfFloatLocalArray(ROWS * P_LD);
+
+            int grp = ctx.fragmentGroupId();
+            int gRow = grp * F;
+            int g = h / kvMul;
+            int kvBase = g * paddedPositions * HEAD64;
+            int qRow = wgRow + gRow;
+            int qCol = h * HEAD64;
+            MatrixFragmentA q0 = ctx.fragmentLoadA(queries, qRow, qCol, qDim);
+            MatrixFragmentA q1 = ctx.fragmentLoadA(queries, qRow, qCol + 16, qDim);
+            MatrixFragmentA q2 = ctx.fragmentLoadA(queries, qRow, qCol + 32, qDim);
+            MatrixFragmentA q3 = ctx.fragmentLoadA(queries, qRow, qCol + 48, qDim);
+            MatrixFragmentAcc o0 = ctx.fragmentZero();
+            MatrixFragmentAcc o1 = ctx.fragmentZero();
+            MatrixFragmentAcc o2 = ctx.fragmentZero();
+            MatrixFragmentAcc o3 = ctx.fragmentZero();
+            // Each lane's running maximum and sum for the row of each of its fragment elements, held
+            // in accumulators laid out as the scores and outputs are.
+            MatrixFragmentAcc mRow = ctx.fragmentFill(-1.0e30f);
+            MatrixFragmentAcc lRow = ctx.fragmentZero();
+            int lane = ctx.fragmentGroupLane();
+            int rowPos = start + qRow;
+
+            for (int kb = first; kb < last; kb++) {
+                int key0 = kb * KEYS;
+                MatrixFragmentAcc s0 = ctx.fragmentZero();
+                MatrixFragmentAcc s1 = ctx.fragmentZero();
+                MatrixFragmentAcc s2 = ctx.fragmentZero();
+                MatrixFragmentAcc s3 = ctx.fragmentZero();
+                int kRow = kvBase + key0 * HEAD64;
+                // The keys in batches of eight fragments loaded before their products, so the loads
+                // overlap rather than each waiting for the one before.
+                MatrixFragmentB k00x0 = ctx.fragmentLoadBKMajor(keys, 0, kRow + 0, HEAD64);
+                MatrixFragmentB k01x0 = ctx.fragmentLoadBKMajor(keys, 16, kRow + 0, HEAD64);
+                MatrixFragmentB k02x0 = ctx.fragmentLoadBKMajor(keys, 32, kRow + 0, HEAD64);
+                MatrixFragmentB k03x0 = ctx.fragmentLoadBKMajor(keys, 48, kRow + 0, HEAD64);
+                MatrixFragmentB k10x0 = ctx.fragmentLoadBKMajor(keys, 0, kRow + 16, HEAD64);
+                MatrixFragmentB k11x0 = ctx.fragmentLoadBKMajor(keys, 16, kRow + 16, HEAD64);
+                MatrixFragmentB k12x0 = ctx.fragmentLoadBKMajor(keys, 32, kRow + 16, HEAD64);
+                MatrixFragmentB k13x0 = ctx.fragmentLoadBKMajor(keys, 48, kRow + 16, HEAD64);
+                s0 = ctx.fragmentMultiplyAccumulate(q0, k00x0, s0);
+                s1 = ctx.fragmentMultiplyAccumulate(q0, k01x0, s1);
+                s2 = ctx.fragmentMultiplyAccumulate(q0, k02x0, s2);
+                s3 = ctx.fragmentMultiplyAccumulate(q0, k03x0, s3);
+                s0 = ctx.fragmentMultiplyAccumulate(q1, k10x0, s0);
+                s1 = ctx.fragmentMultiplyAccumulate(q1, k11x0, s1);
+                s2 = ctx.fragmentMultiplyAccumulate(q1, k12x0, s2);
+                s3 = ctx.fragmentMultiplyAccumulate(q1, k13x0, s3);
+                MatrixFragmentB k00x1 = ctx.fragmentLoadBKMajor(keys, 0, kRow + 32, HEAD64);
+                MatrixFragmentB k01x1 = ctx.fragmentLoadBKMajor(keys, 16, kRow + 32, HEAD64);
+                MatrixFragmentB k02x1 = ctx.fragmentLoadBKMajor(keys, 32, kRow + 32, HEAD64);
+                MatrixFragmentB k03x1 = ctx.fragmentLoadBKMajor(keys, 48, kRow + 32, HEAD64);
+                MatrixFragmentB k10x1 = ctx.fragmentLoadBKMajor(keys, 0, kRow + 48, HEAD64);
+                MatrixFragmentB k11x1 = ctx.fragmentLoadBKMajor(keys, 16, kRow + 48, HEAD64);
+                MatrixFragmentB k12x1 = ctx.fragmentLoadBKMajor(keys, 32, kRow + 48, HEAD64);
+                MatrixFragmentB k13x1 = ctx.fragmentLoadBKMajor(keys, 48, kRow + 48, HEAD64);
+                s0 = ctx.fragmentMultiplyAccumulate(q2, k00x1, s0);
+                s1 = ctx.fragmentMultiplyAccumulate(q2, k01x1, s1);
+                s2 = ctx.fragmentMultiplyAccumulate(q2, k02x1, s2);
+                s3 = ctx.fragmentMultiplyAccumulate(q2, k03x1, s3);
+                s0 = ctx.fragmentMultiplyAccumulate(q3, k10x1, s0);
+                s1 = ctx.fragmentMultiplyAccumulate(q3, k11x1, s1);
+                s2 = ctx.fragmentMultiplyAccumulate(q3, k12x1, s2);
+                s3 = ctx.fragmentMultiplyAccumulate(q3, k13x1, s3);
+                // Softmax on the score fragments: a lane holds one key column of several rows, and
+                // the 16 lanes holding one row's columns combine their maxima and sums by shuffles.
+                for (int e = 0; e < ctx.fragmentElements(); e++) {
+                    int r = ctx.fragmentRowOf(e);
+                    int c = ctx.fragmentColOf(e);
+                    int limit = rowPos + r - key0;
+                    float v0 = c <= limit ? ctx.fragmentGet(s0, e) * scale : -1.0e30f;
+                    float v1 = c + 16 <= limit ? ctx.fragmentGet(s1, e) * scale : -1.0e30f;
+                    float v2 = c + 32 <= limit ? ctx.fragmentGet(s2, e) * scale : -1.0e30f;
+                    float v3 = c + 48 <= limit ? ctx.fragmentGet(s3, e) * scale : -1.0e30f;
+                    float mx = fastMax(fastMax(v0, v1), fastMax(v2, v3));
+                    mx = fastMax(mx, ctx.simdShuffle(mx, lane ^ 1));
+                    mx = fastMax(mx, ctx.simdShuffle(mx, lane ^ 2));
+                    mx = fastMax(mx, ctx.simdShuffle(mx, lane ^ 4));
+                    mx = fastMax(mx, ctx.simdShuffle(mx, lane ^ 8));
+                    float mOld = ctx.fragmentGet(mRow, e);
+                    float newMax = fastMax(mOld, mx);
+                    float a = TornadoMath.exp(mOld - newMax);
+                    float p0 = c <= limit ? TornadoMath.exp(v0 - newMax) : 0.0f;
+                    float p1 = c + 16 <= limit ? TornadoMath.exp(v1 - newMax) : 0.0f;
+                    float p2 = c + 32 <= limit ? TornadoMath.exp(v2 - newMax) : 0.0f;
+                    float p3 = c + 48 <= limit ? TornadoMath.exp(v3 - newMax) : 0.0f;
+                    float sum = (p0 + p1) + (p2 + p3);
+                    sum += ctx.simdShuffle(sum, lane ^ 1);
+                    sum += ctx.simdShuffle(sum, lane ^ 2);
+                    sum += ctx.simdShuffle(sum, lane ^ 4);
+                    sum += ctx.simdShuffle(sum, lane ^ 8);
+                    mRow = ctx.fragmentSet(mRow, e, newMax);
+                    lRow = ctx.fragmentSet(lRow, e, ctx.fragmentGet(lRow, e) * a + sum);
+                    int pRow = (gRow + r) * P_LD;
+                    pTile[pRow + c] = new HalfFloat(p0);
+                    pTile[pRow + c + 16] = new HalfFloat(p1);
+                    pTile[pRow + c + 32] = new HalfFloat(p2);
+                    pTile[pRow + c + 48] = new HalfFloat(p3);
+                    o0 = ctx.fragmentSet(o0, e, ctx.fragmentGet(o0, e) * a);
+                    o1 = ctx.fragmentSet(o1, e, ctx.fragmentGet(o1, e) * a);
+                    o2 = ctx.fragmentSet(o2, e, ctx.fragmentGet(o2, e) * a);
+                    o3 = ctx.fragmentSet(o3, e, ctx.fragmentGet(o3, e) * a);
+                }
+                ctx.localBarrier();
+                for (int kk = 0; kk < KEYS; kk += F) {
+                    MatrixFragmentA p = ctx.fragmentLoadA(pTile, gRow, kk, P_LD);
+                    int vRow = g * paddedPositions + key0 + kk;
+                    MatrixFragmentB v0 = ctx.fragmentLoadBNMajor(values, vRow, 0, HEAD64);
+                    MatrixFragmentB v1 = ctx.fragmentLoadBNMajor(values, vRow, 16, HEAD64);
+                    MatrixFragmentB v2 = ctx.fragmentLoadBNMajor(values, vRow, 32, HEAD64);
+                    MatrixFragmentB v3 = ctx.fragmentLoadBNMajor(values, vRow, 48, HEAD64);
+                    o0 = ctx.fragmentMultiplyAccumulate(p, v0, o0);
+                    o1 = ctx.fragmentMultiplyAccumulate(p, v1, o1);
+                    o2 = ctx.fragmentMultiplyAccumulate(p, v2, o2);
+                    o3 = ctx.fragmentMultiplyAccumulate(p, v3, o3);
+                }
+                ctx.localBarrier();
+            }
+            int oRow = share * rows + wgRow + gRow;
+            ctx.fragmentStore(o0, partialO, oRow, qCol, qDim);
+            ctx.fragmentStore(o1, partialO, oRow, qCol + 16, qDim);
+            ctx.fragmentStore(o2, partialO, oRow, qCol + 32, qDim);
+            ctx.fragmentStore(o3, partialO, oRow, qCol + 48, qDim);
+            // The lanes holding column 0 write their rows' maximum and sum.
+            for (int e = 0; e < ctx.fragmentElements(); e++) {
+                if (ctx.fragmentColOf(e) == 0) {
+                    int ml = ((share * rows + qRow + ctx.fragmentRowOf(e)) * heads + h) * 2;
+                    partialML.set(ml, ctx.fragmentGet(mRow, e));
+                    partialML.set(ml + 1, ctx.fragmentGet(lRow, e));
+                }
+            }
+        }
+    }
+
+    // @formatter:off
+    /**
      * {@link #flashHead128} with the softmax in local memory: the scores go through a local tile and
      * one lane per row walks its 64 keys. Kept for comparison ({@code
      * -Djitllm.prefill.attentionSoftmax=local}).
@@ -540,7 +713,7 @@ public final class FragmentAttentionKernels {
 
     // @formatter:off
     /**
-     * {@code out[r][h * 128 + d]}: the shares of {@link #flashHead128} merged, zero for rows past
+     * {@code out[r][h * headSize + d]}: the shares of {@link #flashHead128} or {@link #flashHead64} merged, zero for rows past
      * the chunk's tokens. Worker: {@code rows * qDim} lanes.
      */
     // @formatter:on
@@ -553,12 +726,13 @@ public final class FragmentAttentionKernels {
             int heads,
             int qDim,
             int rows,
-            int splits) {
+            int splits,
+            int headSize) {
         int idx = ctx.globalIdx;
         if (idx < rows * qDim) {
             int r = idx / qDim;
             int c = idx - r * qDim;
-            int h = c / HEAD;
+            int h = c / headSize;
             float result = 0.0f;
             if (r < batchInfo.get(1)) {
                 float max = -1.0e30f;
