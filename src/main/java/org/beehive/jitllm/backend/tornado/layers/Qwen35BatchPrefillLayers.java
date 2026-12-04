@@ -1623,10 +1623,25 @@ public class Qwen35BatchPrefillLayers
      */
     private boolean q8FragmentEligible(FloatArray xBatch, int outputs, int k) {
         return q8FragmentShape(outputs, k)
-                && state.workspace.wrapDequantScratchFP16 != null
-                && (long) outputs * k <= state.workspace.wrapDequantScratchFP16.getSize()
+                && (residentQ8()
+                        || (state.workspace.wrapDequantScratchFP16 != null
+                                && (long) outputs * k
+                                        <= state.workspace.wrapDequantScratchFP16.getSize()))
                 && fp16Readable(xBatch, k);
     }
+
+    /**
+     * Whether each Q8_0 fragment projection keeps its own FP16 copy, decoded on the first chunk
+     * only, rather than decoding into the shared scratch every chunk: as the residency resolves
+     * ({@link FP16Projections#resident}). The narrow family keeps the scratch.
+     */
+    private boolean residentQ8() {
+        return !family.isNarrow()
+                && FP16Projections.resident(state.executionPolicy(), config.projectionWeights());
+    }
+
+    /** The mark tasks of the resident copies, for their one-lane grids. */
+    private final java.util.Set<String> residentMarks = new java.util.LinkedHashSet<>();
 
     /**
      * {@code out (+)= w . x} for a Q8_0 {@code w} on matrix fragments: {@code x} in FP16, {@code w}
@@ -1646,22 +1661,50 @@ public class Qwen35BatchPrefillLayers
             boolean residual) {
         String qualified = family.batchLayer(layer) + "." + task;
         HalfFloatArray a = fp16Input(graph, layer, task, xBatch, n);
-        dequantTasks.put(qualified + "_dequant", n * d);
         gemmTasks.put(qualified, d);
-        graph.task(
-                task + "_dequant",
-                TransformerBatchPrefillKernels::dequantizeQ8_0ToFP16,
-                context,
-                w.asByteArray(),
-                state.workspace.wrapDequantScratchFP16,
-                0,
-                n * d);
+        HalfFloatArray b;
+        if (residentQ8()) {
+            b = new HalfFloatArray(n * d);
+            IntArray decoded = new IntArray(1);
+            graph.transferToDevice(DataTransferMode.FIRST_EXECUTION, b, decoded);
+            dequantTasks.put(
+                    qualified + "_dequant",
+                    Math.min(n * d, TransformerBatchPrefillKernels.DECODE_ONCE_LANES));
+            graph.task(
+                    task + "_dequant",
+                    TransformerBatchPrefillKernels::dequantizeQ8_0ToFP16Once,
+                    context,
+                    w.asByteArray(),
+                    b,
+                    0,
+                    n * d,
+                    decoded,
+                    0);
+            residentMarks.add(qualified + "_decoded");
+            graph.task(
+                    task + "_decoded",
+                    TransformerBatchPrefillKernels::markDecoded,
+                    context,
+                    decoded,
+                    0);
+        } else {
+            b = state.workspace.wrapDequantScratchFP16;
+            dequantTasks.put(qualified + "_dequant", n * d);
+            graph.task(
+                    task + "_dequant",
+                    TransformerBatchPrefillKernels::dequantizeQ8_0ToFP16,
+                    context,
+                    w.asByteArray(),
+                    b,
+                    0,
+                    n * d);
+        }
         graph.task(
                 task,
                 FragmentGemmKernels::gemm,
                 context,
                 a,
-                state.workspace.wrapDequantScratchFP16,
+                b,
                 residual ? state.workspace.wrapFFNDownBatch : outBatch,
                 batchSize,
                 d,
@@ -3663,6 +3706,9 @@ public class Qwen35BatchPrefillLayers
         }
         for (var entry : frameProjections.entrySet()) {
             scheduler.addWorkerGrid(entry.getKey(), matVecWorker(entry.getKey(), entry.getValue()));
+        }
+        for (String task : residentMarks) {
+            scheduler.addWorkerGrid(task, WorkerGridFactory.genericWorker(1, 1));
         }
     }
 
