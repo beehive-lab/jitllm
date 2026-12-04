@@ -338,7 +338,10 @@ public class Qwen35FFNLayers
                                         && hiddenActivationQuantized)
                                 || (residual
                                         && x == state.workspace.wrapSsmOut
-                                        && ssmActivationQuantized));
+                                        && ssmActivationQuantized)
+                                || (residual
+                                        && x == state.workspace.wrapXb
+                                        && gatedAttentionQuantized));
         dispatches.add(
                 new Dispatch(
                         layer,
@@ -1030,6 +1033,7 @@ public class Qwen35FFNLayers
         // It writes over wrapXb, so whatever was quantized from it no longer describes it.
         normedActivationQuantized = false;
         ssmActivationQuantized = false;
+        gatedAttentionQuantized = false;
         // Its own quantization, of the feed-forward's own activation, carried by its own apply.
         // The branch's quants describe the attention norm's output, which this is not. The
         // scratch is the same three arrays: the branch's projections are all behind us in this
@@ -1203,7 +1207,12 @@ public class Qwen35FFNLayers
         /** {@code deltaRuleSplit}: a workgroup of {@code 2 * headDim} lanes per value head. */
         SPLIT2(2),
         /** {@code deltaRule}: a lane per column, the elementwise workgroup. */
-        LANE_PER_COLUMN(0);
+        LANE_PER_COLUMN(0),
+        /**
+         * {@code deltaRuleTiled}: a workgroup of 256 lanes per 32-column tile of a value head, the
+         * tile's state held in shared memory between the two sweeps.
+         */
+        TILED32(Qwen35DeltaNetKernels.DELTA_RULE_PARTS);
 
         final int parts;
 
@@ -1213,6 +1222,9 @@ public class Qwen35FFNLayers
 
         /** The workgroup the kernel needs, or 0 for the elementwise default. */
         int localSize(int headDim) {
+            if (this == TILED32) {
+                return parts * Qwen35DeltaNetKernels.DELTA_RULE_TILE_COLUMNS;
+            }
             return parts * headDim;
         }
     }
@@ -1251,6 +1263,18 @@ public class Qwen35FFNLayers
      */
     static final long PORTABLE_SPLIT_WORKGROUP = 256;
 
+    /** The tiled delta rule's workgroup: eight row parts of a 32-column tile. */
+    static final long TILED32_LOCAL =
+            (long) Qwen35DeltaNetKernels.DELTA_RULE_PARTS
+                    * Qwen35DeltaNetKernels.DELTA_RULE_TILE_COLUMNS;
+
+    /**
+     * Whether HIP decode runs the column-tiled delta rule (on by default; {@code
+     * -Djitllm.qwen35.tiledDeltaRule=false} keeps the whole-head kernels).
+     */
+    static final boolean TILED_DELTA_RULE =
+            Boolean.parseBoolean(System.getProperty("jitllm.qwen35.tiledDeltaRule", "true"));
+
     // @formatter:off
     /**
      * The workgroup limit the delta-rule geometry is chosen against on {@code device}.
@@ -1269,6 +1293,15 @@ public class Qwen35FFNLayers
     }
 
     private DeltaRuleGeometry deltaRuleGeometry() {
+        int headDim = config.headValueDim();
+        if (BackendId.HIP.equals(TornadoDevices.current().backend())
+                && TILED_DELTA_RULE
+                && headDim % Qwen35DeltaNetKernels.DELTA_RULE_TILE_COLUMNS == 0
+                && headDim <= Qwen35DeltaNetKernels.DELTA_RULE_TILE_MAX_ROWS
+                && deltaRuleWorkGroupLimit(TornadoDevices.target())
+                        >= TILED32_LOCAL) {
+            return DeltaRuleGeometry.TILED32;
+        }
         return selectDeltaRuleGeometry(
                 config.headValueDim(), deltaRuleWorkGroupLimit(TornadoDevices.target()));
     }
@@ -1436,6 +1469,13 @@ public class Qwen35FFNLayers
      * different buffer holding a different activation, with exactly one reader.
      */
     private boolean ssmActivationQuantized;
+
+    /**
+     * Whether the shared Q8-block scratch holds the gated attention output in {@code wrapXb}, which
+     * only {@code attn_output_proj} reads. Separate from {@link #normedActivationQuantized}: same
+     * buffer, a different activation.
+     */
+    private boolean gatedAttentionQuantized;
 
     /**
      * Whether the shared Q8-block scratch is long enough for an activation of {@code elements}.
@@ -1718,6 +1758,21 @@ public class Qwen35FFNLayers
                 qwen35State.workspace.wrapAttnGate,
                 attnDim);
 
+        gatedAttentionQuantized = false;
+        if (dp4a() && packedScratchHolds(attnDim)) {
+            // The gated output, quantized fresh into the branch's scratch: the projections that
+            // read the normed input's quants are all behind us in this graph.
+            layer.task(
+                    tn("attn_out_quantize"),
+                    TransformerComputeKernelsQ4_0::quantizeActivationQ8Blocks,
+                    context,
+                    qwen35State.workspace.wrapXb,
+                    qwen35State.workspace.wrapXbQuants,
+                    qwen35State.workspace.wrapXbScales,
+                    qwen35State.workspace.wrapXbSums);
+            gatedAttentionQuantized = true;
+        }
+
         matVec(
                 layer,
                 layerIndex,
@@ -1883,7 +1938,23 @@ public class Qwen35FFNLayers
                 keyDim);
 
         DeltaRuleGeometry geometry = deltaRuleGeometry();
-        if (geometry == DeltaRuleGeometry.SPLIT8) {
+        if (geometry == DeltaRuleGeometry.TILED32) {
+            // A workgroup per 32-column tile; bit-identical to the eight-part kernel.
+            layer.task(
+                    tn("ssm_delta_rule"),
+                    Qwen35DeltaNetKernels::deltaRuleTiled,
+                    context,
+                    qwen35State.workspace.wrapSsmQ,
+                    qwen35State.workspace.wrapSsmK,
+                    qwen35State.workspace.wrapSsmV,
+                    qwen35State.workspace.wrapSsmAlpha,
+                    qwen35State.workspace.wrapSsmBeta,
+                    qwen35State.workspace.wrapDeltaState,
+                    qwen35State.workspace.wrapSsmOut,
+                    config.numberOfKeyHeads(),
+                    headV,
+                    recurrent * config.deltaNetStateSize());
+        } else if (geometry == DeltaRuleGeometry.SPLIT8) {
             // Eight lanes a column, each taking sixteen rows. Same per-element arithmetic; the
             // two reductions are sums of eight folds, so this is not bit-identical to a one-lane
             // column.
@@ -2349,6 +2420,12 @@ public class Qwen35FFNLayers
                     scheduler.addWorkerGrid(prefix + "attention_combine", attentionCombine);
                 }
                 scheduler.addWorkerGrid(prefix + "attn_output_gate", outputGate);
+                if (dp4a() && packedScratchHolds(config.attentionOutputInputDim())) {
+                    scheduler.addWorkerGrid(
+                            prefix + "attn_out_quantize",
+                            WorkerGridFactory.genericWorker(
+                                    config.attentionOutputInputDim(), 32));
+                }
                 scheduler.addWorkerGrid(
                         prefix + "attn_output_proj",
                         projWorker(layer, "attn_output_proj", config.dim()));
@@ -2463,6 +2540,12 @@ public class Qwen35FFNLayers
         if (geometry == DeltaRuleGeometry.LANE_PER_COLUMN) {
             return WorkerGridFactory.genericWorker(
                     config.numberOfValueHeads() * headDim, ELEMENTWISE_LOCAL);
+        }
+        if (geometry == DeltaRuleGeometry.TILED32) {
+            int tiles = headDim / Qwen35DeltaNetKernels.DELTA_RULE_TILE_COLUMNS;
+            return WorkerGridFactory.genericWorker(
+                    config.numberOfValueHeads() * tiles * geometry.localSize(headDim),
+                    geometry.localSize(headDim));
         }
         return WorkerGridFactory.genericWorker(
                 config.numberOfValueHeads() * geometry.localSize(headDim),
