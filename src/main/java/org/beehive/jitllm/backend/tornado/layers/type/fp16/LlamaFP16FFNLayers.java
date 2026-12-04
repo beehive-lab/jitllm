@@ -17,6 +17,7 @@
  */
 package org.beehive.jitllm.backend.tornado.layers.type.fp16;
 
+import org.beehive.jitllm.backend.tornado.kernels.Fp16WideGemvKernels;
 import org.beehive.jitllm.backend.tornado.kernels.TransformerComputeKernels;
 import org.beehive.jitllm.backend.tornado.kernels.TransformerComputeKernelsLayered;
 import org.beehive.jitllm.backend.tornado.kernels.TransformerPagedKvKernels;
@@ -67,6 +68,34 @@ public class LlamaFP16FFNLayers
      */
     private final boolean useSimd32Reduction =
             SchedulerDetectionService.isSubgroupShuffle32Supported();
+
+    /**
+     * Lanes per row of {@link Fp16WideGemvKernels}, or 0 where the 32-lane kernels stay (every
+     * backend but HIP). See {@link #wideGemv}.
+     */
+    private final int wideGemvLocal = Fp16WideGemvKernels.localSize();
+
+    /**
+     * Whether the four projections run {@link Fp16WideGemvKernels}: on HIP, where the shuffle is
+     * supported, and only for row lengths its four-weight loads divide. The QKV kernel applies the
+     * RMS norm itself, from the raw input and the reduced scale.
+     */
+    private boolean wideGemv() {
+        return wideGemvLocal > 0
+                && useSimd32Reduction
+                && config.dim() % 4 == 0
+                && config.hiddenDim() % 4 == 0;
+    }
+
+    /** The projection task's name, suffixed for the wide kernels. */
+    private String gemvTask(String taskName) {
+        return wideGemv() ? taskName + "_wide" : taskName;
+    }
+
+    /** Lanes per row of the projection tasks. */
+    private int gemvLocal() {
+        return wideGemv() ? wideGemvLocal : LOCAL_WORK_GROUP_SIZE_ALLOC;
+    }
 
     /**
      * Whether the packed FP16 multiply is accurate enough here to keep CPU parity. Where it is not,
@@ -159,24 +188,22 @@ public class LlamaFP16FFNLayers
         // Race-free single-workgroup reduction on the NVIDIA path; see rmsReduceKernel().
         WorkerGrid rmsReduceWorker = rmsReduceWorker(rmsNormWorker);
 
-        int configDimRowMajorGlobal = config.dim() * LOCAL_WORK_GROUP_SIZE_ALLOC;
+        int gemvLocal = gemvLocal();
+        int configDimRowMajorGlobal = config.dim() * gemvLocal;
         WorkerGrid configDimRowMajorGlobalWorker =
-                WorkerGridFactory.genericWorker(
-                        configDimRowMajorGlobal, LOCAL_WORK_GROUP_SIZE_ALLOC);
+                WorkerGridFactory.genericWorker(configDimRowMajorGlobal, gemvLocal);
 
-        int configHiddenDimRowMajor = config.hiddenDim() * LOCAL_WORK_GROUP_SIZE_ALLOC;
+        int configHiddenDimRowMajor = config.hiddenDim() * gemvLocal;
         WorkerGrid configHiddenDimRowMajorWorker =
-                WorkerGridFactory.genericWorker(
-                        configHiddenDimRowMajor, LOCAL_WORK_GROUP_SIZE_ALLOC);
+                WorkerGridFactory.genericWorker(configHiddenDimRowMajor, gemvLocal);
 
         WorkerGrid parallelAttentionWorker = attentionWorker();
         WorkerGrid attentionCombineWorker =
                 WorkerGridFactory.createAttentionWorker(config.numberOfHeads(), config.headSize());
 
         int fusedQKVRows = config.dim() + 2 * config.kvDim();
-        int fusedQKVGlobal = fusedQKVRows * LOCAL_WORK_GROUP_SIZE_ALLOC;
-        WorkerGrid fusedQKVWorker =
-                WorkerGridFactory.genericWorker(fusedQKVGlobal, LOCAL_WORK_GROUP_SIZE_ALLOC);
+        int fusedQKVGlobal = fusedQKVRows * gemvLocal;
+        WorkerGrid fusedQKVWorker = WorkerGridFactory.genericWorker(fusedQKVGlobal, gemvLocal);
         WorkerGrid ropeWithCacheWorker = WorkerGridFactory.genericWorker(config.dim() / 2, 512);
 
         // Map workers to tasks
@@ -185,7 +212,8 @@ public class LlamaFP16FFNLayers
             // === Attention Block ===
             tornadoForwardScheduler.addWorkerGrid(l + "attn_rms_reduce", rmsReduceWorker);
             tornadoForwardScheduler.addWorkerGrid(l + "attn_rms_apply_fp16", rmsNormWorker);
-            tornadoForwardScheduler.addWorkerGrid(l + "qkv_projection", fusedQKVWorker);
+            tornadoForwardScheduler.addWorkerGrid(
+                    l + gemvTask("qkv_projection"), fusedQKVWorker);
             tornadoForwardScheduler.addWorkerGrid(l + "rope_and_kv_cache", ropeWithCacheWorker);
             tornadoForwardScheduler.addWorkerGrid(l + "attention", parallelAttentionWorker);
             if (splitKvAttentionEnabled()) {
@@ -193,14 +221,14 @@ public class LlamaFP16FFNLayers
                         l + "attention_combine", attentionCombineWorker);
             }
             tornadoForwardScheduler.addWorkerGrid(
-                    l + "attn_output_proj", configDimRowMajorGlobalWorker);
+                    l + gemvTask("attn_output_proj"), configDimRowMajorGlobalWorker);
             // === FFN Block ===
             tornadoForwardScheduler.addWorkerGrid(l + "ffn_rms_reduce", rmsReduceWorker);
             addRmsFinalizeWorkers(tornadoForwardScheduler, l);
             tornadoForwardScheduler.addWorkerGrid(
-                    l + "rms_ffn_gate_up", configHiddenDimRowMajorWorker);
+                    l + gemvTask("rms_ffn_gate_up"), configHiddenDimRowMajorWorker);
             tornadoForwardScheduler.addWorkerGrid(
-                    l + "ffn_down_proj", configDimRowMajorGlobalWorker);
+                    l + gemvTask("ffn_down_proj"), configDimRowMajorGlobalWorker);
         }
         return tornadoForwardScheduler;
     }
@@ -319,7 +347,25 @@ public class LlamaFP16FFNLayers
         // contract either way — only the reduction kernel differs, by device capability (Metal
         // parity task 5->6 follow-up). Both variants share the same 32-wide worker grid
         // (LOCAL_WORK_GROUP_SIZE_ALLOC == 32), so no grid-scheduler change is needed here.
-        if (useSimd32Reduction) {
+        if (wideGemv()) {
+            unifiedLayer.task(
+                    tp + gemvTask("qkv_projection"),
+                    Fp16WideGemvKernels::fusedRmsNormQKVMatmul,
+                    context,
+                    state.workspace.wrapX,
+                    state.workspace.wrapQ,
+                    state.workspace.wrapK,
+                    state.workspace.wrapV,
+                    weights.rms_att_weightLayered[layerIndex].asFloatArray(),
+                    state.workspace.temp,
+                    weights.wqLayered[layerIndex].asHalfFloatArray(),
+                    weights.wkLayered[layerIndex].asHalfFloatArray(),
+                    weights.wvLayered[layerIndex].asHalfFloatArray(),
+                    config.dim(),
+                    config.dim(),
+                    config.kvDim(),
+                    wideGemvLocal);
+        } else if (useSimd32Reduction) {
             unifiedLayer.task(
                     tp + "qkv_projection",
                     TransformerComputeKernelsLayered::fusedQKVMatmulXSimd32,
@@ -397,7 +443,18 @@ public class LlamaFP16FFNLayers
         configureAttention(unifiedLayer, layerIndex);
         // Output Projection (Wo) with residual. Same logical operation, same task name, same
         // output contract either way; only the reduction kernel differs, by device capability.
-        if (useSimd32Reduction) {
+        if (wideGemv()) {
+            unifiedLayer.task(
+                    tp + gemvTask("attn_output_proj"),
+                    Fp16WideGemvKernels::matrixVectorWithResidual,
+                    context,
+                    state.workspace.wrapXb,
+                    state.workspace.wrapX,
+                    weights.woLayered[layerIndex].asHalfFloatArray(),
+                    config.dim(),
+                    config.dim(),
+                    wideGemvLocal);
+        } else if (useSimd32Reduction) {
             unifiedLayer.task(
                     tp + "attn_output_proj",
                     (Fp16GemvUnrollPolicy.unrolled()
@@ -451,7 +508,21 @@ public class LlamaFP16FFNLayers
         // kernel Qwen3FP16FFNLayers already selects on CUDA via isWarpShuffleSupported() -
         // reused here, not duplicated, gated on the separately-verified Metal capability so
         // CUDA and OpenCL selection for Llama is unchanged).
-        if (useSimd32Reduction) {
+        if (wideGemv()) {
+            unifiedLayer.task(
+                    tp + gemvTask("rms_ffn_gate_up"),
+                    Fp16WideGemvKernels::fusedRmsNormFFNGateUp,
+                    context,
+                    state.workspace.wrapX,
+                    state.workspace.wrapHb,
+                    weights.rms_ffn_weightLayered[layerIndex].asFloatArray(),
+                    state.workspace.tempFFN,
+                    weights.w1Layered[layerIndex].asHalfFloatArray(),
+                    weights.w3Layered[layerIndex].asHalfFloatArray(),
+                    config.dim(),
+                    config.hiddenDim(),
+                    wideGemvLocal);
+        } else if (useSimd32Reduction) {
             unifiedLayer.task(
                     tp + "rms_ffn_gate_up",
                     (Fp16GemvUnrollPolicy.unrolled()
@@ -485,7 +556,18 @@ public class LlamaFP16FFNLayers
 
         // Down projection (W2) with residual. Same logical operation, same task name, same
         // output contract either way; only the reduction kernel differs, by device capability.
-        if (useSimd32Reduction) {
+        if (wideGemv()) {
+            unifiedLayer.task(
+                    tp + gemvTask("ffn_down_proj"),
+                    Fp16WideGemvKernels::matrixVectorWithResidual,
+                    context,
+                    state.workspace.wrapHb,
+                    state.workspace.wrapX,
+                    weights.w2Layered[layerIndex].asHalfFloatArray(),
+                    config.hiddenDim(),
+                    config.dim(),
+                    wideGemvLocal);
+        } else if (useSimd32Reduction) {
             unifiedLayer.task(
                     tp + "ffn_down_proj",
                     (Fp16GemvUnrollPolicy.unrolled()
