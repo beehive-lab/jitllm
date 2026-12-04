@@ -27,7 +27,9 @@ import org.beehive.jitllm.backend.tornado.kernels.NativeProjectionKernels;
 import org.beehive.jitllm.backend.tornado.kernels.Qwen35BatchKernels;
 import org.beehive.jitllm.backend.tornado.kernels.Qwen35MMAKernels;
 import org.beehive.jitllm.backend.tornado.kernels.Qwen4ExpKernels;
+import org.beehive.jitllm.backend.tornado.kernels.FragmentAttentionKernels;
 import org.beehive.jitllm.backend.tornado.kernels.FragmentGemmKernels;
+import org.beehive.jitllm.backend.tornado.kernels.TensorCoreAttentionKernels;
 import org.beehive.jitllm.backend.tornado.kernels.TransformerBatchPrefillKernels;
 import org.beehive.jitllm.backend.tornado.kernels.TransformerBatchPrefillSimdgroupKernels;
 import org.beehive.jitllm.backend.tornado.kernels.TransformerComputeKernelsQ4_0;
@@ -58,6 +60,7 @@ import uk.ac.manchester.tornado.api.ImmutableTaskGraph;
 import uk.ac.manchester.tornado.api.KernelContext;
 import uk.ac.manchester.tornado.api.TaskGraph;
 import uk.ac.manchester.tornado.api.WorkerGrid;
+import uk.ac.manchester.tornado.api.WorkerGrid1D;
 import uk.ac.manchester.tornado.api.enums.DataTransferMode;
 import uk.ac.manchester.tornado.api.types.arrays.ByteArray;
 import uk.ac.manchester.tornado.api.types.arrays.FloatArray;
@@ -2558,7 +2561,9 @@ public class Qwen35BatchPrefillLayers
                     state.kvBlockStride);
         }
 
-        if (scoredAttention()) {
+        if (fragmentAttention(headDim)) {
+            appendFragmentAttention(layer, kvLayer);
+        } else if (scoredAttention()) {
             // Each dot product once, kept in the state's score scratch for the two later passes.
             // The span stride is the context capacity the scratch was sized to. The warp form
             // computes each dot product with one warp (a 256-wide head over 128 lanes, on the
@@ -3246,6 +3251,89 @@ public class Qwen35BatchPrefillLayers
     private static final int TC32_LOCAL = Qwen35BatchKernels.TC32_LANES;
 
     /** Whether the tensor-core attention takes 32 queries per workgroup: the width divides. */
+    /** Key shares of the fragment attention, merged by its combine task. */
+    private static final int FRAGMENT_ATTENTION_SPLITS =
+            Integer.getInteger("jitllm.qwen35.fragmentAttention.splits", 8);
+
+    /**
+     * Whether the batched attention runs {@link FragmentAttentionKernels#flashHead256Paged}: on HIP
+     * with matrix fragments, a 256-wide head, an FP16 cache in blocks of whole 16-key fragments
+     * and a chunk of whole 64-row blocks, unless {@code -Djitllm.qwen35.fragmentAttention=false}.
+     */
+    private boolean fragmentAttention(int headDim) {
+        return TENSOR_CORES
+                && PrefillFragments.enabled()
+                && !"false".equalsIgnoreCase(System.getProperty("jitllm.qwen35.fragmentAttention"))
+                && headDim == 256
+                && fp16Kv()
+                && (state.kvBlockCfg & 0xFFFF) % 16 == 0
+                && batchSize % FragmentAttentionKernels.ROWS == 0;
+    }
+
+    /** The fragment attention's FP16 queries and per-share partial outputs, allocated once. */
+    private HalfFloatArray fragmentQueries;
+
+    private FloatArray fragmentPartialO;
+    private FloatArray fragmentPartialML;
+
+    /**
+     * The fragment attention: the queries to FP16, one flash pass per (64-row block, head, key
+     * share) over the paged cache, and the shares merged into {@code wrapXbBatch}.
+     */
+    private void appendFragmentAttention(TaskGraph layer, int kvLayer) {
+        int heads = config.numberOfHeads();
+        int qDim = heads * 256;
+        int splits = FRAGMENT_ATTENTION_SPLITS;
+        if (fragmentQueries == null) {
+            fragmentQueries = TornadoWorkspaces.halfFloats(batchSize * qDim);
+            fragmentPartialO = TornadoWorkspaces.floats(splits * batchSize * qDim);
+            fragmentPartialML = TornadoWorkspaces.floats(splits * batchSize * heads * 2);
+        }
+        layer.task(
+                "attn_q16",
+                TensorCoreAttentionKernels::queriesToHalf,
+                context,
+                state.workspace.wrapAttnQBatch,
+                fragmentQueries,
+                qDim,
+                qDim,
+                batchSize * qDim);
+        layer.task(
+                "attention",
+                FragmentAttentionKernels::flashHead256Paged,
+                context,
+                state.workspace.batchStartPosHolder,
+                fragmentQueries,
+                state.workspace.wrapKeyCacheFP16,
+                state.workspace.wrapValueCacheFP16,
+                fragmentPartialO,
+                fragmentPartialML,
+                heads,
+                config.kvMul(),
+                qDim,
+                batchSize / FragmentAttentionKernels.ROWS,
+                splits,
+                (float) (1.0 / Math.sqrt(256)),
+                kvLayer,
+                config.kvDim(),
+                state.workspace.wrapBlockTable,
+                state.kvBlockCfg,
+                state.kvBlockStride);
+        layer.task(
+                "attn_combine",
+                FragmentAttentionKernels::combineFloat,
+                context,
+                state.workspace.batchStartPosHolder,
+                fragmentPartialO,
+                fragmentPartialML,
+                state.workspace.wrapXbBatch,
+                heads,
+                qDim,
+                batchSize,
+                splits,
+                256);
+    }
+
     private boolean wideTensorCoreAttention() {
         return batchSize % Qwen35BatchKernels.TC32_QUERIES == 0;
     }
@@ -3511,7 +3599,26 @@ public class Qwen35BatchPrefillLayers
                 scheduler.addWorkerGrid(prefix + "attn_qk_norm", qkNorm);
                 scheduler.addWorkerGrid(prefix + "attn_rope", rope);
                 scheduler.addWorkerGrid(prefix + "attn_kv_append", kvAppend);
-                scheduler.addWorkerGrid(prefix + "attention", attention);
+                if (fragmentAttention(config.numberOfHeadsKey())) {
+                    int qElems = batchSize * config.numberOfHeads() * 256;
+                    WorkerGrid1D flash =
+                            new WorkerGrid1D(
+                                    batchSize
+                                            / FragmentAttentionKernels.ROWS
+                                            * config.numberOfHeads()
+                                            * FRAGMENT_ATTENTION_SPLITS
+                                            * FragmentAttentionKernels.THREADS);
+                    flash.setLocalWork(FragmentAttentionKernels.THREADS, 1, 1);
+                    scheduler.addWorkerGrid(prefix + "attention", flash);
+                    scheduler.addWorkerGrid(
+                            prefix + "attn_q16",
+                            WorkerGridFactory.genericWorker(qElems, ELEMENTWISE_LOCAL));
+                    scheduler.addWorkerGrid(
+                            prefix + "attn_combine",
+                            WorkerGridFactory.genericWorker(qElems, ELEMENTWISE_LOCAL));
+                } else {
+                    scheduler.addWorkerGrid(prefix + "attention", attention);
+                }
                 scheduler.addWorkerGrid(prefix + "attn_output_gate", outputGate);
                 if (onTensorCores(prefix + "attn_output_proj")) {
                     if (!quantizeTasks.containsKey(prefix + "attn_output_q8")) {
