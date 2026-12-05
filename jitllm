@@ -782,8 +782,241 @@ class HelpFormatter(argparse.HelpFormatter):
         return help_text + " (default: %(default)s)"
 
 
+# ── Model references: jitllm pull owner/repo[@revision][/file.gguf][:quant] ────────────────────
+#
+# A model can be named by its Hugging Face repository instead of a local file. The file is stored
+# in the Hugging Face cache layout ($HF_HUB_CACHE, else $HF_HOME/hub, else ~/.cache/huggingface/hub),
+# so a file another tool already downloaded is reused and one jitllm downloads is visible to them:
+#   models--owner--repo/blobs/<sha256>, snapshots/<commit>/<file> -> blob, refs/<revision>.
+# Every download is checked against the SHA-256 the Hub publishes for it, and resumes from a
+# partial file. HF_HUB_OFFLINE=1 (or --offline) resolves from the cache only. A token in HF_TOKEN
+# or $HF_HOME/token is sent for gated repositories.
+
+HUB_ENDPOINT = os.environ.get("HF_ENDPOINT", "https://huggingface.co").rstrip("/")
+MODEL_REF = re.compile(r"^(?P<owner>[\w.-]+)/(?P<repo>[\w.-]+)(?:@(?P<rev>[\w./-]+?))?"
+                       r"(?:/(?P<file>[^:@]+\.gguf))?(?::(?P<quant>[\w.-]+))?$")
+SPLIT_GGUF = re.compile(r"-\d{5}-of-\d{5}\.gguf$")
+
+
+class HubError(Exception):
+    """A model reference that cannot be resolved; the message says why and what to do."""
+
+
+def parse_model_ref(text):
+    """(owner, repo, revision, file, quant) for a model reference, or None when it is not one."""
+    if text is None or os.path.exists(text) or text.endswith(".gguf") and "/" not in text:
+        return None
+    match = MODEL_REF.match(text)
+    if not match or text.startswith((".", "/", "~")):
+        return None
+    d = match.groupdict()
+    if d["repo"].endswith(".gguf"):
+        return None  # a local path that does not exist, not a repository
+    return d["owner"], d["repo"], d["rev"] or "main", d["file"], d["quant"]
+
+
+def hub_cache_dir():
+    if os.environ.get("HF_HUB_CACHE"):
+        return Path(os.environ["HF_HUB_CACHE"])
+    home = Path(os.environ.get("HF_HOME", Path.home() / ".cache" / "huggingface"))
+    return home / "hub"
+
+
+def hub_token():
+    if os.environ.get("HF_TOKEN"):
+        return os.environ["HF_TOKEN"].strip()
+    path = Path(os.environ.get("HF_HOME", Path.home() / ".cache" / "huggingface")) / "token"
+    try:
+        return path.read_text().strip() or None
+    except OSError:
+        return None
+
+
+def _hub_request(url, headers=None):
+    import urllib.request
+    request = urllib.request.Request(url, headers={"User-Agent": "jitllm", **(headers or {})})
+    token = hub_token()
+    if token:
+        request.add_header("Authorization", f"Bearer {token}")
+    return urllib.request.urlopen(request, timeout=60)
+
+
+def _hub_json(url):
+    import json
+    import urllib.error
+    try:
+        with _hub_request(url) as response:
+            return json.load(response)
+    except urllib.error.HTTPError as e:
+        if e.code in (401, 403):
+            # The Hub answers 401 for a repository that does not exist as well as for a gated
+            # or private one, so both readings are given.
+            raise HubError(f"{url}: HTTP {e.code} - no such repository, or a gated/private one "
+                           "(accept its terms on the Hub and set HF_TOKEN)") from None
+        if e.code == 404:
+            raise HubError(f"{url}: not found - check the owner, repository and revision") from None
+        raise HubError(f"{url}: HTTP {e.code}") from None
+    except OSError as e:
+        raise HubError(f"cannot reach {HUB_ENDPOINT}: {e}; use --offline to resolve from the cache") from None
+
+
+def choose_gguf(files, wanted_file, quant, where):
+    """The one .gguf in `files` the reference names; refuses ambiguity rather than guessing."""
+    ggufs = [f for f in files if f.endswith(".gguf")]
+    if wanted_file:
+        if wanted_file not in files:
+            raise HubError(f"{where} has no file {wanted_file}")
+        candidates = [wanted_file]
+    else:
+        candidates = ggufs
+        if quant:
+            q = quant.lower()
+            candidates = [f for f in ggufs if re.search(r"(^|[-_.])" + re.escape(q) + r"([-_.]|$)",
+                                                         os.path.basename(f).lower())]
+        candidates = [f for f in candidates if "mmproj" not in os.path.basename(f).lower()]
+    if not candidates:
+        listing = "\n  ".join(sorted(ggufs)) or "(none)"
+        raise HubError(f"{where} has no .gguf matching '{quant or wanted_file}'. GGUF files:\n  {listing}")
+    if len(candidates) > 1:
+        listing = "\n  ".join(sorted(candidates))
+        raise HubError(f"{where} has several matching .gguf files; name one with :QUANT or /FILE.gguf:\n  {listing}")
+    chosen = candidates[0]
+    if SPLIT_GGUF.search(chosen):
+        raise HubError(f"{chosen} is one part of a split GGUF, which jitllm cannot load; "
+                       "merge the parts with llama.cpp's gguf-split --merge")
+    return chosen
+
+
+def _sha256(path, chunk=1 << 20):
+    import hashlib
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(chunk), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def _cached(owner, repo, revision, wanted_file, quant):
+    """The local file for a reference, from the cache alone, or None."""
+    root = hub_cache_dir() / f"models--{owner}--{repo}"
+    ref = root / "refs" / revision
+    commit = ref.read_text().strip() if ref.is_file() else revision
+    snapshot = root / "snapshots" / commit
+    if not snapshot.is_dir():
+        return None
+    files = [str(p.relative_to(snapshot)) for p in snapshot.rglob("*.gguf")]
+    try:
+        chosen = choose_gguf(files, wanted_file, quant, f"{owner}/{repo}@{revision} (cache)")
+    except HubError:
+        return None
+    path = snapshot / chosen
+    return path if path.exists() else None
+
+
+def resolve_model_ref(text, offline=False, progress=sys.stderr):
+    """A local path for a model reference: from the cache, else downloaded and verified."""
+    parsed = parse_model_ref(text)
+    if parsed is None:
+        raise HubError(f"{text} is neither a file nor a model reference (owner/repo[@rev][/file.gguf][:QUANT])")
+    owner, repo, revision, wanted_file, quant = parsed
+    offline = offline or os.environ.get("HF_HUB_OFFLINE", "").strip() not in ("", "0")
+    if offline:
+        path = _cached(owner, repo, revision, wanted_file, quant)
+        if path is None:
+            raise HubError(f"{text} is not in the cache ({hub_cache_dir()}) and the Hub is offline")
+        return path
+
+    import urllib.parse
+    rev = urllib.parse.quote(revision, safe="")
+    info = _hub_json(f"{HUB_ENDPOINT}/api/models/{owner}/{repo}/revision/{rev}?blobs=true")
+    commit = info.get("sha") or revision
+    siblings = {s["rfilename"]: s for s in info.get("siblings", [])}
+    chosen = choose_gguf(list(siblings), wanted_file, quant, f"{owner}/{repo}@{revision}")
+    lfs = siblings[chosen].get("lfs") or {}
+    expected = lfs.get("sha256") or lfs.get("oid")
+    size = lfs.get("size") or siblings[chosen].get("size")
+    if not expected:
+        raise HubError(f"{chosen}: the Hub publishes no SHA-256 for it, so it cannot be verified")
+
+    root = hub_cache_dir() / f"models--{owner}--{repo}"
+    blob = root / "blobs" / expected
+    link = root / "snapshots" / commit / chosen
+    if not blob.exists():
+        blob.parent.mkdir(parents=True, exist_ok=True)
+        partial = blob.with_name(blob.name + ".incomplete")
+        _download(f"{HUB_ENDPOINT}/{owner}/{repo}/resolve/{commit}/{urllib.parse.quote(chosen)}",
+                  partial, size, chosen, progress)
+        actual = _sha256(partial)
+        if actual != expected:
+            partial.unlink()
+            raise HubError(f"{chosen}: SHA-256 mismatch (got {actual}, the Hub says {expected}); "
+                           "the partial file was removed, run again to retry")
+        os.replace(partial, blob)
+    link.parent.mkdir(parents=True, exist_ok=True)
+    if not link.exists():
+        try:
+            link.symlink_to(os.path.relpath(blob, link.parent))
+        except OSError:
+            os.link(blob, link)  # filesystems without symlinks (Windows without the privilege)
+    refs = root / "refs" / revision
+    if revision != commit:
+        refs.parent.mkdir(parents=True, exist_ok=True)
+        refs.write_text(commit)
+    return link
+
+
+def _download(url, partial, size, name, progress):
+    import urllib.error
+    have = partial.stat().st_size if partial.exists() else 0
+    headers = {"Range": f"bytes={have}-"} if have else {}
+    try:
+        response = _hub_request(url, headers)
+    except urllib.error.HTTPError as e:
+        if e.code == 416 and size and have == size:
+            return  # already complete
+        raise HubError(f"{url}: HTTP {e.code}") from None
+    with response:
+        if have and response.status != 206:
+            have = 0  # the server ignored the range: start over
+        mode = "ab" if have else "wb"
+        total = size or (have + int(response.headers.get("Content-Length", 0)))
+        done = have
+        last = 0.0
+        with open(partial, mode) as out:
+            while True:
+                block = response.read(1 << 20)
+                if not block:
+                    break
+                out.write(block)
+                done += len(block)
+                now = time.time()
+                if progress and (now - last > 0.5 or done == total):
+                    last = now
+                    pct = f"{100 * done / total:5.1f}%" if total else ""
+                    print(f"\r{name}: {done / 1e6:,.0f} / {total / 1e6:,.0f} MB {pct}", end="", file=progress)
+    if progress:
+        print(file=progress)
+
+
+def pull_main(argv):
+    parser = argparse.ArgumentParser(
+        prog="jitllm pull", usage="jitllm pull owner/repo[@revision][/file.gguf][:QUANT] [--offline]",
+        description="Download a GGUF from Hugging Face into the shared cache (or find it there) and "
+                    "print its path. The same reference works as --model for run, chat, serve and bench.")
+    parser.add_argument("ref", metavar="REF")
+    parser.add_argument("--offline", action="store_true", help="resolve from the cache only")
+    args = parser.parse_args(argv)
+    try:
+        print(resolve_model_ref(args.ref, offline=args.offline))
+    except HubError as e:
+        print(f"jitllm pull: {e}", file=sys.stderr)
+        return 1
+    return 0
+
+
 COMMANDS = {"run": "Generate one response to --prompt", "chat": "Chat in the terminal",
-            "serve": "Start the OpenAI-compatible HTTP API", "bench": "Measure inference performance"}
+            "serve": "Start the OpenAI-compatible HTTP API", "bench": "Measure inference performance",
+            "pull": "Download a model from Hugging Face (owner/repo[:QUANT])"}
 
 
 def overview_help():
@@ -1138,8 +1371,18 @@ def resolve_verbosity(args):
 
 def main():
     """Main entry point."""
+    if sys.argv[1:2] == ["pull"]:
+        return pull_main(sys.argv[2:])
     load_env_from_script()
     args = parse_cli_args(sys.argv[1:])
+    if parse_model_ref(args.model_path) is not None:
+        # A Hugging Face reference instead of a file: resolve it before anything else runs.
+        try:
+            args.model_path = str(resolve_model_ref(args.model_path))
+        except HubError as e:
+            print(f"jitllm: {args.model_path}: no such file; as a Hugging Face reference: {e}",
+                  file=sys.stderr)
+            return 1
     for warning in resolve_verbosity(args):
         print(warning, file=sys.stderr)
 
