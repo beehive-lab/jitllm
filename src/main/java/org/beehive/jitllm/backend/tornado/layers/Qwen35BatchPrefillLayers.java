@@ -1080,12 +1080,20 @@ public class Qwen35BatchPrefillLayers
      */
     // @formatter:on
     private int gemmSplits(int outputs, int k) {
+        return int8GemmSplits(
+                (batchSize / GEMM_TILE) * (outputs / GEMM_TILE), k / Int8GemmKernels.I8_BK);
+    }
+
+    /**
+     * {@link #gemmSplits} for any int8 GEMM of {@code tiles} 128 x 128 output tiles and {@code
+     * rounds} 64-k rounds: the split with the fewest (waves x rounds) on this device, where it
+     * saves at least a tenth, else 1.
+     */
+    static int int8GemmSplits(int tiles, int rounds) {
         int sms = smCount();
         if (sms <= 0) {
             return 1;
         }
-        int tiles = (batchSize / GEMM_TILE) * (outputs / GEMM_TILE);
-        int rounds = k / Int8GemmKernels.I8_BK;
         long unsplit = (long) ((tiles + sms - 1) / sms) * rounds;
         int best = 1;
         long bestCost = unsplit;

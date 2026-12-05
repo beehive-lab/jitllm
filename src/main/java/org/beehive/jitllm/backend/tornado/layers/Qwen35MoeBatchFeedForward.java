@@ -23,6 +23,7 @@ import org.beehive.jitllm.backend.tornado.kernels.Qwen35MoeBatchKernels;
 import org.beehive.jitllm.backend.tornado.scheduling.WorkerGridFactory;
 import org.beehive.jitllm.backend.tornado.tensor.TornadoTensor;
 import org.beehive.jitllm.backend.tornado.workspace.TornadoWorkspace;
+import org.beehive.jitllm.backend.tornado.workspace.TornadoWorkspaces;
 import org.beehive.jitllm.inference.weights.Qwen35ExpertWeights;
 import org.beehive.jitllm.model.qwen35moe.Qwen35Experts;
 import org.beehive.jitllm.runtime.tensor.DataType;
@@ -61,6 +62,14 @@ public final class Qwen35MoeBatchFeedForward implements Qwen35BatchFeedForward {
     private final int batchSize;
 
     /**
+     * How many parts the shared expert's gate and up GEMMs split K into ({@link
+     * Qwen35BatchPrefillLayers#int8GemmSplits}). Their outputs are narrow -- Qwen4 35B-A3B's 512
+     * wide at a 512-row chunk is sixteen tiles, a fifth of an RTX 5090 Laptop's multiprocessors --
+     * so unsplit each ran its 32 rounds on a few blocks.
+     */
+    private final int sharedSplits;
+
+    /**
      * @param experts the experts' shape
      * @param tensors their tensors, per layer
      * @param dim the model width
@@ -83,6 +92,24 @@ public final class Qwen35MoeBatchFeedForward implements Qwen35BatchFeedForward {
         this.tensors = tensors;
         this.dim = dim;
         this.batchSize = batchSize;
+        int shared = experts.sharedHiddenDim();
+        this.sharedSplits =
+                shared > 0 && shared % GEMM_TILE == 0 && dim % Int8GemmKernels.I8_BK == 0
+                        ? Qwen35BatchPrefillLayers.int8GemmSplits(
+                                (batchSize / GEMM_TILE) * (shared / GEMM_TILE),
+                                dim / Int8GemmKernels.I8_BK)
+                        : 1;
+        if (sharedSplits > 1) {
+            // The gate's partial sums go to the gate buffer and the up's to the hidden buffer,
+            // which the reduce then overwrites in place with the SwiGLU product.
+            int partials = sharedSplits * batchSize * shared;
+            if (workspace.wrapMoeSharedGateUp.getSize() < partials) {
+                workspace.wrapMoeSharedGateUp = TornadoWorkspaces.floats(partials);
+            }
+            if (workspace.wrapMoeSharedHidden.getSize() < partials) {
+                workspace.wrapMoeSharedHidden = TornadoWorkspaces.floats(partials);
+            }
+        }
     }
 
     /** Adds layer {@code layerIndex}'s feed-forward tasks. */
@@ -275,7 +302,7 @@ public final class Qwen35MoeBatchFeedForward implements Qwen35BatchFeedForward {
                 dim,
                 Int8GemmKernels.EPILOGUE_STORE,
                 ws.wrapMoeSharedGateUp,
-                1,
+                sharedSplits,
                 ws.batchStartPosHolder,
                 shared,
                 0);
@@ -295,10 +322,22 @@ public final class Qwen35MoeBatchFeedForward implements Qwen35BatchFeedForward {
                 dim,
                 Int8GemmKernels.EPILOGUE_SWIGLU,
                 ws.wrapMoeSharedHidden,
-                1,
+                sharedSplits,
                 ws.batchStartPosHolder,
                 shared,
                 0);
+        if (sharedSplits > 1) {
+            layer.task(
+                    "moe_shared_reduce",
+                    Int8GemmKernels::reduceSplitsSwiGLU,
+                    context,
+                    ws.wrapMoeSharedGateUp,
+                    ws.wrapMoeSharedHidden,
+                    batchSize * shared,
+                    sharedSplits,
+                    ws.batchStartPosHolder,
+                    shared);
+        }
         layer.task(
                 "moe_shared_q8",
                 Int8GemmKernels::quantizeActivationsQ8Warp,
@@ -452,9 +491,14 @@ public final class Qwen35MoeBatchFeedForward implements Qwen35BatchFeedForward {
         scheduler.addWorkerGrid(
                 prefix + "moe_shared_q8", WorkerGridFactory.genericWorker(batchSize * shared, 128));
         int local = Int8GemmKernels.Q8_GEMM_THREADS;
-        addGemmGrid(scheduler, prefix + "moe_shared_gate", shared, local);
-        addGemmGrid(scheduler, prefix + "moe_shared_up", shared, local);
+        addGemmGrid(scheduler, prefix + "moe_shared_gate", shared * sharedSplits, local);
+        addGemmGrid(scheduler, prefix + "moe_shared_up", shared * sharedSplits, local);
         addGemmGrid(scheduler, prefix + "moe_shared_down", dim, local);
+        if (sharedSplits > 1) {
+            scheduler.addWorkerGrid(
+                    prefix + "moe_shared_reduce",
+                    WorkerGridFactory.genericWorker(batchSize * shared, 256));
+        }
     }
 
     /** Grids of the grouping, the routed GEMMs, their activation's quantization and the combine. */
