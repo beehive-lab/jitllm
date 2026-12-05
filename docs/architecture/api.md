@@ -111,8 +111,19 @@ session's storage.
 `FinishReason.TOOL_CALL` and the calls on `GenerationResult.toolCalls()`; the caller
 executes them and sends the results back as `ChatContent.ToolResult` messages.
 
-Tool calling does not imply forced or named tool choice, and does not imply structured
-output. Those are separate capabilities and are not claimed.
+Tool calling does not imply forced or named tool choice, which is not supported yet: the HTTP
+server refuses `tool_choice` `required` or a named function. Structured output is separate, below.
+
+## Structured output
+
+`GenerationRequest.Builder.jsonSchema(schema)` and `.grammar(gbnf)` (both `@Experimental`)
+constrain decoding: before every pick, each token whose bytes cannot continue a sentence of the
+grammar is excluded, and once the grammar is complete only a stop token is allowed. A GBNF
+syntax error, or a JSON Schema keyword that cannot be enforced (`pattern`, numeric bounds,
+`allOf`, `uniqueItems`, ...), fails `build()`. Both need host sampling (not
+`-Djitllm.deviceSample`). A grammar applies from the first generated token, so it would also
+forbid a family's tool-call markup; the HTTP server refuses `tools` together with
+`response_format` or `grammar` for that reason.
 
 A request with tools on a family whose format cannot call them fails with
 `[GPUL-REQ-003]`. Ask first instead: `model.info().capabilities().toolCalling()`.
