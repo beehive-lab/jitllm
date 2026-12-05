@@ -230,12 +230,16 @@ final class DelegatingSession implements GenerationSession {
                         model.tokenizer(),
                         model.chatFormat().displayFilter(model.tokenizer()),
                         stopTokens,
+                        request.stopSequences(),
                         request.onEvent(),
                         request.onToken());
-        // With a cancellation token, the loops can see it through the consumer they already take,
-        // and stop after the token being delivered (TokenGenerationLoop.cancellationRequested).
+        // With a cancellation token or stop sequences, the loops can see either through the
+        // consumer
+        // they already take, and stop after the token being delivered
+        // (TokenGenerationLoop.cancellationRequested). A completed stop sequence ends generation
+        // there instead of after maxNewTokens.
         var cancellable =
-                cancellation == null
+                cancellation == null && request.stopSequences().isEmpty()
                         ? null
                         : new CancellableTokenConsumer() {
                             private boolean cancelled;
@@ -247,7 +251,10 @@ final class DelegatingSession implements GenerationSession {
 
                             @Override
                             public boolean cancellationRequested() {
-                                cancelled = cancellation.isCancelled();
+                                if (events.stopSequenceHit()) {
+                                    return true;
+                                }
+                                cancelled = cancellation != null && cancellation.isCancelled();
                                 return cancelled;
                             }
 
@@ -323,17 +330,16 @@ final class DelegatingSession implements GenerationSession {
                         : position >= contextLength
                                 ? FinishReason.CONTEXT_FULL
                                 : FinishReason.MAX_TOKENS;
-        // A stop token still wins: the model had finished. A stop sequence found below wins too,
-        // since the answer had already ended there. Use the loop's observation, not the live
-        // flag: events.finish() can cancel from its final callback after decoding has ended.
+        // A stop token still wins: the model had finished. A stop sequence wins too, since the
+        // answer had already ended there. Use the loop's observation, not the live flag:
+        // events.finish() can cancel from its final callback after decoding has ended.
         if (!hitStopToken && cancellable != null && cancellable.wasCancelled()) {
             reason = FinishReason.CANCELLED;
         }
-
-        String truncated = applyStopSequences(completion, request.stopSequences());
-        if (truncated.length() < completion.length()) {
+        // The stream already ended the text where the stop sequence began; nothing past it was
+        // published.
+        if (events.stopSequenceHit()) {
             reason = FinishReason.STOP_SEQUENCE;
-            completion = truncated;
         }
 
         // Tool calls are extracted only when tools were supplied: a response that happens to
@@ -352,26 +358,6 @@ final class DelegatingSession implements GenerationSession {
                 reason,
                 timings(promptTokens.size(), responseTokens.size()),
                 toolCalls);
-    }
-
-    /**
-     * Stop sequences are applied to the produced text rather than used to halt generation. The
-     * result is the same text a caller would have got, at the cost of tokens that were generated
-     * and then discarded. (The loops can now stop early, through {@link CancellationToken};
-     * stopping on a sequence would additionally need the decoded text inside the loop.)
-     */
-    private static String applyStopSequences(String text, List<String> stopSequences) {
-        int cut = -1;
-        for (String stop : stopSequences) {
-            if (stop == null || stop.isEmpty()) {
-                continue;
-            }
-            int index = text.indexOf(stop);
-            if (index >= 0 && (cut < 0 || index < cut)) {
-                cut = index;
-            }
-        }
-        return cut < 0 ? text : text.substring(0, cut);
     }
 
     /**
