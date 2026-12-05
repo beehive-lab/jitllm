@@ -211,10 +211,8 @@ public class LlamaTokenizer implements Tokenizer {
         // based on the occurrence of any exact match with any of the special tokens
         // we can use re.split for this. note that surrounding the pattern with ()
         // makes it into a capturing group, so the special tokens will be included
-        String specialPattern =
-                special.stream().map(Pattern::quote).collect(Collectors.joining("|", "(", ")"));
 
-        String[] specialChunks = text.split(specialPattern);
+        List<String> specialChunks = Tokenizer.splitOnSpecials(text, special);
         // now all the special characters are separated from the rest of the text
         // all chunks of text are encoded separately, then results are joined
         List<Integer> ids = new ArrayList<>();
