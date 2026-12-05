@@ -194,4 +194,17 @@ public class MistralTokenizer implements Tokenizer {
         }
         return sb.toString();
     }
+
+    @Override
+    public byte[] tokenBytes(int token) {
+        if (token < 0 || token >= vocabulary.size()) {
+            return null;
+        }
+        String piece = vocabulary.get(token);
+        boolean byteToken = piece.length() == 6 && piece.startsWith("<0x") && piece.endsWith(">");
+        if (!byteToken && isSpecialToken(token)) {
+            return null;
+        }
+        return Tokenizer.sentencePieceBytes(piece);
+    }
 }

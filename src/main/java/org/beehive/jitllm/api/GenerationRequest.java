@@ -51,6 +51,9 @@ public final class GenerationRequest {
     private final float presencePenalty;
     private final float frequencyPenalty;
     private final Long seed;
+    private final String grammar;
+    private final String jsonSchema;
+    private final org.beehive.jitllm.inference.grammar.Grammar compiledGrammar;
     private final List<String> stopSequences;
     private final Consumer<String> onToken;
     private final List<ChatMessage> messages;
@@ -73,6 +76,9 @@ public final class GenerationRequest {
         this.presencePenalty = builder.presencePenalty;
         this.frequencyPenalty = builder.frequencyPenalty;
         this.seed = builder.seed;
+        this.grammar = builder.grammar;
+        this.jsonSchema = builder.jsonSchema;
+        this.compiledGrammar = builder.compiledGrammar;
         this.stopSequences = List.copyOf(builder.stopSequences);
         this.onToken = builder.onToken;
         this.cancellation = builder.cancellation;
@@ -136,6 +142,23 @@ public final class GenerationRequest {
     @Experimental
     public float frequencyPenalty() {
         return frequencyPenalty;
+    }
+
+    /** The GBNF grammar the output must match, or {@code null}. */
+    @Experimental
+    public String grammar() {
+        return grammar;
+    }
+
+    /** The JSON Schema the output must satisfy, or {@code null}. */
+    @Experimental
+    public String jsonSchema() {
+        return jsonSchema;
+    }
+
+    /** The grammar or schema, compiled when the request was built; {@code null} for neither. */
+    org.beehive.jitllm.inference.grammar.Grammar compiledGrammar() {
+        return compiledGrammar;
     }
 
     /**
@@ -240,6 +263,9 @@ public final class GenerationRequest {
         private float repeatPenalty = 1f;
         private float presencePenalty;
         private float frequencyPenalty;
+        private String grammar;
+        private String jsonSchema;
+        private org.beehive.jitllm.inference.grammar.Grammar compiledGrammar;
         private Long seed;
         private List<String> stopSequences = List.of();
         private Consumer<String> onToken;
@@ -325,6 +351,32 @@ public final class GenerationRequest {
         @Experimental
         public Builder frequencyPenalty(float frequencyPenalty) {
             this.frequencyPenalty = frequencyPenalty;
+            return this;
+        }
+
+        /**
+         * Constrains the output to sentences of a GBNF grammar (the notation llama.cpp documents),
+         * starting at the rule {@code root}. Every token that cannot continue a sentence is
+         * excluded before sampling, and the generation ends where the grammar is complete.
+         *
+         * <p>The grammar is parsed when the request is built, so a syntax error fails {@link
+         * #build()}. Not combinable with {@link #jsonSchema(String)}. A thinking model should run
+         * with thinking off: the grammar applies from the first generated token.
+         */
+        @Experimental
+        public Builder grammar(String gbnf) {
+            this.grammar = gbnf;
+            return this;
+        }
+
+        /**
+         * Constrains the output to JSON documents valid under a JSON Schema. A schema keyword that
+         * cannot be enforced ({@code pattern}, numeric bounds, {@code allOf}, ...) fails {@link
+         * #build()} rather than being ignored. {@code {"type":"object"}} asks for any JSON object.
+         */
+        @Experimental
+        public Builder jsonSchema(String jsonSchema) {
+            this.jsonSchema = jsonSchema;
             return this;
         }
 
@@ -433,6 +485,18 @@ public final class GenerationRequest {
                 throw new IllegalArgumentException(
                         "frequencyPenalty must be in [-2, 2]: " + frequencyPenalty);
             }
+            if (grammar != null && jsonSchema != null) {
+                throw new IllegalArgumentException(
+                        DiagnosticCode.REQUEST_INVALID.prefix()
+                                + "grammar(...) and jsonSchema(...) are alternatives; set one");
+            }
+            compiledGrammar =
+                    grammar != null
+                            ? org.beehive.jitllm.inference.grammar.Grammar.parse(grammar)
+                            : jsonSchema != null
+                                    ? org.beehive.jitllm.inference.grammar.Grammar.fromJsonSchema(
+                                            jsonSchema)
+                                    : null;
             return new GenerationRequest(this);
         }
     }

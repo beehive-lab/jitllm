@@ -29,6 +29,7 @@ import org.beehive.jitllm.inference.Logits;
  *
  * <ol>
  *   <li>penalties (repeat, presence, frequency), which read the tokens this sampler has returned;
+ *   <li>the {@link LogitMask}, if any, which excludes tokens outright;
  *   <li>greedy argmax when the temperature is 0, and nothing below runs;
  *   <li>top-k;
  *   <li>temperature and softmax over the survivors;
@@ -50,6 +51,7 @@ import org.beehive.jitllm.inference.Logits;
 public final class ProcessingSampler implements Sampler {
 
     private final SamplingParams params;
+    private final LogitMask mask;
     private final RandomGenerator rng;
 
     private float[] scores;
@@ -71,7 +73,15 @@ public final class ProcessingSampler implements Sampler {
     private int step;
 
     public ProcessingSampler(SamplingParams params) {
+        this(params, null);
+    }
+
+    /**
+     * @param mask excludes tokens before every pick and is told every pick; {@code null} for none
+     */
+    public ProcessingSampler(SamplingParams params, LogitMask mask) {
         this.params = params;
+        this.mask = mask;
         this.rng = RandomGeneratorFactory.getDefault().create(params.seed());
     }
 
@@ -84,8 +94,14 @@ public final class ProcessingSampler implements Sampler {
             scores[i] = host.get(i);
         }
         applyPenalties(scores);
+        if (mask != null) {
+            mask.apply(scores);
+        }
         int token = params.temperature() == 0f ? argmax(scores, n) : sample(scores, n);
         record(token);
+        if (mask != null) {
+            mask.accept(token);
+        }
         return token;
     }
 
