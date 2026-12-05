@@ -179,7 +179,14 @@ Per-backend support and multi-GPU splits: [models-and-backends.md](docs/architec
 ./jitllm chat  -m model.gguf --gpu                              # terminal conversation
 ./jitllm serve -m model.gguf --gpu --port 8080                  # OpenAI-compatible API on 127.0.0.1
 ./jitllm bench -m model.gguf --gpu --pp 512 --tg 128            # llama-bench-style pp/tg table
+./jitllm pull  unsloth/Qwen3-0.6B-GGUF:Q8_0                     # download from Hugging Face, print the path
 ```
+
+`-m` also takes a Hugging Face reference, `owner/repo[@revision][/file.gguf][:QUANT]`
+(`-m unsloth/Qwen3-0.6B-GGUF:Q8_0`): the file goes into the shared Hugging Face cache (`HF_HUB_CACHE`,
+default `~/.cache/huggingface/hub`), is checked against the SHA-256 the Hub publishes, resumes if
+interrupted, and is reused from there; `HF_HUB_OFFLINE=1` or `pull --offline` uses the cache only and
+`HF_TOKEN` opens gated repositories. A reference that matches several files lists them instead of picking one.
 
 The backend is picked for the machine: Metal on macOS, CUDA where NVIDIA's driver library (`libcuda`) and
 the CUDA toolkit's NVRTC (which compiles TornadoVM's CUDA kernels) are installed, otherwise OpenCL; `-v`
