@@ -78,6 +78,14 @@ final class SystemOneService implements AutoCloseable {
         this.modelName = modelName;
     }
 
+    /**
+     * The decision session, for {@link RerankService}, which shares it. Callers synchronize on this
+     * service, as {@link #evaluate} does.
+     */
+    DecisionSession decisions() {
+        return decisions;
+    }
+
     /** Thrown for a request the contract rejects; the handler maps it to HTTP 400/422. */
     static final class BadRequest extends RuntimeException {
         final int status;
