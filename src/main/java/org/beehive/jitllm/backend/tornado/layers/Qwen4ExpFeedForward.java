@@ -65,6 +65,12 @@ public final class Qwen4ExpFeedForward implements Qwen35FeedForward {
      */
     private final boolean warpDown;
 
+    /**
+     * Whether the routed gate/up runs a warp per row ({@code expertGateUpSiLUIQ4_XSWarp}): every
+     * trunk layer's gate and up tensors IQ4_XS.
+     */
+    private final boolean warpGateUp;
+
     public Qwen4ExpFeedForward(
             TornadoWorkspace ws,
             Qwen35Experts experts,
@@ -83,6 +89,13 @@ public final class Qwen4ExpFeedForward implements Qwen35FeedForward {
                         // stacked here too, in its own type, and never runs.
                         && java.util.Arrays.stream(tensors.downExperts(), 0, layers)
                                 .allMatch(t -> t.dataType() == DataType.Q4_K);
+        this.warpGateUp =
+                java.util.stream.IntStream.range(0, layers)
+                        .allMatch(
+                                l ->
+                                        tensors.gateExperts()[l].dataType() == DataType.IQ4_XS
+                                                && tensors.upExperts()[l].dataType()
+                                                        == DataType.IQ4_XS);
     }
 
     @Override
@@ -188,6 +201,22 @@ public final class Qwen4ExpFeedForward implements Qwen35FeedForward {
         FloatArray x = ws.wrapXb;
         ByteArray g = gate.asByteArray();
         ByteArray u = up.asByteArray();
+        // The routed experts only: the shared expert comes through here too, as one slot.
+        if (warpGateUp && slots == experts.used() && hidden == experts.hiddenDim()) {
+            layer.task(
+                    name,
+                    Qwen4ExpKernels::expertGateUpSiLUIQ4_XSWarp,
+                    c,
+                    x,
+                    hb,
+                    g,
+                    u,
+                    selected,
+                    dim,
+                    hidden,
+                    slots);
+            return;
+        }
         switch (gate.dataType()) {
             case IQ4_XS ->
                     layer.task(
@@ -410,8 +439,17 @@ public final class Qwen4ExpFeedForward implements Qwen35FeedForward {
     public void addWorkerGrids(GridScheduler scheduler, String prefix) {
         scheduler.addWorkerGrid(prefix + "moe_router", warpWorker(experts.count() + 1));
         scheduler.addWorkerGrid(prefix + "moe_topk", WorkerGridFactory.genericWorker(32, 32));
+        int routedRows = experts.used() * experts.hiddenDim();
         scheduler.addWorkerGrid(
-                prefix + "moe_gate_up", Qwen4ExpTasks.groups(experts.used() * experts.hiddenDim()));
+                prefix + "moe_gate_up",
+                warpGateUp
+                        ? WorkerGridFactory.genericWorker(
+                                (routedRows + Qwen4ExpKernels.EXPERT_WARP_ROWS - 1)
+                                        / Qwen4ExpKernels.EXPERT_WARP_ROWS
+                                        * 32
+                                        * Qwen4ExpKernels.EXPERT_WARP_ROWS,
+                                32 * Qwen4ExpKernels.EXPERT_WARP_ROWS)
+                        : Qwen4ExpTasks.groups(routedRows));
         scheduler.addWorkerGrid(
                 prefix + "moe_shared_gate_up", Qwen4ExpTasks.groups(experts.sharedHiddenDim()));
         scheduler.addWorkerGrid(prefix + "moe_down", downGrid(experts.used()));

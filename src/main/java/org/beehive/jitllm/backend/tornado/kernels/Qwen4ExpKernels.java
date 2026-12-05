@@ -23,6 +23,7 @@ import uk.ac.manchester.tornado.api.types.arrays.ByteArray;
 import uk.ac.manchester.tornado.api.types.arrays.FloatArray;
 import uk.ac.manchester.tornado.api.types.arrays.HalfFloatArray;
 import uk.ac.manchester.tornado.api.types.arrays.IntArray;
+import uk.ac.manchester.tornado.api.types.vectors.Float4;
 
 // @formatter:off
 /**
@@ -661,6 +662,96 @@ public final class Qwen4ExpKernels {
             partial += iq4_XS(w, row, n, k) * x.get(xOffset + k);
         }
         return partial;
+    }
+
+    /** Rows per workgroup of {@link #expertGateUpSiLUIQ4_XSWarp}, a warp each. */
+    public static final int EXPERT_WARP_ROWS = 8;
+
+    // @formatter:off
+    /**
+     * {@code hb[s·H + r] = silu(gate_e[r] . x) · (up_e[r] . x)}, {@code e = selected[s]}, a warp
+     * per (slot, row) and {@value #EXPERT_WARP_ROWS} rows per workgroup.
+     *
+     * <p>Lane {@code l} takes the 32-weight sub-blocks {@code l, l + 32, ...} of its row: one 6-bit
+     * scale and 16 packed bytes each, whose low nibbles weight {@code x[0..16)} of the sub-block
+     * and high nibbles {@code x[16..32)}. The gate and up rows share every activation load; a
+     * shuffle tree sums the lanes. The workgroup-per-row kernel decodes element by element,
+     * re-reading the scales for every weight. Example: Qwen4-35B-A3B, 8 slots x 512 rows over
+     * {@code n = 2048}, two sub-blocks a lane. Worker: {@code ceil(used * H / 8) * 256} lanes,
+     * local 256.
+     */
+    // @formatter:on
+    public static void expertGateUpSiLUIQ4_XSWarp(
+            KernelContext context,
+            FloatArray x,
+            FloatArray hb,
+            ByteArray gate,
+            ByteArray up,
+            IntArray selected,
+            int n,
+            int expertHidden,
+            int used) {
+        int lane = context.localIdx & 31;
+        int row = context.groupIdx * EXPERT_WARP_ROWS + (context.localIdx >> 5);
+        if (row >= used * expertHidden) {
+            return;
+        }
+        int slot = row / expertHidden;
+        int wrow = selected.get(slot) * expertHidden + (row - slot * expertHidden);
+        int rowBytes = (n / 256) * IQ4_XS_BLOCK_BYTES;
+        int units = n / 32;
+        float g = 0.0f;
+        float u = 0.0f;
+        for (int unit = lane; unit < units; unit += 32) {
+            int blockAt = wrow * rowBytes + (unit >> 3) * IQ4_XS_BLOCK_BYTES;
+            int sub = unit & 7;
+            int xAt = unit * 32;
+            g += iq4XsSubBlockDot(gate, blockAt, sub, x, xAt);
+            u += iq4XsSubBlockDot(up, blockAt, sub, x, xAt);
+        }
+        g += context.simdShuffleDown(g, 16);
+        g += context.simdShuffleDown(g, 8);
+        g += context.simdShuffleDown(g, 4);
+        g += context.simdShuffleDown(g, 2);
+        g += context.simdShuffleDown(g, 1);
+        u += context.simdShuffleDown(u, 16);
+        u += context.simdShuffleDown(u, 8);
+        u += context.simdShuffleDown(u, 4);
+        u += context.simdShuffleDown(u, 2);
+        u += context.simdShuffleDown(u, 1);
+        if (lane == 0) {
+            hb.set(row, g / (1.0f + TornadoMath.exp(-g)) * u);
+        }
+    }
+
+    /** One IQ4_XS sub-block of 32 weights dotted with {@code x[xAt..xAt+32)}. */
+    private static float iq4XsSubBlockDot(
+            ByteArray w, int blockAt, int sub, FloatArray x, int xAt) {
+        float scale = TransformerComputeKernelsIQ4_XS.groupScale(w, blockAt, sub);
+        int qAt = blockAt + 8 + sub * 16;
+        float s = 0.0f;
+        for (int k = 0; k < 16; k += 4) {
+            int word =
+                    (w.getHalfFloat(qAt + k).getHalfFloatValue() & 0xFFFF)
+                            | ((w.getHalfFloat(qAt + k + 2).getHalfFloatValue() & 0xFFFF) << 16);
+            Float4 lo = x.getFloat4(xAt + k);
+            Float4 hi = x.getFloat4(xAt + 16 + k);
+            s +=
+                    TransformerComputeKernelsIQ4_XS.kvalue(word & 0xF) * lo.getX()
+                            + TransformerComputeKernelsIQ4_XS.kvalue((word >>> 8) & 0xF) * lo.getY()
+                            + TransformerComputeKernelsIQ4_XS.kvalue((word >>> 16) & 0xF)
+                                    * lo.getZ()
+                            + TransformerComputeKernelsIQ4_XS.kvalue((word >>> 24) & 0xF)
+                                    * lo.getW()
+                            + TransformerComputeKernelsIQ4_XS.kvalue((word >>> 4) & 0xF) * hi.getX()
+                            + TransformerComputeKernelsIQ4_XS.kvalue((word >>> 12) & 0xF)
+                                    * hi.getY()
+                            + TransformerComputeKernelsIQ4_XS.kvalue((word >>> 20) & 0xF)
+                                    * hi.getZ()
+                            + TransformerComputeKernelsIQ4_XS.kvalue((word >>> 28) & 0xF)
+                                    * hi.getW();
+        }
+        return scale * s;
     }
 
     /**
