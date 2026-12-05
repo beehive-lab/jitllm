@@ -1361,6 +1361,19 @@ public final class Qwen35MoeBatchKernels {
     }
 
     /**
+     * Stages round {@code round}'s {@link #minQ4_K} for the 128 columns from {@code firstRow} into
+     * {@code sM}, beside the scales {@link #stageBQ4_K} stages into {@code sW} and at the same
+     * index, so the MMA loop reads both from shared memory. Read from the weights in the loop, the
+     * minima's loads were the down GEMM's largest stall.
+     */
+    private static void stageMinQ4_K(
+            float[] sM, ByteArray w, int firstRow, int rowBytes, int round, int buf, int tid) {
+        int b = tid >> 7;
+        int col = tid & 127;
+        sM[buf * 256 + b * 128 + col] = minQ4_K(w, (firstRow + col) * rowBytes, round * 2 + b);
+    }
+
+    /**
      * {@link #stageB} for Q4_K weights: the same tile, each word the int8 quants of two columns at
      * one pair of k, decoded from Q4_K blocks.
      */
@@ -1767,6 +1780,7 @@ public final class Qwen35MoeBatchKernels {
             int[] bTile = ctx.allocateIntLocalArray(2 * 2 * B_WORDS);
             float[] sA = ctx.allocateFloatLocalArray(2 * 2 * TILE_ROWS);
             float[] sW = ctx.allocateFloatLocalArray(2 * 256);
+            float[] sM = ctx.allocateFloatLocalArray(2 * 256);
             int[] ones = ctx.allocateIntLocalArray(64);
             if (tid < 64) {
                 ones[tid] = 0x01010101;
@@ -1782,6 +1796,7 @@ public final class Qwen35MoeBatchKernels {
 
             stageA(ctx, aTile, sA, h8, dH, tiles, 0, rowStart, rows, 0, 0, hiddenDim, tid);
             stageBQ4_K(bTile, sW, downExperts, firstRow, rowBytes, 0, 0, tid);
+            stageMinQ4_K(sM, downExperts, firstRow, rowBytes, 0, 0, tid);
             ctx.asyncCopyCommit();
             ctx.asyncCopyWaitGroup(0);
             ctx.localBarrier();
@@ -1796,6 +1811,7 @@ public final class Qwen35MoeBatchKernels {
                             hiddenDim, tid);
                     ctx.asyncCopyCommit();
                     stageBQ4_K(bTile, sW, downExperts, firstRow, rowBytes, round + 1, next, tid);
+                    stageMinQ4_K(sM, downExperts, firstRow, rowBytes, round + 1, next, tid);
                 }
                 for (int b = 0; b < 2; b++) {
                     for (int j = 0; j < 2; j++) {
@@ -1804,9 +1820,8 @@ public final class Qwen35MoeBatchKernels {
                         byte[] fb = ctx.mmaLoadBInt8(bTile, 32, bOff);
                         float w0 = sW[sCol];
                         float w1 = sW[sCol + 1];
-                        int minCol = firstRow + warp * 16 + j * 8 + colInWarp;
-                        float m0 = minQ4_K(downExperts, minCol * rowBytes, round * 2 + b);
-                        float m1 = minQ4_K(downExperts, (minCol + 1) * rowBytes, round * 2 + b);
+                        float m0 = sM[sCol];
+                        float m1 = sM[sCol + 1];
                         for (int t = 0; t < SUB_TILES; t++) {
                             if (t < activeSub) {
                                 byte[] fa =
@@ -1880,6 +1895,19 @@ public final class Qwen35MoeBatchKernels {
         int superOffset = rowOffset + (blk >> 3) * 176;
         int packed = TransformerComputeKernelsQ4_K.scaleAndMin(w, superOffset + 4, blk & 7);
         return -w.getHalfFloat(superOffset + 2).getFloat32() * (packed & 0xFF);
+    }
+
+    /**
+     * Stages round {@code round}'s {@link #minQ5_K} for the 128 columns from {@code firstRow} into
+     * {@code sM}, beside the scales {@link #stageBQ5_K} stages into {@code sW} and at the same
+     * index, so the MMA loop reads both from shared memory. Read from the weights in the loop, the
+     * minima's loads were the down GEMM's largest stall.
+     */
+    private static void stageMinQ5_K(
+            float[] sM, ByteArray w, int firstRow, int rowBytes, int round, int buf, int tid) {
+        int b = tid >> 7;
+        int col = tid & 127;
+        sM[buf * 256 + b * 128 + col] = minQ5_K(w, (firstRow + col) * rowBytes, round * 2 + b);
     }
 
     /**
@@ -2089,6 +2117,7 @@ public final class Qwen35MoeBatchKernels {
             int[] bTile = ctx.allocateIntLocalArray(2 * 2 * B_WORDS);
             float[] sA = ctx.allocateFloatLocalArray(2 * 2 * TILE_ROWS);
             float[] sW = ctx.allocateFloatLocalArray(2 * 256);
+            float[] sM = ctx.allocateFloatLocalArray(2 * 256);
             int[] ones = ctx.allocateIntLocalArray(64);
             if (tid < 64) {
                 ones[tid] = 0x01010101;
@@ -2104,6 +2133,7 @@ public final class Qwen35MoeBatchKernels {
 
             stageA(ctx, aTile, sA, h8, dH, tiles, 0, rowStart, rows, 0, 0, hiddenDim, tid);
             stageBQ5_K(bTile, sW, downExperts, firstRow, rowBytes, 0, 0, tid);
+            stageMinQ5_K(sM, downExperts, firstRow, rowBytes, 0, 0, tid);
             ctx.asyncCopyCommit();
             ctx.asyncCopyWaitGroup(0);
             ctx.localBarrier();
@@ -2118,6 +2148,7 @@ public final class Qwen35MoeBatchKernels {
                             hiddenDim, tid);
                     ctx.asyncCopyCommit();
                     stageBQ5_K(bTile, sW, downExperts, firstRow, rowBytes, round + 1, next, tid);
+                    stageMinQ5_K(sM, downExperts, firstRow, rowBytes, round + 1, next, tid);
                 }
                 for (int b = 0; b < 2; b++) {
                     for (int j = 0; j < 2; j++) {
@@ -2126,9 +2157,8 @@ public final class Qwen35MoeBatchKernels {
                         byte[] fb = ctx.mmaLoadBInt8(bTile, 32, bOff);
                         float w0 = sW[sCol];
                         float w1 = sW[sCol + 1];
-                        int minCol = firstRow + warp * 16 + j * 8 + colInWarp;
-                        float m0 = minQ5_K(downExperts, minCol * rowBytes, round * 2 + b);
-                        float m1 = minQ5_K(downExperts, (minCol + 1) * rowBytes, round * 2 + b);
+                        float m0 = sM[sCol];
+                        float m1 = sM[sCol + 1];
                         for (int t = 0; t < SUB_TILES; t++) {
                             if (t < activeSub) {
                                 byte[] fa =
