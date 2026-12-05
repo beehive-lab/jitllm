@@ -757,12 +757,14 @@ public final class Qwen4ExpKernels {
      * {@code hb[s·H + r] = silu(gate_e[r] . x) · (up_e[r] . x)}, {@code e = selected[s]}, a warp
      * per (slot, row) and {@value #EXPERT_WARP_ROWS} rows per workgroup.
      *
-     * <p>Lane {@code l} takes the 32-weight sub-blocks {@code l, l + 32, ...} of its row: one 6-bit
-     * scale and 16 packed bytes each, whose low nibbles weight {@code x[0..16)} of the sub-block
-     * and high nibbles {@code x[16..32)}. The gate and up rows share every activation load; a
-     * shuffle tree sums the lanes. The workgroup-per-row kernel decodes element by element,
-     * re-reading the scales for every weight. Example: Qwen4-35B-A3B, 8 slots x 512 rows over
-     * {@code n = 2048}, two sub-blocks a lane. Worker: {@code ceil(used * H / 8) * 256} lanes,
+     * <p>The warp walks its row one 256-weight block at a time. Lane {@code l} takes four packed
+     * bytes of sub-block {@code l / 4}, bytes {@code 4 * (l % 4)} on: their low nibbles weight four
+     * of {@code x[0..16)} of the sub-block and their high nibbles the same four of {@code
+     * x[16..32)}. So a warp's weight words are one contiguous run of the block and its activation
+     * loads cover the block's 256 activations once, rather than 32 sub-blocks' strided slices
+     * (which kept the kernel on the L1 throughput limit). The gate and up rows share every
+     * activation load; a shuffle tree sums the lanes. Example: Qwen4-35B-A3B, 8 slots x 512 rows
+     * over {@code n = 2048}, eight blocks a row. Worker: {@code ceil(used * H / 8) * 256} lanes,
      * local 256.
      */
     // @formatter:on
@@ -783,16 +785,25 @@ public final class Qwen4ExpKernels {
         }
         int slot = row / expertHidden;
         int wrow = selected.get(slot) * expertHidden + (row - slot * expertHidden);
-        int rowBytes = (n / 256) * IQ4_XS_BLOCK_BYTES;
-        int units = n / 32;
+        int blocks = n / 256;
+        int sub = lane >> 2;
+        int quarter = (lane & 3) << 2;
+        int rowAt = wrow * blocks * IQ4_XS_BLOCK_BYTES;
         float g = 0.0f;
         float u = 0.0f;
-        for (int unit = lane; unit < units; unit += 32) {
-            int blockAt = wrow * rowBytes + (unit >> 3) * IQ4_XS_BLOCK_BYTES;
-            int sub = unit & 7;
-            int xAt = unit * 32;
-            g += iq4XsSubBlockDot(gate, blockAt, sub, x, xAt);
-            u += iq4XsSubBlockDot(up, blockAt, sub, x, xAt);
+        for (int b = 0; b < blocks; b++) {
+            int blockAt = rowAt + b * IQ4_XS_BLOCK_BYTES;
+            int xAt = b * 256 + sub * 32 + quarter;
+            Float4 lo = x.getFloat4(xAt);
+            Float4 hi = x.getFloat4(xAt + 16);
+            // One word load: the block is 136 bytes and the nibbles start 8 + 16 * sub into it.
+            int qAt = blockAt + 8 + sub * 16 + quarter;
+            g +=
+                    TransformerComputeKernelsIQ4_XS.groupScale(gate, blockAt, sub)
+                            * iq4XsWordDot(gate.getInt(qAt), lo, hi);
+            u +=
+                    TransformerComputeKernelsIQ4_XS.groupScale(up, blockAt, sub)
+                            * iq4XsWordDot(up.getInt(qAt), lo, hi);
         }
         g += context.simdShuffleDown(g, 16);
         g += context.simdShuffleDown(g, 8);
@@ -809,34 +820,19 @@ public final class Qwen4ExpKernels {
         }
     }
 
-    /** One IQ4_XS sub-block of 32 weights dotted with {@code x[xAt..xAt+32)}. */
-    private static float iq4XsSubBlockDot(
-            ByteArray w, int blockAt, int sub, FloatArray x, int xAt) {
-        float scale = TransformerComputeKernelsIQ4_XS.groupScale(w, blockAt, sub);
-        int qAt = blockAt + 8 + sub * 16;
-        float s = 0.0f;
-        for (int k = 0; k < 16; k += 4) {
-            int word =
-                    (w.getHalfFloat(qAt + k).getHalfFloatValue() & 0xFFFF)
-                            | ((w.getHalfFloat(qAt + k + 2).getHalfFloatValue() & 0xFFFF) << 16);
-            Float4 lo = x.getFloat4(xAt + k);
-            Float4 hi = x.getFloat4(xAt + 16 + k);
-            s +=
-                    TransformerComputeKernelsIQ4_XS.kvalue(word & 0xF) * lo.getX()
-                            + TransformerComputeKernelsIQ4_XS.kvalue((word >>> 8) & 0xF) * lo.getY()
-                            + TransformerComputeKernelsIQ4_XS.kvalue((word >>> 16) & 0xF)
-                                    * lo.getZ()
-                            + TransformerComputeKernelsIQ4_XS.kvalue((word >>> 24) & 0xF)
-                                    * lo.getW()
-                            + TransformerComputeKernelsIQ4_XS.kvalue((word >>> 4) & 0xF) * hi.getX()
-                            + TransformerComputeKernelsIQ4_XS.kvalue((word >>> 12) & 0xF)
-                                    * hi.getY()
-                            + TransformerComputeKernelsIQ4_XS.kvalue((word >>> 20) & 0xF)
-                                    * hi.getZ()
-                            + TransformerComputeKernelsIQ4_XS.kvalue((word >>> 28) & 0xF)
-                                    * hi.getW();
-        }
-        return scale * s;
+    /**
+     * Four packed IQ4_XS bytes dotted with the activations they weight: the low nibbles with {@code
+     * lo}, the high nibbles with {@code hi}.
+     */
+    private static float iq4XsWordDot(int word, Float4 lo, Float4 hi) {
+        return TransformerComputeKernelsIQ4_XS.kvalue(word & 0xF) * lo.getX()
+                + TransformerComputeKernelsIQ4_XS.kvalue((word >>> 8) & 0xF) * lo.getY()
+                + TransformerComputeKernelsIQ4_XS.kvalue((word >>> 16) & 0xF) * lo.getZ()
+                + TransformerComputeKernelsIQ4_XS.kvalue((word >>> 24) & 0xF) * lo.getW()
+                + TransformerComputeKernelsIQ4_XS.kvalue((word >>> 4) & 0xF) * hi.getX()
+                + TransformerComputeKernelsIQ4_XS.kvalue((word >>> 12) & 0xF) * hi.getY()
+                + TransformerComputeKernelsIQ4_XS.kvalue((word >>> 20) & 0xF) * hi.getZ()
+                + TransformerComputeKernelsIQ4_XS.kvalue((word >>> 28) & 0xF) * hi.getW();
     }
 
     /**
