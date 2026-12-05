@@ -70,4 +70,44 @@ public interface Tokenizer {
     List<Integer> encodeAsList(String text);
 
     String decode(List<Integer> tokens);
+
+    /**
+     * {@code text} cut at every occurrence of a token in {@code specials}, keeping each occurrence
+     * as its own chunk, in order; empty chunks are dropped. Where two specials match at the same
+     * position, the longer one wins.
+     *
+     * <p>The tokenizers were ported from Python's {@code re.split} with a capturing group, which
+     * keeps the delimiters. Java's {@code String.split} does not: it dropped every special token
+     * from the result, so {@code encode(text, allowedSpecial)} returned the text around them only.
+     */
+    static List<String> splitOnSpecials(String text, java.util.Set<String> specials) {
+        List<String> ordered = new java.util.ArrayList<>(specials);
+        ordered.removeIf(String::isEmpty);
+        ordered.sort((a, b) -> Integer.compare(b.length(), a.length()));
+        List<String> chunks = new java.util.ArrayList<>();
+        if (ordered.isEmpty()) {
+            if (!text.isEmpty()) {
+                chunks.add(text);
+            }
+            return chunks;
+        }
+        java.util.regex.Matcher m =
+                java.util.regex.Pattern.compile(
+                                ordered.stream()
+                                        .map(java.util.regex.Pattern::quote)
+                                        .collect(java.util.stream.Collectors.joining("|")))
+                        .matcher(text);
+        int last = 0;
+        while (m.find()) {
+            if (m.start() > last) {
+                chunks.add(text.substring(last, m.start()));
+            }
+            chunks.add(m.group());
+            last = m.end();
+        }
+        if (last < text.length()) {
+            chunks.add(text.substring(last));
+        }
+        return chunks;
+    }
 }
