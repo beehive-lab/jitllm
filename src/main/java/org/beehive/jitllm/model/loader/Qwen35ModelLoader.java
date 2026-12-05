@@ -484,11 +484,20 @@ public class Qwen35ModelLoader extends AbstractModelLoader<Qwen35, Qwen35Configu
         final int blocks = config.numberOfBlocks();
         final int trunk = config.numberOfLayers();
 
+        // A family whose blocks carry no RMSNorm weights (hasBlockNorms) has its layer graphs
+        // normalize some other way; its norm arrays stay empty.
+        boolean norms = hasBlockNorms();
         TornadoTensor[] attnNorm =
-                perBlockDevice(blocks, l -> tensorEntries.get("blk." + l + ".attn_norm.weight"));
+                norms
+                        ? perBlockDevice(
+                                blocks, l -> tensorEntries.get("blk." + l + ".attn_norm.weight"))
+                        : new TornadoTensor[blocks];
         TornadoTensor[] ffnNorm =
-                perBlockDevice(
-                        blocks, l -> tensorEntries.get("blk." + l + ".post_attention_norm.weight"));
+                norms
+                        ? perBlockDevice(
+                                blocks,
+                                l -> tensorEntries.get("blk." + l + ".post_attention_norm.weight"))
+                        : new TornadoTensor[blocks];
         TornadoTensor[] ffnGate = new TornadoTensor[blocks];
         TornadoTensor[] ffnDown = new TornadoTensor[blocks];
         TornadoTensor[] ffnUp = new TornadoTensor[blocks];
@@ -549,7 +558,10 @@ public class Qwen35ModelLoader extends AbstractModelLoader<Qwen35, Qwen35Configu
                 ffnGate,
                 ffnDown,
                 ffnUp,
-                ModelLoader.loadTornadoTensorNative(tensorEntries.get("output_norm.weight")),
+                norms
+                        ? ModelLoader.loadTornadoTensorNative(
+                                tensorEntries.get("output_norm.weight"))
+                        : null,
                 ModelLoader.loadTornadoTensorNative(outputWeight),
                 TornadoTensorLoader.fromFloats(ropeFreqs.first()),
                 TornadoTensorLoader.fromFloats(ropeFreqs.second()),

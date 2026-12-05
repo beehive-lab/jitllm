@@ -18,6 +18,8 @@
 package org.beehive.jitllm.inference.state;
 
 import java.util.Arrays;
+import org.beehive.jitllm.backend.tornado.workspace.TornadoWorkspace;
+import org.beehive.jitllm.backend.tornado.workspace.TornadoWorkspaces;
 import org.beehive.jitllm.model.Configuration;
 import org.beehive.jitllm.model.qwen35moe.Qwen35Experts;
 import org.beehive.jitllm.model.qwen4exp.Qwen4ExpHyperparameters;
@@ -84,12 +86,16 @@ public final class Qwen4ExpState extends Qwen35MoeState {
     /** Which positions the current query may attend to. */
     public final boolean[] attendable;
 
+    /** The model's hyper-connection, indexer and PLE shape, which the device graphs read too. */
+    public final Qwen4ExpHyperparameters hyperparameters;
+
     public Qwen4ExpState(
             Configuration config,
             Qwen35Experts experts,
             Qwen4ExpHyperparameters hp,
             int batchsize) {
         super(config, experts, batchsize);
+        this.hyperparameters = hp;
         int dim = config.dim();
         int hcDim = hp.hcDim(dim);
         int context = config.contextLength();
@@ -126,6 +132,55 @@ public final class Qwen4ExpState extends Qwen35MoeState {
         this.indexerPooled = ArrayFloatTensor.allocate(hp.indexerHeadDim());
         this.indexerBlockScores = new float[maxBlocks];
         this.attendable = new boolean[context];
+
+        if (workspace.wrapX != null) {
+            allocateDevice(workspace, dim, experts, hp);
+            if (prefillBatchWidth > 1) {
+                allocateDeviceBatch(workspace, dim, hp, prefillBatchWidth);
+            }
+        }
+    }
+
+    /** One token's hyper-connection and PLE scratch, and the session's PLE history. */
+    private static void allocateDevice(
+            TornadoWorkspace ws, int dim, Qwen35Experts experts, Qwen4ExpHyperparameters hp) {
+        int hcDim = hp.hcDim(dim);
+        ws.wrapHcResidual = TornadoWorkspaces.floats(hcDim);
+        ws.wrapHcNormed = TornadoWorkspaces.floats(hcDim);
+        ws.wrapHcLow = TornadoWorkspaces.floats(hp.hcLowRank());
+        ws.wrapHcGate = TornadoWorkspaces.floats(hcDim);
+        ws.wrapHcInject = TornadoWorkspaces.floats(hp.hcCount());
+        int embDim = Math.max(1, hp.pleEmbeddingDim());
+        ws.wrapPleEmbedding = TornadoWorkspaces.floats(embDim);
+        ws.wrapPleKey = TornadoWorkspaces.floats(hcDim);
+        ws.wrapPleValue = TornadoWorkspaces.floats(dim);
+        ws.wrapPleQuery = TornadoWorkspaces.floats(hcDim);
+        ws.wrapPleGated = TornadoWorkspaces.floats(hcDim);
+        ws.wrapPleNormalized = TornadoWorkspaces.floats(hcDim);
+        ws.wrapPleHistory = TornadoWorkspaces.floats(Math.max(1, hp.pleConvHistory()) * hcDim);
+        ws.wrapQwen4SharedHidden = TornadoWorkspaces.floats(Math.max(1, experts.sharedHiddenDim()));
+        ws.wrapQwen4SharedSlot = TornadoWorkspaces.ints(1);
+        ws.wrapQwen4SharedWeight = TornadoWorkspaces.floats(1);
+        // [position, 1], staged with every token by Qwen4ExpDeviceStaging.
+        ws.wrapQwen4TokenInfo = TornadoWorkspaces.ints(2);
+    }
+
+    /** The same scratch a chunk wide, row-major. */
+    private static void allocateDeviceBatch(
+            TornadoWorkspace ws, int dim, Qwen4ExpHyperparameters hp, int batch) {
+        int hcDim = hp.hcDim(dim);
+        ws.wrapHcResidualBatch = TornadoWorkspaces.floats(batch * hcDim);
+        ws.wrapHcNormedBatch = TornadoWorkspaces.floats(batch * hcDim);
+        ws.wrapHcLowBatch = TornadoWorkspaces.floats(batch * hp.hcLowRank());
+        ws.wrapHcGateBatch = TornadoWorkspaces.floats(batch * hcDim);
+        ws.wrapHcInjectBatch = TornadoWorkspaces.floats(batch * hp.hcCount());
+        ws.wrapPleEmbeddingBatch =
+                TornadoWorkspaces.floats(batch * Math.max(1, hp.pleEmbeddingDim()));
+        ws.wrapPleKeyBatch = TornadoWorkspaces.floats(batch * hcDim);
+        ws.wrapPleValueBatch = TornadoWorkspaces.floats(batch * dim);
+        ws.wrapPleQueryBatch = TornadoWorkspaces.floats(batch * hcDim);
+        ws.wrapPleGatedBatch = TornadoWorkspaces.floats(batch * hcDim);
+        ws.wrapPleNormalizedBatch = TornadoWorkspaces.floats(batch * hcDim);
     }
 
     @Override

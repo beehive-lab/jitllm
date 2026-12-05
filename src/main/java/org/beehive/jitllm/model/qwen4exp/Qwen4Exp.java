@@ -17,9 +17,12 @@
  */
 package org.beehive.jitllm.model.qwen4exp;
 
+import org.beehive.jitllm.backend.tornado.Qwen4ExpDeviceStaging;
 import org.beehive.jitllm.inference.state.Qwen35State;
 import org.beehive.jitllm.inference.state.Qwen4ExpState;
+import org.beehive.jitllm.inference.state.State;
 import org.beehive.jitllm.inference.weights.Weights;
+import org.beehive.jitllm.inference.weights.tornado.Qwen4ExpTornadoWeights;
 import org.beehive.jitllm.model.format.ChatFormat;
 import org.beehive.jitllm.model.qwen35.Qwen35Configuration;
 import org.beehive.jitllm.model.qwen35moe.Qwen35Experts;
@@ -62,6 +65,29 @@ public final class Qwen4Exp extends Qwen35Moe {
     @Override
     protected Qwen35State constructState(int batchsize) {
         return new Qwen4ExpState(configuration(), experts(), hyperparameters, batchsize);
+    }
+
+    /** The token's position and n-gram embedding, for the accelerator's graphs. */
+    @Override
+    public void stagePerTokenDeviceInputs(State state, int token, int position) {
+        Qwen4ExpDeviceStaging.token(
+                (Qwen4ExpState) state,
+                (Qwen4ExpTornadoWeights) weights(),
+                hyperparameters,
+                token,
+                position);
+    }
+
+    /** The chunk's n-gram embeddings, one row per token. */
+    @Override
+    public void stageBatchDeviceInputs(State state, int[] tokens, int startPos, int chunkSize) {
+        Qwen4ExpDeviceStaging.chunk(
+                (Qwen4ExpState) state,
+                (Qwen4ExpTornadoWeights) weights(),
+                hyperparameters,
+                tokens,
+                startPos,
+                chunkSize);
     }
 
     @Override

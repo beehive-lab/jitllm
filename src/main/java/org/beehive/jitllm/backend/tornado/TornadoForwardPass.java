@@ -63,7 +63,7 @@ public final class TornadoForwardPass {
             int position,
             TornadoVMMasterPlan tornadoVMMasterPlan) {
         // Per-token host staging the family owns, before anything reads its device buffers.
-        model.stagePerTokenDeviceInputs(state, token);
+        model.stagePerTokenDeviceInputs(state, token, position);
         if (tornadoVMMasterPlan instanceof InvocationBoundary boundary) {
             return boundary.invoke(token, position).logits();
         }

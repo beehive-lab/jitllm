@@ -28,6 +28,7 @@ import org.beehive.jitllm.model.Model;
 import org.beehive.jitllm.model.qwen35.Qwen35Configuration;
 import org.beehive.jitllm.model.qwen4exp.Qwen4Exp;
 import org.beehive.jitllm.model.qwen4exp.Qwen4ExpHyperparameters;
+import org.beehive.jitllm.model.qwen4exp.Qwen4ExpNgrams;
 import org.beehive.jitllm.tensor.standard.FloatTensor;
 
 // @formatter:off
@@ -199,46 +200,12 @@ public final class Qwen4ExpForward {
     // ---- PLE -----------------------------------------------------------------------------------
 
     /**
-     * Gathers this token's n-gram embedding into {@code pleEmbedding}.
-     *
-     * <p>For each n-gram length {@code n} in {@code [2, ngram]}, the token and its {@code n - 1}
-     * predecessors are mixed as {@code (t[p]*m[0]) ^ ... ^ (t[p-n+1]*m[n-1])} in unsigned 64-bit
-     * arithmetic, and each of that length's heads reads row {@code mixed % vocab[h] + offset[h]}.
-     * An EOS among the predecessors, or a position before the sequence start, reads as EOS from
-     * there back; the token's own EOS does not cut its context.
+     * Gathers this token's n-gram embedding into {@code pleEmbedding}; see {@link Qwen4ExpNgrams}.
      */
     static void pleEmbedding(
             Qwen4ExpHyperparameters hp, Ple ple, Qwen4ExpState state, int token, int position) {
-        final int ngram = hp.pleNgramSize();
-        final int perGram = hp.pleHeadsPerNgram();
         final int heads = hp.pleHeads();
-        final int eos = hp.pleEosTokenId();
-        final long[] mult = hp.pleLayerMultipliers();
-
-        long[] context = new long[ngram];
-        context[0] = token;
-        boolean cut = false;
-        for (int s = 1; s < ngram; s++) {
-            int p = position - s;
-            int t = (cut || p < 0) ? -1 : state.tokenHistory[p];
-            cut = cut || t < 0 || t == eos;
-            context[s] = cut ? eos : t;
-        }
-
-        for (int n = 2; n <= ngram; n++) {
-            long mixed = context[0] * mult[0];
-            for (int j = 1; j < n; j++) {
-                mixed ^= context[j] * mult[j];
-            }
-            int base = (n - 2) * perGram;
-            for (int g = 0; g < perGram; g++) {
-                int h = base + g;
-                state.pleRows[h] =
-                        (int)
-                                (Long.remainderUnsigned(mixed, hp.pleHeadVocabSizes()[h])
-                                        + hp.pleHeadOffsets()[h]);
-            }
-        }
+        Qwen4ExpNgrams.rows(hp, state.tokenHistory, token, position, state.pleRows);
 
         final int headDim = hp.pleHeadDim();
         for (int h = 0; h < heads; h++) {

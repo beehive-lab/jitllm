@@ -23,6 +23,7 @@ import org.beehive.jitllm.backend.tornado.device.TornadoDevices;
 import org.beehive.jitllm.backend.tornado.kernels.Qwen35AttentionKernels;
 import org.beehive.jitllm.backend.tornado.kernels.Qwen35DeltaNetKernels;
 import org.beehive.jitllm.backend.tornado.kernels.Qwen3Kernels;
+import org.beehive.jitllm.backend.tornado.kernels.Qwen4ExpKernels;
 import org.beehive.jitllm.backend.tornado.kernels.TransformerComputeKernels;
 import org.beehive.jitllm.backend.tornado.kernels.TransformerComputeKernelsLayered;
 import org.beehive.jitllm.backend.tornado.kernels.TransformerComputeKernelsQ4_0;
@@ -151,6 +152,28 @@ public class Qwen35FFNLayers
 
     /** The feed-forward of a family built on this one, or {@code null} for the dense SwiGLU. */
     protected final Qwen35FeedForward feedForward;
+
+    /** What the family puts around each block, or {@code null} for this family's norms. */
+    private Qwen35LayerFrame frame() {
+        return feedForward == null ? null : feedForward.frame();
+    }
+
+    /**
+     * The block input the frame wrote into {@code wrapXb}, quantized as the norm's apply would have
+     * quantized it, so every projection below dispatches as it does after a norm.
+     */
+    private void quantizeFrameInput(TaskGraph layer, String task) {
+        if (dp4a()) {
+            layer.task(
+                    tn(task),
+                    TransformerComputeKernelsQ4_0::quantizeActivationQ8Blocks,
+                    context,
+                    qwen35State.workspace.wrapXb,
+                    qwen35State.workspace.wrapXbQuants,
+                    qwen35State.workspace.wrapXbScales,
+                    qwen35State.workspace.wrapXbSums);
+        }
+    }
 
     public Qwen35FFNLayers(
             Qwen35State state,
@@ -965,20 +988,29 @@ public class Qwen35FFNLayers
         // The apply carries the quantization every Q4_0 projection below reads, in one task,
         // where the capability holds. Without it the apply is the plain elementwise one and
         // nothing is quantized.
-        normalize(
-                layer,
-                "attn_rms_reduce",
-                "attn_rms_finalize",
-                "attn_rms_apply",
-                qwen35State.workspace.temp,
-                require(weights.rms_att_weightLayered, layerIndex, "attn_norm"),
-                dp4a());
+        Qwen35LayerFrame frame = frame();
+        if (frame != null) {
+            frame.appendBlockInput(layer, context, layerIndex, false, this::tn);
+            quantizeFrameInput(layer, "attn_frame_quantize");
+        } else {
+            normalize(
+                    layer,
+                    "attn_rms_reduce",
+                    "attn_rms_finalize",
+                    "attn_rms_apply",
+                    qwen35State.workspace.temp,
+                    require(weights.rms_att_weightLayered, layerIndex, "attn_norm"),
+                    dp4a());
+        }
         normedActivationQuantized = dp4a();
 
         if (config.isRecurrentLayer(layerIndex)) {
             deltaNetBranch(layer, layerIndex);
         } else {
             attentionBranch(layer, layerIndex);
+        }
+        if (frame != null) {
+            frame.appendBlockOutput(layer, context, layerIndex, false, this::tn);
         }
 
         // The feed-forward's input norm is the file's post_attention_norm; there is no ffn_norm.
@@ -990,14 +1022,19 @@ public class Qwen35FFNLayers
         // scratch is the same three arrays: the branch's projections are all behind us in this
         // graph, so the buffers are free, and a second set would cost memory to say the same
         // thing.
-        normalize(
-                layer,
-                "ffn_rms_reduce",
-                "ffn_rms_finalize",
-                "ffn_rms_apply",
-                qwen35State.workspace.tempFFN,
-                require(weights.rms_ffn_weightLayered, layerIndex, "post_attention_norm"),
-                dp4a());
+        if (frame != null) {
+            frame.appendBlockInput(layer, context, layerIndex, true, this::tn);
+            quantizeFrameInput(layer, "ffn_frame_quantize");
+        } else {
+            normalize(
+                    layer,
+                    "ffn_rms_reduce",
+                    "ffn_rms_finalize",
+                    "ffn_rms_apply",
+                    qwen35State.workspace.tempFFN,
+                    require(weights.rms_ffn_weightLayered, layerIndex, "post_attention_norm"),
+                    dp4a());
+        }
         if (dp4a()) {
             normedActivationQuantized = true;
         }
@@ -1007,6 +1044,9 @@ public class Qwen35FFNLayers
         } else {
             denseFeedForward(layer, layerIndex);
         }
+        if (frame != null) {
+            frame.appendBlockOutput(layer, context, layerIndex, true, this::tn);
+        }
 
         if (lastLayerOfGraph(layerIndex)) {
             layer.persistOnDevice(
@@ -1015,6 +1055,9 @@ public class Qwen35FFNLayers
                     valueStore(),
                     qwen35State.workspace.wrapConvState,
                     qwen35State.workspace.wrapDeltaState);
+            if (frame != null) {
+                layer.persistOnDevice(frame.persisted());
+            }
         }
         return layer;
     }
@@ -1243,7 +1286,13 @@ public class Qwen35FFNLayers
     // @formatter:on
     private boolean gatedNormIsWide() {
         int headDim = config.headValueDim();
-        return headDim > 0 && (headDim & (headDim - 1)) == 0;
+        boolean wide = headDim > 0 && (headDim & (headDim - 1)) == 0;
+        if (!wide && frame() != null && frame().logisticDeltaNetGate()) {
+            throw new UnsupportedOperationException(
+                    "the logistic-gated delta-net readout needs a power-of-two value head, not "
+                            + headDim);
+        }
+        return wide;
     }
 
     /** {@code xb = weight ⊙ rms(x)} — the reduction, its finalize where needed, and the apply. */
@@ -1874,7 +1923,18 @@ public class Qwen35FFNLayers
                     recurrent * config.deltaNetStateSize());
         }
 
-        if (gatedNormIsWide()) {
+        if (frame() != null && frame().logisticDeltaNetGate()) {
+            // The same norm, gated by a logistic rather than a SiLU, on the wide grid.
+            layer.task(
+                    tn("ssm_gated_norm"),
+                    Qwen4ExpKernels::gatedNormLogisticWide,
+                    context,
+                    qwen35State.workspace.wrapSsmOut,
+                    qwen35State.workspace.wrapSsmZ,
+                    require(weights.ssmNorm, layerIndex, "ssm_norm").asFloatArray(),
+                    headV,
+                    config.rmsNormEps());
+        } else if (gatedNormIsWide()) {
             // A workgroup per head and a lane per element. Same equation, same gate position,
             // same epsilon; the sum of squares becomes a shared tree, which is why this is not
             // bit-identical to the per-head lane below.
@@ -1957,8 +2017,13 @@ public class Qwen35FFNLayers
      */
     private void transferLayerWeights(TaskGraph layer, int layerIndex) {
         List<Object> tensors = new ArrayList<>();
-        tensors.add(weights.rms_att_weightLayered[layerIndex].asFloatArray());
-        tensors.add(weights.rms_ffn_weightLayered[layerIndex].asFloatArray());
+        if (frame() != null) {
+            // The frame's tensors in place of the block norms, which such a family has none of.
+            tensors.addAll(frame().layerWeights(layerIndex));
+        } else {
+            tensors.add(weights.rms_att_weightLayered[layerIndex].asFloatArray());
+            tensors.add(weights.rms_ffn_weightLayered[layerIndex].asFloatArray());
+        }
         if (feedForward != null) {
             tensors.addAll(feedForward.layerWeights(layerIndex));
         } else {
@@ -2044,6 +2109,10 @@ public class Qwen35FFNLayers
             if (feedForward != null) {
                 layer.transferToDevice(DataTransferMode.FIRST_EXECUTION, feedForward.scratch());
             }
+            if (frame() != null) {
+                layer.transferToDevice(DataTransferMode.EVERY_EXECUTION, frame().perExecution());
+                layer.transferToDevice(DataTransferMode.FIRST_EXECUTION, frame().scratch());
+            }
             // The recurrent state persists across tokens and is updated in place, so it is
             // uploaded once — zeroed — and never read back. Uploading it every execution would
             // overwrite the device's own history with the host's stale copy.
@@ -2089,6 +2158,10 @@ public class Qwen35FFNLayers
             }
             if (feedForward != null) {
                 layer.consumeFromDevice(predecessor, feedForward.scratch());
+            }
+            if (frame() != null) {
+                layer.consumeFromDevice(predecessor, frame().perExecution());
+                layer.consumeFromDevice(predecessor, frame().scratch());
             }
             layer.consumeFromDevice(
                     predecessor,
@@ -2199,6 +2272,12 @@ public class Qwen35FFNLayers
             } else {
                 scheduler.addWorkerGrid(prefix + "attn_rms_apply", rmsApply);
                 scheduler.addWorkerGrid(prefix + "ffn_rms_apply", rmsApply);
+            }
+            if (frame() != null) {
+                frame().addWorkerGrids(scheduler, prefix, layer);
+                WorkerGrid frameQuantize = WorkerGridFactory.genericWorker(config.dim(), 32);
+                scheduler.addWorkerGrid(prefix + "attn_frame_quantize", frameQuantize);
+                scheduler.addWorkerGrid(prefix + "ffn_frame_quantize", frameQuantize);
             }
             if (feedForward != null) {
                 feedForward.addWorkerGrids(scheduler, prefix);

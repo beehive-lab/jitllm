@@ -26,6 +26,7 @@ import org.beehive.jitllm.backend.tornado.kernels.Int8GemmKernels;
 import org.beehive.jitllm.backend.tornado.kernels.NativeProjectionKernels;
 import org.beehive.jitllm.backend.tornado.kernels.Qwen35BatchKernels;
 import org.beehive.jitllm.backend.tornado.kernels.Qwen35MMAKernels;
+import org.beehive.jitllm.backend.tornado.kernels.Qwen4ExpKernels;
 import org.beehive.jitllm.backend.tornado.kernels.TransformerBatchPrefillKernels;
 import org.beehive.jitllm.backend.tornado.kernels.TransformerBatchPrefillSimdgroupKernels;
 import org.beehive.jitllm.backend.tornado.kernels.TransformerComputeKernelsQ4_0;
@@ -145,6 +146,11 @@ public class Qwen35BatchPrefillLayers
 
     /** The feed-forward of a family built on this one, or {@code null} for the dense SwiGLU. */
     private final Qwen35BatchFeedForward feedForward;
+
+    /** What the family puts around each block, or {@code null} for this family's norms. */
+    private Qwen35LayerFrame frame() {
+        return feedForward == null ? null : feedForward.frame();
+    }
 
     /** The layers this prefill builds, {@code [firstLayer, endLayer)}: one pipeline stage's. */
     private final int firstLayer;
@@ -1997,34 +2003,50 @@ public class Qwen35BatchPrefillLayers
         configureTransfers(layer, layerIndex, predecessor);
         transferLayerWeights(layer, layerIndex);
 
-        normalize(
-                layer,
-                layerIndex,
-                "attn_rms_reduce",
-                "attn_rms_apply",
-                state.workspace.attnScaleBatch,
-                require(weights.rms_att_weightLayered, layerIndex, "attn_norm"),
-                normedNeedsQuantizing(layerIndex, false));
+        Qwen35LayerFrame frame = frame();
+        if (frame != null) {
+            frame.appendBlockInput(layer, context, layerIndex, false, name -> name);
+            prepareNormed(
+                    layer, layerIndex, "attn_rms_apply", normedNeedsQuantizing(layerIndex, false));
+        } else {
+            normalize(
+                    layer,
+                    layerIndex,
+                    "attn_rms_reduce",
+                    "attn_rms_apply",
+                    state.workspace.attnScaleBatch,
+                    require(weights.rms_att_weightLayered, layerIndex, "attn_norm"),
+                    normedNeedsQuantizing(layerIndex, false));
+        }
 
         if (config.isRecurrentLayer(layerIndex)) {
             deltaNetBranch(layer, layerIndex);
         } else {
             attentionBranch(layer, layerIndex);
         }
-
-        normalize(
-                layer,
-                layerIndex,
-                "ffn_rms_reduce",
-                "ffn_rms_apply",
-                state.workspace.ffnScaleBatch,
-                require(weights.rms_ffn_weightLayered, layerIndex, "post_attention_norm"),
-                normedNeedsQuantizing(layerIndex, true));
+        if (frame != null) {
+            frame.appendBlockOutput(layer, context, layerIndex, false, name -> name);
+            frame.appendBlockInput(layer, context, layerIndex, true, name -> name);
+            prepareNormed(
+                    layer, layerIndex, "ffn_rms_apply", normedNeedsQuantizing(layerIndex, true));
+        } else {
+            normalize(
+                    layer,
+                    layerIndex,
+                    "ffn_rms_reduce",
+                    "ffn_rms_apply",
+                    state.workspace.ffnScaleBatch,
+                    require(weights.rms_ffn_weightLayered, layerIndex, "post_attention_norm"),
+                    normedNeedsQuantizing(layerIndex, true));
+        }
 
         if (feedForward != null) {
             feedForward.appendTasks(layer, context, layerIndex);
         } else {
             denseFeedForward(layer, layerIndex);
+        }
+        if (frame != null) {
+            frame.appendBlockOutput(layer, context, layerIndex, true, name -> name);
         }
 
         layer.persistOnDevice(
@@ -2034,6 +2056,9 @@ public class Qwen35BatchPrefillLayers
                 state.workspace.wrapBlockTable,
                 state.workspace.wrapConvState,
                 state.workspace.wrapDeltaState);
+        if (frame != null) {
+            layer.persistOnDevice(frame.persisted());
+        }
         return layer;
     }
 
@@ -2235,6 +2260,14 @@ public class Qwen35BatchPrefillLayers
                 weight.asFloatArray(),
                 scaleBatch,
                 config.dim());
+        prepareNormed(layer, layerIndex, apply, quantize);
+    }
+
+    /**
+     * What every projection reading the normed chunk needs besides its FP32 form: its FP16 copy for
+     * the tensor cores and, when {@code quantize}, its int8 blocks.
+     */
+    private void prepareNormed(TaskGraph layer, int layerIndex, String apply, boolean quantize) {
         if (TENSOR_CORES && TensorCoreSupport.isTensorCoreCapableBackend()) {
             if (fakeQuantizeForTests) {
                 layer.task(
@@ -2794,11 +2827,19 @@ public class Qwen35BatchPrefillLayers
                 recurrent * config.deltaNetStateSize(),
                 state.workspace.batchStartPosHolder);
 
+        boolean logisticGate = frame() != null && frame().logisticDeltaNetGate();
+        if (logisticGate && !groupNormEligible(headV)) {
+            throw new UnsupportedOperationException(
+                    "the logistic-gated delta-net readout needs the grouped norm's head width, not "
+                            + headV);
+        }
         layer.task(
                 "ssm_gated_norm",
-                groupNormEligible(headV)
-                        ? Qwen35BatchKernels::gatedNormPerHeadBatchGroup
-                        : Qwen35BatchKernels::gatedNormPerHeadBatch,
+                logisticGate
+                        ? Qwen4ExpKernels::gatedNormLogisticBatch
+                        : groupNormEligible(headV)
+                                ? Qwen35BatchKernels::gatedNormPerHeadBatchGroup
+                                : Qwen35BatchKernels::gatedNormPerHeadBatch,
                 context,
                 state.workspace.wrapSsmOutBatch,
                 state.workspace.wrapSsmZBatch,
@@ -2884,8 +2925,12 @@ public class Qwen35BatchPrefillLayers
 
     private void transferLayerWeights(TaskGraph layer, int layerIndex) {
         List<Object> tensors = new ArrayList<>();
-        tensors.add(weights.rms_att_weightLayered[layerIndex].asFloatArray());
-        tensors.add(weights.rms_ffn_weightLayered[layerIndex].asFloatArray());
+        if (frame() != null) {
+            tensors.addAll(frame().layerWeights(layerIndex));
+        } else {
+            tensors.add(weights.rms_att_weightLayered[layerIndex].asFloatArray());
+            tensors.add(weights.rms_ffn_weightLayered[layerIndex].asFloatArray());
+        }
         if (feedForward != null) {
             tensors.addAll(feedForward.layerWeights(layerIndex));
         } else {
@@ -2949,6 +2994,10 @@ public class Qwen35BatchPrefillLayers
             }
             if (feedForward != null) {
                 layer.transferToDevice(DataTransferMode.FIRST_EXECUTION, feedForward.scratch());
+            }
+            if (frame() != null) {
+                layer.transferToDevice(DataTransferMode.EVERY_EXECUTION, frame().perExecution());
+                layer.transferToDevice(DataTransferMode.FIRST_EXECUTION, frame().scratch());
             }
             layer.transferToDevice(
                     DataTransferMode.EVERY_EXECUTION, state.workspace.batchStartPosHolder);
@@ -3034,6 +3083,10 @@ public class Qwen35BatchPrefillLayers
             layer.consumeFromDevice(predecessor, state.workspace.wrapBlockTable);
             if (feedForward != null) {
                 layer.consumeFromDevice(predecessor, feedForward.scratch());
+            }
+            if (frame() != null) {
+                layer.consumeFromDevice(predecessor, frame().perExecution());
+                layer.consumeFromDevice(predecessor, frame().scratch());
             }
             if (state.workspace.wrapQ8ActBatch != null) {
                 layer.consumeFromDevice(
@@ -3264,6 +3317,9 @@ public class Qwen35BatchPrefillLayers
             scheduler.addWorkerGrid(prefix + "ffn_rms_apply", rmsApply);
             if (feedForward != null) {
                 feedForward.addWorkerGrids(scheduler, prefix);
+            }
+            if (frame() != null) {
+                frame().addWorkerGrids(scheduler, prefix, layer);
             }
             if (TENSOR_CORES && TensorCoreSupport.isTensorCoreCapableBackend()) {
                 scheduler.addWorkerGrid(prefix + "attn_rms_apply_fp16", fp16Convert);

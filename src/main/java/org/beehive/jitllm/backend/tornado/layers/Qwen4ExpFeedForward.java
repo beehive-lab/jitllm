@@ -1,0 +1,393 @@
+/*
+ * Copyright (c) 2024-2026, APT Group, Department of Computer Science,
+ * The University of Manchester.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ */
+package org.beehive.jitllm.backend.tornado.layers;
+
+import java.util.List;
+import java.util.function.UnaryOperator;
+import org.beehive.jitllm.backend.tornado.kernels.Lfm2Kernels;
+import org.beehive.jitllm.backend.tornado.kernels.Qwen35MoeKernels;
+import org.beehive.jitllm.backend.tornado.kernels.Qwen4ExpKernels;
+import org.beehive.jitllm.backend.tornado.scheduling.WorkerGridFactory;
+import org.beehive.jitllm.backend.tornado.tensor.TornadoTensor;
+import org.beehive.jitllm.backend.tornado.workspace.TornadoWorkspace;
+import org.beehive.jitllm.inference.weights.Qwen35ExpertWeights;
+import org.beehive.jitllm.model.qwen35moe.Qwen35Experts;
+import uk.ac.manchester.tornado.api.GridScheduler;
+import uk.ac.manchester.tornado.api.KernelContext;
+import uk.ac.manchester.tornado.api.TaskGraph;
+import uk.ac.manchester.tornado.api.WorkerGrid;
+import uk.ac.manchester.tornado.api.types.arrays.ByteArray;
+import uk.ac.manchester.tornado.api.types.arrays.FloatArray;
+import uk.ac.manchester.tornado.api.types.arrays.IntArray;
+
+// @formatter:off
+/**
+ * The {@code qwen4exp} single-token feed-forward: {@code qwen35moe}'s routing, with the routed and
+ * shared experts each read in its own representation (IQ4_XS and K-quant experts, a Q8_0 shared
+ * expert), and the {@link Qwen4ExpFrame} around the block.
+ *
+ * <p>From {@code wrapXb}: the router and the shared expert's gate, the top-k, the selected experts'
+ * gate/up with SwiGLU into {@code wrapMoeHidden}, the shared expert's into its own buffer, and both
+ * down projections weighted into {@code wrapX}. A workgroup per output row throughout.
+ */
+// @formatter:on
+public final class Qwen4ExpFeedForward implements Qwen35FeedForward {
+
+    private static final int LOCAL = Qwen4ExpTasks.LOCAL;
+
+    private final TornadoWorkspace ws;
+    private final Qwen35Experts experts;
+    private final Qwen35ExpertWeights<TornadoTensor> tensors;
+    private final int dim;
+    private final Qwen4ExpFrame frame;
+
+    public Qwen4ExpFeedForward(
+            TornadoWorkspace ws,
+            Qwen35Experts experts,
+            Qwen35ExpertWeights<TornadoTensor> tensors,
+            int dim,
+            Qwen4ExpFrame frame) {
+        this.ws = ws;
+        this.experts = experts;
+        this.tensors = tensors;
+        this.dim = dim;
+        this.frame = frame;
+    }
+
+    @Override
+    public Qwen35LayerFrame frame() {
+        return frame;
+    }
+
+    @Override
+    public void appendTasks(
+            TaskGraph layer, KernelContext context, int layerIndex, UnaryOperator<String> tn) {
+        int hidden = experts.hiddenDim();
+        int shared = experts.sharedHiddenDim();
+        int used = experts.used();
+        layer.task(
+                tn.apply("moe_router"),
+                Qwen35MoeKernels::routerAndSharedGate,
+                context,
+                ws.wrapXb,
+                tensors.router()[layerIndex].asFloatArray(),
+                tensors.sharedGateInput()[layerIndex].asFloatArray(),
+                ws.wrapRouterLogits,
+                ws.wrapSharedGate,
+                dim,
+                experts.count());
+        layer.task(
+                tn.apply("moe_topk"),
+                Qwen35MoeKernels::routerTopK,
+                context,
+                ws.wrapRouterLogits,
+                ws.wrapSelectedExperts,
+                ws.wrapRoutingWeights,
+                experts.count(),
+                experts.used());
+
+        TornadoTensor gate = tensors.gateExperts()[layerIndex];
+        TornadoTensor up = tensors.upExperts()[layerIndex];
+        requireSameType(layerIndex, "routed gate/up", gate, up);
+        gateUp(
+                layer,
+                tn.apply("moe_gate_up"),
+                layerIndex,
+                context,
+                ws.wrapMoeHidden,
+                gate,
+                up,
+                ws.wrapSelectedExperts,
+                hidden,
+                used);
+
+        // The shared expert as a routed one: expert 0 of a one-expert stack, always selected.
+        TornadoTensor sharedGate = tensors.sharedGate()[layerIndex];
+        TornadoTensor sharedUp = tensors.sharedUp()[layerIndex];
+        requireSameType(layerIndex, "shared gate/up", sharedGate, sharedUp);
+        gateUp(
+                layer,
+                tn.apply("moe_shared_gate_up"),
+                layerIndex,
+                context,
+                ws.wrapQwen4SharedHidden,
+                sharedGate,
+                sharedUp,
+                ws.wrapQwen4SharedSlot,
+                shared,
+                1);
+
+        down(
+                layer,
+                tn.apply("moe_down"),
+                layerIndex,
+                context,
+                ws.wrapMoeHidden,
+                tensors.downExperts()[layerIndex],
+                ws.wrapSelectedExperts,
+                ws.wrapRoutingWeights,
+                hidden,
+                used);
+        // Weighted by sigmoid(gate . x), which the router task wrote.
+        down(
+                layer,
+                tn.apply("moe_shared_down"),
+                layerIndex,
+                context,
+                ws.wrapQwen4SharedHidden,
+                tensors.sharedDown()[layerIndex],
+                ws.wrapQwen4SharedSlot,
+                ws.wrapSharedGate,
+                shared,
+                1);
+    }
+
+    /** {@code hb[s·H + r] = silu(gate_e[r] . xb) · (up_e[r] . xb)}, {@code e = selected[s]}. */
+    private void gateUp(
+            TaskGraph layer,
+            String name,
+            int layerIndex,
+            KernelContext c,
+            FloatArray hb,
+            TornadoTensor gate,
+            TornadoTensor up,
+            IntArray selected,
+            int hidden,
+            int slots) {
+        FloatArray x = ws.wrapXb;
+        ByteArray g = gate.asByteArray();
+        ByteArray u = up.asByteArray();
+        switch (gate.dataType()) {
+            case IQ4_XS ->
+                    layer.task(
+                            name,
+                            Qwen4ExpKernels::expertGateUpSiLUIQ4_XS,
+                            c,
+                            x,
+                            hb,
+                            g,
+                            u,
+                            selected,
+                            dim,
+                            hidden,
+                            slots,
+                            LOCAL);
+            case Q4_K ->
+                    layer.task(
+                            name,
+                            Lfm2Kernels::expertGateUpSiLUQ4_K,
+                            c,
+                            x,
+                            hb,
+                            g,
+                            u,
+                            selected,
+                            dim,
+                            hidden,
+                            slots,
+                            LOCAL);
+            case Q5_K ->
+                    layer.task(
+                            name,
+                            Lfm2Kernels::expertGateUpSiLUQ5_K,
+                            c,
+                            x,
+                            hb,
+                            g,
+                            u,
+                            selected,
+                            dim,
+                            hidden,
+                            slots,
+                            LOCAL);
+            case Q6_K ->
+                    layer.task(
+                            name,
+                            Lfm2Kernels::expertGateUpSiLUQ6_K,
+                            c,
+                            x,
+                            hb,
+                            g,
+                            u,
+                            selected,
+                            dim,
+                            hidden,
+                            slots,
+                            LOCAL);
+            case Q8_0 ->
+                    layer.task(
+                            name,
+                            Lfm2Kernels::expertGateUpSiLUQ8_0,
+                            c,
+                            x,
+                            hb,
+                            g,
+                            u,
+                            selected,
+                            dim,
+                            hidden,
+                            slots,
+                            LOCAL);
+            default -> throw unsupported(layerIndex, name, gate.dataType().toString());
+        }
+    }
+
+    /** {@code x[r] += Σ_s weights[s] · (down_e[r] . hb[s·H ..])}, {@code e = selected[s]}. */
+    private void down(
+            TaskGraph layer,
+            String name,
+            int layerIndex,
+            KernelContext c,
+            FloatArray hb,
+            TornadoTensor down,
+            IntArray selected,
+            FloatArray weights,
+            int hidden,
+            int slots) {
+        FloatArray x = ws.wrapX;
+        ByteArray d = down.asByteArray();
+        switch (down.dataType()) {
+            case IQ4_XS ->
+                    layer.task(
+                            name,
+                            Qwen4ExpKernels::expertDownResidualIQ4_XS,
+                            c,
+                            hb,
+                            x,
+                            d,
+                            selected,
+                            weights,
+                            dim,
+                            hidden,
+                            slots,
+                            LOCAL);
+            case Q4_K ->
+                    layer.task(
+                            name,
+                            Lfm2Kernels::expertDownResidualQ4_K,
+                            c,
+                            hb,
+                            x,
+                            d,
+                            selected,
+                            weights,
+                            dim,
+                            hidden,
+                            slots,
+                            LOCAL);
+            case Q5_K ->
+                    layer.task(
+                            name,
+                            Lfm2Kernels::expertDownResidualQ5_K,
+                            c,
+                            hb,
+                            x,
+                            d,
+                            selected,
+                            weights,
+                            dim,
+                            hidden,
+                            slots,
+                            LOCAL);
+            case Q6_K ->
+                    layer.task(
+                            name,
+                            Lfm2Kernels::expertDownResidualQ6_K,
+                            c,
+                            hb,
+                            x,
+                            d,
+                            selected,
+                            weights,
+                            dim,
+                            hidden,
+                            slots,
+                            LOCAL);
+            case Q8_0 ->
+                    layer.task(
+                            name,
+                            Lfm2Kernels::expertDownResidualQ8_0,
+                            c,
+                            hb,
+                            x,
+                            d,
+                            selected,
+                            weights,
+                            dim,
+                            hidden,
+                            slots,
+                            LOCAL);
+            default -> throw unsupported(layerIndex, name, down.dataType().toString());
+        }
+    }
+
+    private static void requireSameType(int layer, String what, TornadoTensor a, TornadoTensor b) {
+        if (a.dataType() != b.dataType()) {
+            throw unsupported(layer, what, a.dataType() + "/" + b.dataType());
+        }
+    }
+
+    private static UnsupportedOperationException unsupported(int layer, String what, String type) {
+        return new UnsupportedOperationException(
+                "qwen4exp layer " + layer + " " + what + " has no device kernel for " + type);
+    }
+
+    @Override
+    public List<Object> layerWeights(int layerIndex) {
+        return List.of(
+                tensors.router()[layerIndex],
+                tensors.sharedGateInput()[layerIndex],
+                tensors.gateExperts()[layerIndex],
+                tensors.upExperts()[layerIndex],
+                tensors.downExperts()[layerIndex],
+                tensors.sharedGate()[layerIndex],
+                tensors.sharedUp()[layerIndex],
+                tensors.sharedDown()[layerIndex]);
+    }
+
+    @Override
+    public Object[] scratch() {
+        return new Object[] {
+            ws.wrapRouterLogits,
+            ws.wrapSelectedExperts,
+            ws.wrapRoutingWeights,
+            ws.wrapSharedGate,
+            ws.wrapMoeHidden,
+            ws.wrapQwen4SharedHidden,
+            ws.wrapQwen4SharedSlot
+        };
+    }
+
+    @Override
+    public void addWorkerGrids(GridScheduler scheduler, String prefix) {
+        scheduler.addWorkerGrid(prefix + "moe_router", warpWorker(experts.count() + 1));
+        scheduler.addWorkerGrid(prefix + "moe_topk", WorkerGridFactory.genericWorker(32, 32));
+        scheduler.addWorkerGrid(
+                prefix + "moe_gate_up", Qwen4ExpTasks.groups(experts.used() * experts.hiddenDim()));
+        scheduler.addWorkerGrid(
+                prefix + "moe_shared_gate_up", Qwen4ExpTasks.groups(experts.sharedHiddenDim()));
+        scheduler.addWorkerGrid(prefix + "moe_down", Qwen4ExpTasks.groups(dim));
+        scheduler.addWorkerGrid(prefix + "moe_shared_down", Qwen4ExpTasks.groups(dim));
+    }
+
+    private static WorkerGrid warpWorker(int warps) {
+        int lanes = warps * 32;
+        int local = Qwen35MoeKernels.LOCAL;
+        return WorkerGridFactory.genericWorker((lanes + local - 1) / local * local, local);
+    }
+}

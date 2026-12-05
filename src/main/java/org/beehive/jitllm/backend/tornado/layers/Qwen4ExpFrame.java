@@ -1,0 +1,464 @@
+/*
+ * Copyright (c) 2024-2026, APT Group, Department of Computer Science,
+ * The University of Manchester.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ */
+package org.beehive.jitllm.backend.tornado.layers;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.function.UnaryOperator;
+import org.beehive.jitllm.backend.tornado.kernels.Qwen4ExpKernels;
+import org.beehive.jitllm.backend.tornado.tensor.TornadoTensor;
+import org.beehive.jitllm.backend.tornado.workspace.TornadoWorkspace;
+import org.beehive.jitllm.inference.weights.tornado.Qwen4ExpTornadoWeights;
+import org.beehive.jitllm.inference.weights.tornado.Qwen4ExpTornadoWeights.HyperConnection;
+import org.beehive.jitllm.model.qwen35.Qwen35Configuration;
+import org.beehive.jitllm.model.qwen4exp.Qwen4ExpHyperparameters;
+import uk.ac.manchester.tornado.api.GridScheduler;
+import uk.ac.manchester.tornado.api.KernelContext;
+import uk.ac.manchester.tornado.api.TaskGraph;
+import uk.ac.manchester.tornado.api.types.arrays.FloatArray;
+import uk.ac.manchester.tornado.api.types.arrays.IntArray;
+
+// @formatter:off
+/**
+ * The {@code qwen4exp} frame around each {@code qwen35} block: the hyper-connection mixer in place
+ * of the pre-norm, the hyper-connection combine in place of the residual add, and the PLE module
+ * before its layer's mixer. One token, or a chunk of rows ({@link #batch}).
+ *
+ * <p>Layer 0's mixer input starts the wide residual as {@code hc} copies of the embedding the
+ * activation graph left in {@code wrapX}. Every block input then collapses the residual into the
+ * block's input and zeroes {@code wrapX}; the block folds its output into {@code wrapX}; the block
+ * output adds it into each stream with that stream's injection weight. Mirrors {@code
+ * Qwen4ExpForward.hcMix}, {@code hcCombine} and {@code ple}.
+ */
+// @formatter:on
+public final class Qwen4ExpFrame implements Qwen35LayerFrame {
+
+    private final Qwen4ExpTornadoWeights weights;
+    private final Qwen4ExpHyperparameters hp;
+    private final int dim;
+    private final float eps;
+    private final boolean batch;
+
+    /** Padded rows: the plan's chunk width, or one. */
+    private final int rows;
+
+    private final IntArray info;
+    private final FloatArray x;
+    private final FloatArray blockInput;
+    private final FloatArray residual;
+    private final FloatArray normed;
+    private final FloatArray low;
+    private final FloatArray gate;
+    private final FloatArray inject;
+    private final FloatArray pleEmbedding;
+    private final FloatArray pleKey;
+    private final FloatArray pleValue;
+    private final FloatArray pleQuery;
+    private final FloatArray pleGated;
+    private final FloatArray pleNormalized;
+    private final FloatArray pleHistory;
+
+    /** The single-token frame. */
+    public static Qwen4ExpFrame token(
+            TornadoWorkspace ws,
+            Qwen4ExpTornadoWeights weights,
+            Qwen35Configuration config,
+            Qwen4ExpHyperparameters hp) {
+        return new Qwen4ExpFrame(
+                weights,
+                config,
+                hp,
+                false,
+                1,
+                ws.wrapQwen4TokenInfo,
+                ws.wrapX,
+                ws.wrapXb,
+                ws.wrapHcResidual,
+                ws.wrapHcNormed,
+                ws.wrapHcLow,
+                ws.wrapHcGate,
+                ws.wrapHcInject,
+                ws.wrapPleEmbedding,
+                ws.wrapPleKey,
+                ws.wrapPleValue,
+                ws.wrapPleQuery,
+                ws.wrapPleGated,
+                ws.wrapPleNormalized,
+                ws.wrapPleHistory);
+    }
+
+    /** The frame of a chunk {@code rows} wide. */
+    public static Qwen4ExpFrame chunk(
+            TornadoWorkspace ws,
+            Qwen4ExpTornadoWeights weights,
+            Qwen35Configuration config,
+            Qwen4ExpHyperparameters hp,
+            int rows) {
+        return new Qwen4ExpFrame(
+                weights,
+                config,
+                hp,
+                true,
+                rows,
+                ws.batchStartPosHolder,
+                ws.wrapXBatch,
+                ws.wrapNormedBatch,
+                ws.wrapHcResidualBatch,
+                ws.wrapHcNormedBatch,
+                ws.wrapHcLowBatch,
+                ws.wrapHcGateBatch,
+                ws.wrapHcInjectBatch,
+                ws.wrapPleEmbeddingBatch,
+                ws.wrapPleKeyBatch,
+                ws.wrapPleValueBatch,
+                ws.wrapPleQueryBatch,
+                ws.wrapPleGatedBatch,
+                ws.wrapPleNormalizedBatch,
+                ws.wrapPleHistory);
+    }
+
+    private Qwen4ExpFrame(
+            Qwen4ExpTornadoWeights weights,
+            Qwen35Configuration config,
+            Qwen4ExpHyperparameters hp,
+            boolean batch,
+            int rows,
+            IntArray info,
+            FloatArray x,
+            FloatArray blockInput,
+            FloatArray residual,
+            FloatArray normed,
+            FloatArray low,
+            FloatArray gate,
+            FloatArray inject,
+            FloatArray pleEmbedding,
+            FloatArray pleKey,
+            FloatArray pleValue,
+            FloatArray pleQuery,
+            FloatArray pleGated,
+            FloatArray pleNormalized,
+            FloatArray pleHistory) {
+        if (residual == null || (batch && blockInput == null)) {
+            throw new IllegalStateException("qwen4exp device scratch was not allocated");
+        }
+        this.weights = weights;
+        this.hp = hp;
+        this.dim = config.dim();
+        this.eps = config.rmsNormEps();
+        this.batch = batch;
+        this.rows = rows;
+        this.info = info;
+        this.x = x;
+        this.blockInput = blockInput;
+        this.residual = residual;
+        this.normed = normed;
+        this.low = low;
+        this.gate = gate;
+        this.inject = inject;
+        this.pleEmbedding = pleEmbedding;
+        this.pleKey = pleKey;
+        this.pleValue = pleValue;
+        this.pleQuery = pleQuery;
+        this.pleGated = pleGated;
+        this.pleNormalized = pleNormalized;
+        this.pleHistory = pleHistory;
+    }
+
+    private int hc() {
+        return hp.hcCount();
+    }
+
+    private int hcDim() {
+        return hp.hcDim(dim);
+    }
+
+    private boolean pleAt(int layerIndex) {
+        return weights.ple != null && layerIndex == hp.pleLayer();
+    }
+
+    private void project(
+            TaskGraph graph,
+            String name,
+            KernelContext context,
+            TornadoTensor w,
+            FloatArray in,
+            FloatArray out,
+            int n,
+            int d) {
+        if (batch) {
+            Qwen4ExpTasks.matVecBatch(graph, name, context, w, in, out, n, d, info);
+        } else {
+            Qwen4ExpTasks.matVec(graph, name, context, w, in, out, n, d);
+        }
+    }
+
+    private void groupedNorm(
+            TaskGraph graph,
+            String name,
+            KernelContext context,
+            FloatArray in,
+            TornadoTensor gamma,
+            FloatArray out) {
+        graph.task(
+                name,
+                Qwen4ExpKernels::groupedRmsNorm,
+                context,
+                in,
+                gamma.asFloatArray(),
+                out,
+                dim,
+                hc(),
+                eps,
+                info,
+                Qwen4ExpTasks.LOCAL);
+    }
+
+    @Override
+    public void appendBlockInput(
+            TaskGraph layer,
+            KernelContext context,
+            int layerIndex,
+            boolean feedForward,
+            UnaryOperator<String> tn) {
+        if (!feedForward && layerIndex == 0) {
+            if (batch) {
+                layer.task(
+                        tn.apply("hc_init"),
+                        Qwen4ExpKernels::hcInitBatch,
+                        context,
+                        x,
+                        residual,
+                        dim,
+                        hc(),
+                        info);
+            } else {
+                layer.task(
+                        tn.apply("hc_init"),
+                        Qwen4ExpKernels::hcInit,
+                        context,
+                        x,
+                        residual,
+                        dim,
+                        hcDim());
+            }
+        }
+        if (!feedForward && pleAt(layerIndex)) {
+            appendPle(layer, context, tn);
+        }
+
+        HyperConnection w = feedForward ? weights.hcFfn[layerIndex] : weights.hcAttn[layerIndex];
+        String p = feedForward ? "ffn_hc_" : "attn_hc_";
+        groupedNorm(layer, tn.apply(p + "norm"), context, residual, w.norm(), normed);
+        project(
+                layer,
+                tn.apply(p + "down"),
+                context,
+                w.down(),
+                normed,
+                low,
+                hcDim(),
+                hp.hcLowRank());
+        layer.task(
+                tn.apply(p + "act"),
+                Qwen4ExpKernels::lowActivate,
+                context,
+                low,
+                hp.hcLowRank(),
+                1f / hc(),
+                info);
+        project(layer, tn.apply(p + "up"), context, w.up(), low, gate, hp.hcLowRank(), hcDim());
+        layer.task(
+                tn.apply(p + "collapse"),
+                Qwen4ExpKernels::collapse,
+                context,
+                normed,
+                gate,
+                blockInput,
+                x,
+                dim,
+                hc(),
+                info);
+        project(layer, tn.apply(p + "inject"), context, w.inject(), normed, inject, hcDim(), hc());
+    }
+
+    private void appendPle(TaskGraph layer, KernelContext context, UnaryOperator<String> tn) {
+        Qwen4ExpTornadoWeights.Ple ple = weights.ple;
+        int embDim = hp.pleEmbeddingDim();
+        project(
+                layer,
+                tn.apply("ple_key"),
+                context,
+                ple.key(),
+                pleEmbedding,
+                pleKey,
+                embDim,
+                hcDim());
+        project(
+                layer,
+                tn.apply("ple_value"),
+                context,
+                ple.value(),
+                pleEmbedding,
+                pleValue,
+                embDim,
+                dim);
+        groupedNorm(layer, tn.apply("ple_norm_key"), context, pleKey, ple.normKey(), pleKey);
+        groupedNorm(
+                layer, tn.apply("ple_norm_query"), context, residual, ple.normQuery(), pleQuery);
+        layer.task(
+                tn.apply("ple_gate"),
+                Qwen4ExpKernels::pleGate,
+                context,
+                pleKey,
+                pleQuery,
+                pleValue,
+                pleGated,
+                dim,
+                hc(),
+                (float) (1.0 / Math.sqrt(dim)),
+                info,
+                Qwen4ExpTasks.LOCAL);
+        groupedNorm(
+                layer, tn.apply("ple_norm_conv"), context, pleGated, ple.normConv(), pleNormalized);
+        layer.task(
+                tn.apply("ple_conv"),
+                Qwen4ExpKernels::pleConvResidual,
+                context,
+                residual,
+                pleGated,
+                pleNormalized,
+                pleHistory,
+                ple.conv1d().asFloatArray(),
+                hcDim(),
+                hp.pleConvKernel(),
+                hp.pleNgramSize(),
+                hp.pleConvHistory(),
+                info);
+    }
+
+    @Override
+    public void appendBlockOutput(
+            TaskGraph layer,
+            KernelContext context,
+            int layerIndex,
+            boolean feedForward,
+            UnaryOperator<String> tn) {
+        layer.task(
+                tn.apply(feedForward ? "ffn_hc_combine" : "attn_hc_combine"),
+                Qwen4ExpKernels::combine,
+                context,
+                residual,
+                x,
+                inject,
+                dim,
+                hc(),
+                info);
+    }
+
+    @Override
+    public List<Object> layerWeights(int layerIndex) {
+        List<Object> tensors = new ArrayList<>();
+        for (HyperConnection w :
+                new HyperConnection[] {weights.hcAttn[layerIndex], weights.hcFfn[layerIndex]}) {
+            tensors.add(w.norm().asFloatArray());
+            tensors.add(w.down());
+            tensors.add(w.up());
+            tensors.add(w.inject());
+        }
+        if (pleAt(layerIndex)) {
+            Qwen4ExpTornadoWeights.Ple ple = weights.ple;
+            tensors.add(ple.key());
+            tensors.add(ple.value());
+            tensors.add(ple.normKey().asFloatArray());
+            tensors.add(ple.normQuery().asFloatArray());
+            tensors.add(ple.normConv().asFloatArray());
+            tensors.add(ple.conv1d().asFloatArray());
+        }
+        return tensors;
+    }
+
+    @Override
+    public Object[] scratch() {
+        return new Object[] {
+            residual,
+            normed,
+            low,
+            gate,
+            inject,
+            pleKey,
+            pleValue,
+            pleQuery,
+            pleGated,
+            pleNormalized,
+            pleHistory
+        };
+    }
+
+    @Override
+    public Object[] perExecution() {
+        // The chunk's position and width already travel in batchStartPosHolder.
+        return batch ? new Object[] {pleEmbedding} : new Object[] {pleEmbedding, info};
+    }
+
+    @Override
+    public Object[] recurrent() {
+        return new Object[] {pleHistory};
+    }
+
+    @Override
+    public Object[] persisted() {
+        return new Object[] {residual, pleHistory};
+    }
+
+    @Override
+    public boolean logisticDeltaNetGate() {
+        return true;
+    }
+
+    @Override
+    public void addWorkerGrids(GridScheduler scheduler, String prefix, int layerIndex) {
+        int hc = hc();
+        int lowRank = hp.hcLowRank();
+        if (layerIndex == 0) {
+            scheduler.addWorkerGrid(prefix + "hc_init", Qwen4ExpTasks.elementwise(rows * hcDim()));
+        }
+        for (String p : new String[] {"attn_hc_", "ffn_hc_"}) {
+            scheduler.addWorkerGrid(prefix + p + "norm", Qwen4ExpTasks.groups(rows * hc));
+            scheduler.addWorkerGrid(prefix + p + "down", projection(lowRank));
+            scheduler.addWorkerGrid(prefix + p + "act", Qwen4ExpTasks.elementwise(rows * lowRank));
+            scheduler.addWorkerGrid(prefix + p + "up", projection(hcDim()));
+            scheduler.addWorkerGrid(prefix + p + "collapse", Qwen4ExpTasks.elementwise(rows * dim));
+            scheduler.addWorkerGrid(prefix + p + "inject", projection(hc));
+            scheduler.addWorkerGrid(
+                    prefix + p + "combine", Qwen4ExpTasks.elementwise(rows * hcDim()));
+        }
+        if (pleAt(layerIndex)) {
+            scheduler.addWorkerGrid(prefix + "ple_key", projection(hcDim()));
+            scheduler.addWorkerGrid(prefix + "ple_value", projection(dim));
+            scheduler.addWorkerGrid(prefix + "ple_norm_key", Qwen4ExpTasks.groups(rows * hc));
+            scheduler.addWorkerGrid(prefix + "ple_norm_query", Qwen4ExpTasks.groups(rows * hc));
+            scheduler.addWorkerGrid(prefix + "ple_gate", Qwen4ExpTasks.groups(rows * hc));
+            scheduler.addWorkerGrid(prefix + "ple_norm_conv", Qwen4ExpTasks.groups(rows * hc));
+            scheduler.addWorkerGrid(prefix + "ple_conv", Qwen4ExpTasks.elementwise(hcDim()));
+        }
+    }
+
+    private uk.ac.manchester.tornado.api.WorkerGrid projection(int d) {
+        return batch ? Qwen4ExpTasks.batchRows(d, rows) : Qwen4ExpTasks.groups(d);
+    }
+}
