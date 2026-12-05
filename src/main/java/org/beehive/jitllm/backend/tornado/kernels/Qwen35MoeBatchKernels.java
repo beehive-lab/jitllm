@@ -1516,22 +1516,6 @@ public final class Qwen35MoeBatchKernels {
     }
 
     /**
-     * Quants {@code 2 kRow} and {@code 2 kRow + 1} of 32-block {@code blk} of the IQ4_XS row at
-     * byte {@code rowOffset}, as their signed {@code kvalues_iq4nl} entries in two int8 lanes of a
-     * 16-bit half-word. A 32-block's low nibbles are its first sixteen values, its high nibbles the
-     * rest.
-     */
-    private static int pairIQ4_XS(ByteArray w, int rowOffset, int blk, int kRow) {
-        int superOffset = rowOffset + (blk >> 3) * 136;
-        int first = kRow << 1;
-        int h = halfBits(w, superOffset + 8 + (blk & 7) * 16 + (first & 15));
-        int shift = (first >> 4) << 2;
-        int v0 = TransformerComputeKernelsIQ4_XS.kvalue((h >> shift) & 0xF);
-        int v1 = TransformerComputeKernelsIQ4_XS.kvalue((h >> (8 + shift)) & 0xF);
-        return (v0 & 0xFF) | ((v1 & 0xFF) << 8);
-    }
-
-    /**
      * The scale {@code d * (ls - 32)} of 32-block {@code blk} of the IQ4_XS row at {@code
      * rowOffset}.
      */
@@ -1540,27 +1524,49 @@ public final class Qwen35MoeBatchKernels {
         return TransformerComputeKernelsIQ4_XS.groupScale(w, superOffset, blk & 7);
     }
 
-    /** {@link #stageBQ4_K} for IQ4_XS weights. */
+    /**
+     * Entry {@code b} of the byte-pair table {@link #stageBIQ4_XS} decodes through: byte {@code
+     * b}'s low nibble's {@code kvalues_iq4nl} entry in bits 0..7, its high nibble's in bits 16..23.
+     */
+    private static int iq4XsBytePair(int b) {
+        return (TransformerComputeKernelsIQ4_XS.kvalue(b & 0xF) & 0xFF)
+                | ((TransformerComputeKernelsIQ4_XS.kvalue((b >> 4) & 0xF) & 0xFF) << 16);
+    }
+
+    // @formatter:off
+    /**
+     * {@link #stageBQ4_K} for IQ4_XS weights, through the 256-entry byte-pair table {@code kv}
+     * ({@link #iq4XsBytePair}): a lane loads the two quant bytes of k-pair {@code kLow} of a column
+     * once and writes both the low-nibble word (k-pair {@code kLow}) and the high-nibble word
+     * ({@code kLow + 8}), the layout {@code pairIQ4_XS} wrote one word at a time.
+     */
+    // @formatter:on
     private static void stageBIQ4_XS(
             int[] bTile,
             float[] sW,
+            int[] kv,
             ByteArray w,
             int firstRow,
             int rowBytes,
             int round,
             int buf,
             int tid) {
-        int kRow = tid & 15;
-        int colPair = (tid >> 4) & 15;
-        int slot = ((colPair >> 2) << 6) + (kRow << 2) + (colPair & 3);
+        int kLow = tid & 7;
+        int colPair = (tid >> 3) & 15;
+        int half = tid >> 7;
+        int blk = round * 2 + half;
         int row = firstRow + (colPair << 1);
-        int dst = buf * 2 * B_WORDS + slot;
-        for (int s = 0; s < 8; s++) {
-            int blk = round * 2 + (s >> 2);
-            int rowOffset = (row + (s & 3) * 32) * rowBytes;
-            bTile[dst + (s >> 2) * B_WORDS + (s & 3) * 256] =
-                    pairIQ4_XS(w, rowOffset, blk, kRow)
-                            | (pairIQ4_XS(w, rowOffset + rowBytes, blk, kRow) << 16);
+        int qOffset = (blk >> 3) * 136 + 8 + (blk & 7) * 16 + (kLow << 1);
+        int slot = ((colPair >> 2) << 6) + (kLow << 2) + (colPair & 3);
+        int dst = buf * 2 * B_WORDS + half * B_WORDS + slot;
+        for (int s = 0; s < 4; s++) {
+            int rowOffset = (row + s * 32) * rowBytes + qOffset;
+            int c0 = halfBits(w, rowOffset);
+            int c1 = halfBits(w, rowOffset + rowBytes);
+            int p0 = kv[c0 & 0xFF] | (kv[(c0 >> 8) & 0xFF] << 8);
+            int p1 = kv[c1 & 0xFF] | (kv[(c1 >> 8) & 0xFF] << 8);
+            bTile[dst + s * 256] = (p0 & 0xFFFF) | (p1 << 16);
+            bTile[dst + s * 256 + 32] = ((p0 >> 16) & 0xFFFF) | (p1 & 0xFFFF0000);
         }
         int b = tid >> 7;
         int col = tid & 127;
@@ -1600,6 +1606,9 @@ public final class Qwen35MoeBatchKernels {
             float[] sA = ctx.allocateFloatLocalArray(2 * 2 * TILE_ROWS);
             float[] sG = ctx.allocateFloatLocalArray(2 * 256);
             float[] sU = ctx.allocateFloatLocalArray(2 * 256);
+            int[] kv = ctx.allocateIntLocalArray(256);
+            kv[tid] = iq4XsBytePair(tid);
+            ctx.localBarrier();
 
             float[] gate = new float[SUB_TILES * 8];
             float[] up = new float[SUB_TILES * 8];
@@ -1612,8 +1621,8 @@ public final class Qwen35MoeBatchKernels {
             int activeSub = (rows + 15) >> 4;
 
             stageA(ctx, aTile, sA, a8, dA, sortedToken, 1, rowStart, rows, 0, 0, dim, tid);
-            stageBIQ4_XS(gTile, sG, gateExperts, firstRow, rowBytes, 0, 0, tid);
-            stageBIQ4_XS(uTile, sU, upExperts, firstRow, rowBytes, 0, 0, tid);
+            stageBIQ4_XS(gTile, sG, kv, gateExperts, firstRow, rowBytes, 0, 0, tid);
+            stageBIQ4_XS(uTile, sU, kv, upExperts, firstRow, rowBytes, 0, 0, tid);
             ctx.asyncCopyCommit();
             ctx.asyncCopyWaitGroup(0);
             ctx.localBarrier();
@@ -1637,8 +1646,10 @@ public final class Qwen35MoeBatchKernels {
                             dim,
                             tid);
                     ctx.asyncCopyCommit();
-                    stageBIQ4_XS(gTile, sG, gateExperts, firstRow, rowBytes, round + 1, next, tid);
-                    stageBIQ4_XS(uTile, sU, upExperts, firstRow, rowBytes, round + 1, next, tid);
+                    stageBIQ4_XS(
+                            gTile, sG, kv, gateExperts, firstRow, rowBytes, round + 1, next, tid);
+                    stageBIQ4_XS(
+                            uTile, sU, kv, upExperts, firstRow, rowBytes, round + 1, next, tid);
                 }
                 for (int b = 0; b < 2; b++) {
                     for (int j = 0; j < 2; j++) {
