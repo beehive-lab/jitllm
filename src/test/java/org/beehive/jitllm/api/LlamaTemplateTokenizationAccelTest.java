@@ -56,19 +56,69 @@ public class LlamaTemplateTokenizationAccelTest {
 
     @Test
     public void llama32ToolConversationsTokenizeAsLlamaCppTokenizesTheTemplate() throws Exception {
-        assertMatchesLlamaCpp(
-                "llama-3.2", List.of("system_and_tool", "no_system_two_tools", "call_and_result"));
+        assertMatches(
+                loadOrSkip(),
+                "llama-3.2",
+                List.of("system_and_tool", "no_system_two_tools", "call_and_result"),
+                ".llama-cpp-ids.txt");
     }
 
+    /**
+     * The fixture's own template is Llama 3.2's, which opens every conversation with a system turn
+     * holding the knowledge cutoff and the date. The expected ids are Hugging Face's tokenization
+     * of the Jinja2 render ({@code tokenize_hf.py}), which agrees with llama.cpp on every file
+     * {@code tokenize_llama_cpp.sh} records.
+     */
+    @Test
+    public void llama32PlainChatTokenizesAsTheTemplateRendersIt() throws Exception {
+        assertMatches(
+                loadOrSkip(),
+                "llama-3.2",
+                List.of("chat_user_only", "chat_system_and_user", "chat_multi_turn"),
+                ".hf-ids.txt");
+    }
+
+    /**
+     * A file carrying the plain Llama 3.1 template (no date lines) keeps the plain system turn: the
+     * fixture's tokenizer, with the format told the 3.1 template the golden was rendered from.
+     */
     @Test
     public void llama31PlainChatTokenizesAsLlamaCppTokenizesTheTemplate() throws Exception {
-        assertMatchesLlamaCpp(
-                "llama-3.1", List.of("chat_user_only", "chat_system_and_user", "chat_multi_turn"));
+        Model fixture = loadOrSkip();
+        String template31 = Files.readString(ROOT.resolve("llama-3.1/template.jinja"));
+        assertMatches(
+                withChatFormat(
+                        fixture,
+                        new org.beehive.jitllm.model.format.LlamaChatFormat(
+                                fixture.tokenizer(), template31)),
+                "llama-3.1",
+                List.of("chat_user_only", "chat_system_and_user", "chat_multi_turn"),
+                ".llama-cpp-ids.txt");
     }
 
-    private static void assertMatchesLlamaCpp(String family, List<String> scenarios)
+    /** {@code model} with its chat format replaced; everything else is the model's own. */
+    private static Model withChatFormat(
+            Model model, org.beehive.jitllm.model.format.ChatFormat format) {
+        return (Model)
+                java.lang.reflect.Proxy.newProxyInstance(
+                        Model.class.getClassLoader(),
+                        new Class<?>[] {Model.class},
+                        (proxy, method, args) -> {
+                            if (method.getName().equals("chatFormat")
+                                    && method.getParameterCount() == 0) {
+                                return format;
+                            }
+                            try {
+                                return method.invoke(model, args);
+                            } catch (java.lang.reflect.InvocationTargetException e) {
+                                throw e.getCause();
+                            }
+                        });
+    }
+
+    private static void assertMatches(
+            Model model, String family, List<String> scenarios, String idsSuffix)
             throws IOException {
-        Model model = loadOrSkip();
         ConversationEncoder encoder = new ConversationEncoder(model, ThinkingMode.DEFAULT);
         for (String name : scenarios) {
             Map<String, Object> scenario = ToolTemplateConformanceTest.scenario(name);
@@ -77,7 +127,7 @@ public class LlamaTemplateTokenizationAccelTest {
                             ToolTemplateConformanceTest.messages(scenario),
                             ToolTemplateConformanceTest.tools(scenario));
             List<List<Integer>> actual = segments(encoded);
-            List<List<Integer>> expected = segments(expected(family, name));
+            List<List<Integer>> expected = segments(expected(family, name, idsSuffix));
             String where = family + " / " + name;
             assertEquals(where + ": segments", expected.size(), actual.size());
             for (int i = 0; i < expected.size(); i++) {
@@ -100,7 +150,7 @@ public class LlamaTemplateTokenizationAccelTest {
                             where + ": \"\\n\\n\" is one token", DOUBLE_NEWLINE, (int) a.get(0));
                 }
             }
-            assertEquals(where + ": ids", expected(family, name), encoded);
+            assertEquals(where + ": ids", expected(family, name, idsSuffix), encoded);
         }
     }
 
@@ -132,9 +182,9 @@ public class LlamaTemplateTokenizationAccelTest {
         return segments;
     }
 
-    private static List<Integer> expected(String family, String name) throws IOException {
-        String ids =
-                Files.readString(ROOT.resolve(family).resolve(name + ".llama-cpp-ids.txt")).strip();
+    private static List<Integer> expected(String family, String name, String suffix)
+            throws IOException {
+        String ids = Files.readString(ROOT.resolve(family).resolve(name + suffix)).strip();
         return Arrays.stream(ids.substring(1, ids.length() - 1).split(","))
                 .map(String::strip)
                 .map(Integer::valueOf)
