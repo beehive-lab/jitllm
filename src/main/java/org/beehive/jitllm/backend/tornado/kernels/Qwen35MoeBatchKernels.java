@@ -1549,21 +1549,15 @@ public final class Qwen35MoeBatchKernels {
         return TransformerComputeKernelsIQ4_XS.groupScale(w, superOffset, blk & 7);
     }
 
-    /**
-     * Entry {@code b} of the byte-pair table {@link #stageBIQ4_XS} decodes through: byte {@code
-     * b}'s low nibble's {@code kvalues_iq4nl} entry in bits 0..7, its high nibble's in bits 16..23.
-     */
-    private static int iq4XsBytePair(int b) {
-        return (TransformerComputeKernelsIQ4_XS.kvalue(b & 0xF) & 0xFF)
-                | ((TransformerComputeKernelsIQ4_XS.kvalue((b >> 4) & 0xF) & 0xFF) << 16);
-    }
-
     // @formatter:off
     /**
-     * {@link #stageBQ4_K} for IQ4_XS weights, through the 256-entry byte-pair table {@code kv}
-     * ({@link #iq4XsBytePair}): a lane loads the two quant bytes of k-pair {@code kLow} of a column
-     * once and writes both the low-nibble word (k-pair {@code kLow}) and the high-nibble word
-     * ({@code kLow + 8}), the layout {@code pairIQ4_XS} wrote one word at a time.
+     * {@link #stageBQ4_K} for IQ4_XS weights, through the nibble table {@code kv}: entry {@code (q
+     * << 5) + lane} holds {@code kvalues_iq4nl[q]} as a byte, one copy of the sixteen per shared
+     * memory bank, so a warp's lookups (lane {@code l} reads copy {@code l}) never conflict. A
+     * 256-entry byte-pair table indexed by the quant byte needed half the lookups, but random bytes
+     * collide in the banks: Nsight Compute counted 3.3 wavefronts a lookup. A lane loads the two
+     * quant bytes of k-pair {@code kLow} of a column once and writes both the low-nibble word
+     * (k-pair {@code kLow}) and the high-nibble word ({@code kLow + 8}).
      */
     // @formatter:on
     private static void stageBIQ4_XS(
@@ -1579,6 +1573,7 @@ public final class Qwen35MoeBatchKernels {
         int kLow = tid & 7;
         int colPair = (tid >> 3) & 15;
         int half = tid >> 7;
+        int lane = tid & 31;
         int blk = round * 2 + half;
         int row = firstRow + (colPair << 1);
         int qOffset = (blk >> 3) * 136 + 8 + (blk & 7) * 16 + (kLow << 1);
@@ -1588,8 +1583,16 @@ public final class Qwen35MoeBatchKernels {
             int rowOffset = (row + s * 32) * rowBytes + qOffset;
             int c0 = halfBits(w, rowOffset);
             int c1 = halfBits(w, rowOffset + rowBytes);
-            int p0 = kv[c0 & 0xFF] | (kv[(c0 >> 8) & 0xFF] << 8);
-            int p1 = kv[c1 & 0xFF] | (kv[(c1 >> 8) & 0xFF] << 8);
+            int p0 =
+                    kv[((c0 & 0xF) << 5) + lane]
+                            | (kv[(((c0 >> 8) & 0xF) << 5) + lane] << 8)
+                            | (kv[(((c0 >> 4) & 0xF) << 5) + lane] << 16)
+                            | (kv[(((c0 >> 12) & 0xF) << 5) + lane] << 24);
+            int p1 =
+                    kv[((c1 & 0xF) << 5) + lane]
+                            | (kv[(((c1 >> 8) & 0xF) << 5) + lane] << 8)
+                            | (kv[(((c1 >> 4) & 0xF) << 5) + lane] << 16)
+                            | (kv[(((c1 >> 12) & 0xF) << 5) + lane] << 24);
             bTile[dst + s * 256] = (p0 & 0xFFFF) | (p1 << 16);
             bTile[dst + s * 256 + 32] = ((p0 >> 16) & 0xFFFF) | (p1 & 0xFFFF0000);
         }
@@ -1631,8 +1634,9 @@ public final class Qwen35MoeBatchKernels {
             float[] sA = ctx.allocateFloatLocalArray(2 * 2 * TILE_ROWS);
             float[] sG = ctx.allocateFloatLocalArray(2 * 256);
             float[] sU = ctx.allocateFloatLocalArray(2 * 256);
-            int[] kv = ctx.allocateIntLocalArray(256);
-            kv[tid] = iq4XsBytePair(tid);
+            int[] kv = ctx.allocateIntLocalArray(512);
+            kv[tid] = TransformerComputeKernelsIQ4_XS.kvalue(tid >> 5) & 0xFF;
+            kv[tid + 256] = TransformerComputeKernelsIQ4_XS.kvalue((tid + 256) >> 5) & 0xFF;
             ctx.localBarrier();
 
             float[] gate = new float[SUB_TILES * 8];
