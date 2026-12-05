@@ -86,81 +86,33 @@ public final class Qwen4ExpKernels {
         return sums[0];
     }
 
-    // ---- single-token projections: a workgroup per output row ---------------------------------
+    // ---- single-token projections: a warp per output row ------------------------------------
 
-    /** {@code out[r] = w[r] . x}, Q8_0. */
-    public static void matVecQ8_0(
-            KernelContext context,
-            FloatArray x,
-            FloatArray out,
-            ByteArray w,
-            int n,
-            int d,
-            int localSize) {
-        int r = context.groupIdx;
+    /**
+     * {@code out[r] = w[r] . x}, F16, a warp per row and {@code Gemma4Kernels.WARP_ROWS_PER_GROUP}
+     * rows per workgroup: lane {@code l} takes elements {@code l, l + 32, ...}, so each step is one
+     * coalesced 64-byte read; a shuffle tree sums the lanes.
+     */
+    public static void matVecF16Warp(
+            KernelContext context, FloatArray x, FloatArray out, HalfFloatArray w, int n, int d) {
+        int warp = context.localIdx >> 5;
+        int lane = context.localIdx & 31;
+        int r = context.groupIdx * Gemma4Kernels.WARP_ROWS_PER_GROUP + warp;
         if (r >= d) {
             return;
         }
-        float[] sums = context.allocateFloatLocalArray(localSize);
-        float partial = 0.0f;
-        for (int k = context.localIdx; k < n; k += localSize) {
-            partial += q8_0(w, r, n, k) * x.get(k);
-        }
-        sums[context.localIdx] = partial;
-        float total = reduce(context, sums, localSize);
-        if (context.localIdx == 0) {
-            out.set(r, total);
-        }
-    }
-
-    /** {@code out[r] = w[r] . x}, Q6_K. */
-    public static void matVecQ6_K(
-            KernelContext context,
-            FloatArray x,
-            FloatArray out,
-            ByteArray w,
-            int n,
-            int d,
-            int localSize) {
-        int r = context.groupIdx;
-        if (r >= d) {
-            return;
-        }
-        float[] sums = context.allocateFloatLocalArray(localSize);
-        float partial = 0.0f;
-        for (int k = context.localIdx; k < n; k += localSize) {
-            partial += q6_K(w, r, n, k) * x.get(k);
-        }
-        sums[context.localIdx] = partial;
-        float total = reduce(context, sums, localSize);
-        if (context.localIdx == 0) {
-            out.set(r, total);
-        }
-    }
-
-    /** {@code out[r] = w[r] . x}, F16. */
-    public static void matVecF16(
-            KernelContext context,
-            FloatArray x,
-            FloatArray out,
-            HalfFloatArray w,
-            int n,
-            int d,
-            int localSize) {
-        int r = context.groupIdx;
-        if (r >= d) {
-            return;
-        }
-        float[] sums = context.allocateFloatLocalArray(localSize);
-        float partial = 0.0f;
         int base = r * n;
-        for (int k = context.localIdx; k < n; k += localSize) {
-            partial += w.get(base + k).getFloat32() * x.get(k);
+        float sum = 0.0f;
+        for (int k = lane; k < n; k += 32) {
+            sum += w.get(base + k).getFloat32() * x.get(k);
         }
-        sums[context.localIdx] = partial;
-        float total = reduce(context, sums, localSize);
-        if (context.localIdx == 0) {
-            out.set(r, total);
+        sum += context.simdShuffleDown(sum, 16);
+        sum += context.simdShuffleDown(sum, 8);
+        sum += context.simdShuffleDown(sum, 4);
+        sum += context.simdShuffleDown(sum, 2);
+        sum += context.simdShuffleDown(sum, 1);
+        if (lane == 0) {
+            out.set(r, sum);
         }
     }
 

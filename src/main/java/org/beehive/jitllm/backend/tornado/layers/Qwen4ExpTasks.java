@@ -17,7 +17,9 @@
  */
 package org.beehive.jitllm.backend.tornado.layers;
 
+import org.beehive.jitllm.backend.tornado.kernels.Gemma4Kernels;
 import org.beehive.jitllm.backend.tornado.kernels.Qwen4ExpKernels;
+import org.beehive.jitllm.backend.tornado.kernels.TransformerComputeKernelsQ6_K;
 import org.beehive.jitllm.backend.tornado.scheduling.WorkerGridFactory;
 import org.beehive.jitllm.backend.tornado.tensor.TornadoTensor;
 import uk.ac.manchester.tornado.api.KernelContext;
@@ -40,7 +42,12 @@ final class Qwen4ExpTasks {
 
     private Qwen4ExpTasks() {}
 
-    /** {@code out = w . x}, one token: {@code d} rows of {@code n}. */
+    /**
+     * {@code out = w . x}, one token: {@code d} rows of {@code n}, a warp per row and {@value
+     * #WARP_ROWS} rows per workgroup (grid {@link #warpRows}). The hyper-connection projections
+     * have rows as short as one Q6_K super-block, where a workgroup per row leaves all but a few of
+     * its lanes idle.
+     */
     static void matVec(
             TaskGraph graph,
             String name,
@@ -54,36 +61,33 @@ final class Qwen4ExpTasks {
             case Q8_0 ->
                     graph.task(
                             name,
-                            Qwen4ExpKernels::matVecQ8_0,
+                            Gemma4Kernels::matrixVectorQ8_0Warp,
                             context,
                             x,
                             out,
                             w.asByteArray(),
                             n,
-                            d,
-                            LOCAL);
+                            d);
             case Q6_K ->
                     graph.task(
                             name,
-                            Qwen4ExpKernels::matVecQ6_K,
+                            TransformerComputeKernelsQ6_K::matrixVectorQ6_KWarp,
                             context,
                             x,
                             out,
                             w.asByteArray(),
                             n,
-                            d,
-                            LOCAL);
+                            d);
             case F16 ->
                     graph.task(
                             name,
-                            Qwen4ExpKernels::matVecF16,
+                            Qwen4ExpKernels::matVecF16Warp,
                             context,
                             x,
                             out,
                             w.asHalfFloatArray(),
                             n,
-                            d,
-                            LOCAL);
+                            d);
             default -> throw unsupported(name, w);
         }
     }
@@ -150,6 +154,14 @@ final class Qwen4ExpTasks {
     }
 
     /** {@code groups} workgroups of {@link #LOCAL} lanes. */
+    /** Rows per workgroup of the single-token {@link #matVec} kernels, a warp each. */
+    static final int WARP_ROWS = Gemma4Kernels.WARP_ROWS_PER_GROUP;
+
+    /** The grid of a single-token {@link #matVec} over {@code d} rows. */
+    static WorkerGrid warpRows(int d) {
+        return WorkerGridFactory.genericWorker((d + WARP_ROWS - 1) / WARP_ROWS * LOCAL, LOCAL);
+    }
+
     static WorkerGrid groups(int groups) {
         return WorkerGridFactory.genericWorker(groups * LOCAL, LOCAL);
     }

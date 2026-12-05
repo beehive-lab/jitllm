@@ -459,6 +459,6 @@ public final class Qwen4ExpFrame implements Qwen35LayerFrame {
     }
 
     private uk.ac.manchester.tornado.api.WorkerGrid projection(int d) {
-        return batch ? Qwen4ExpTasks.batchRows(d, rows) : Qwen4ExpTasks.groups(d);
+        return batch ? Qwen4ExpTasks.batchRows(d, rows) : Qwen4ExpTasks.warpRows(d);
     }
 }
