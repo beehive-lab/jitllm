@@ -591,6 +591,8 @@ class LlamaRunner:
                         "--prefix-cache-entries", str(args.prefix_cache_entries)]
             if args.use_gpu:
                 srv.append("--gpu")
+            if getattr(args, "embeddings", False):
+                srv.append("--embeddings")
             return cmd + srv
         if getattr(args, "bench", False):
             # llama-bench mode: model(s) + benchmark options only. If --bench-args already
@@ -875,7 +877,7 @@ def parse_cli_args(argv):
         parser.error("--print-taskgraph-chain describes the accelerator plan; add --gpu")
     if mode in {"serve", "bench"} and (args.prompt is not None or args.system_prompt is not None or args.max_new_tokens is not None):
         parser.error("prompt and generation-limit options belong to run/chat; serve receives them in HTTP requests")
-    if mode != "serve" and supplied & {"--port", "--host", "--continuous-batching", "--max-queued-requests", "--prefix-cache-entries"}:
+    if mode != "serve" and supplied & {"--port", "--host", "--continuous-batching", "--max-queued-requests", "--prefix-cache-entries", "--embeddings"}:
         parser.error("HTTP server options require serve/--server")
     if mode != "bench" and supplied & {"--pp", "--tg", "--depth", "--repetitions", "--output", "--bench-args"}:
         parser.error("Benchmark options require bench/--bench")
@@ -1063,6 +1065,9 @@ def create_parser(command=None) -> argparse.ArgumentParser:
         "--continuous-batching", type=int, default=None, metavar="SLOTS",
         help="[experimental] (serve) Decode up to SLOTS (at least 2) HTTP requests in one "
              "batch; CUDA tensor cores, FP16 Llama/Qwen3, greedy requests only")
+    advanced_group.add_argument("--embeddings", action="store_true",
+                                help="serve: also answer POST /v1/embeddings (needs --gpu; one more"
+                                     " session of memory)")
     advanced_group.add_argument("--max-queued-requests", type=int, default=64, metavar="N",
                                 help="[experimental] (serve) Requests that may wait for a "
                                      "--continuous-batching slot before new ones are refused")

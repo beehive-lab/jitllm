@@ -27,7 +27,8 @@ record ServerOptions(
         int port,
         int batchSlots,
         int maxQueuedRequests,
-        int prefixCacheEntries) {
+        int prefixCacheEntries,
+        boolean embeddings) {
     // The checks use the parameter, not continuousBatching(): in a compact constructor the
     // fields are not assigned until it returns, so the accessor would read the default.
     ServerOptions {
@@ -38,6 +39,9 @@ record ServerOptions(
                     "Invalid server concurrency or queue/cache capacity");
         if (batchSlots > 1 && !model.gpu())
             throw new IllegalArgumentException("--continuous-batching requires --gpu");
+        if (embeddings && (batchSlots > 1 || !model.gpu()))
+            throw new IllegalArgumentException(
+                    "--embeddings needs --gpu and the per-request path (not --continuous-batching)");
         if (batchSlots <= 1 && prefixCacheEntries > 0)
             throw new IllegalArgumentException(
                     "--prefix-cache-entries requires --continuous-batching");
@@ -86,12 +90,17 @@ record ServerOptions(
         int queued = Integer.getInteger("server.maxQueuedRequests", 64);
         int prefixes = Integer.getInteger("server.prefixCacheEntries", 0);
         boolean gpu = Boolean.getBoolean("use.tornadovm"), contextSet = false;
+        boolean embeddings = false;
         for (int i = 0; i < args.length; i++) {
             String option = args[i];
             if (i == 0 && option.equals("serve")) continue;
             switch (option) {
                 case "--gpu" -> {
                     gpu = true;
+                    continue;
+                }
+                case "--embeddings" -> {
+                    embeddings = true;
                     continue;
                 }
                 case "--verbose", "-v" -> {
@@ -190,6 +199,12 @@ record ServerOptions(
         }
         if (path == null) throw new IllegalArgumentException("serve requires --model");
         return new ServerOptions(
-                new ModelRunConfig(path, context, gpu), host, port, batchSlots, queued, prefixes);
+                new ModelRunConfig(path, context, gpu),
+                host,
+                port,
+                batchSlots,
+                queued,
+                prefixes,
+                embeddings);
     }
 }
