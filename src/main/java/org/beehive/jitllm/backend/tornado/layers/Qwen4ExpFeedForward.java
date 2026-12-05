@@ -71,6 +71,12 @@ public final class Qwen4ExpFeedForward implements Qwen35FeedForward {
      */
     private final boolean warpGateUp;
 
+    /**
+     * Whether the shared expert runs a warp per row ({@code sharedGateUpSiLUQ8_0Warp}, {@code
+     * sharedDownResidualQ8_0Warp}): every trunk layer's shared gate, up and down Q8_0.
+     */
+    private final boolean warpShared;
+
     public Qwen4ExpFeedForward(
             TornadoWorkspace ws,
             Qwen35Experts experts,
@@ -96,6 +102,14 @@ public final class Qwen4ExpFeedForward implements Qwen35FeedForward {
                                         tensors.gateExperts()[l].dataType() == DataType.IQ4_XS
                                                 && tensors.upExperts()[l].dataType()
                                                         == DataType.IQ4_XS);
+        this.warpShared =
+                java.util.stream.IntStream.range(0, layers)
+                        .allMatch(
+                                l ->
+                                        tensors.sharedGate()[l].dataType() == DataType.Q8_0
+                                                && tensors.sharedUp()[l].dataType() == DataType.Q8_0
+                                                && tensors.sharedDown()[l].dataType()
+                                                        == DataType.Q8_0);
     }
 
     @Override
@@ -149,17 +163,30 @@ public final class Qwen4ExpFeedForward implements Qwen35FeedForward {
         TornadoTensor sharedGate = tensors.sharedGate()[layerIndex];
         TornadoTensor sharedUp = tensors.sharedUp()[layerIndex];
         requireSameType(layerIndex, "shared gate/up", sharedGate, sharedUp);
-        gateUp(
-                layer,
-                tn.apply("moe_shared_gate_up"),
-                layerIndex,
-                context,
-                ws.wrapQwen4SharedHidden,
-                sharedGate,
-                sharedUp,
-                ws.wrapQwen4SharedSlot,
-                shared,
-                1);
+        if (warpShared) {
+            layer.task(
+                    tn.apply("moe_shared_gate_up"),
+                    Qwen4ExpKernels::sharedGateUpSiLUQ8_0Warp,
+                    context,
+                    ws.wrapXb,
+                    ws.wrapQwen4SharedHidden,
+                    sharedGate.asByteArray(),
+                    sharedUp.asByteArray(),
+                    dim,
+                    shared);
+        } else {
+            gateUp(
+                    layer,
+                    tn.apply("moe_shared_gate_up"),
+                    layerIndex,
+                    context,
+                    ws.wrapQwen4SharedHidden,
+                    sharedGate,
+                    sharedUp,
+                    ws.wrapQwen4SharedSlot,
+                    shared,
+                    1);
+        }
 
         down(
                 layer,
@@ -173,17 +200,30 @@ public final class Qwen4ExpFeedForward implements Qwen35FeedForward {
                 hidden,
                 used);
         // Weighted by sigmoid(gate . x), which the router task wrote.
-        down(
-                layer,
-                tn.apply("moe_shared_down"),
-                layerIndex,
-                context,
-                ws.wrapQwen4SharedHidden,
-                tensors.sharedDown()[layerIndex],
-                ws.wrapQwen4SharedSlot,
-                ws.wrapSharedGate,
-                shared,
-                1);
+        if (warpShared) {
+            layer.task(
+                    tn.apply("moe_shared_down"),
+                    Qwen4ExpKernels::sharedDownResidualQ8_0Warp,
+                    context,
+                    ws.wrapQwen4SharedHidden,
+                    ws.wrapX,
+                    tensors.sharedDown()[layerIndex].asByteArray(),
+                    ws.wrapSharedGate,
+                    shared,
+                    dim);
+        } else {
+            down(
+                    layer,
+                    tn.apply("moe_shared_down"),
+                    layerIndex,
+                    context,
+                    ws.wrapQwen4SharedHidden,
+                    tensors.sharedDown()[layerIndex],
+                    ws.wrapQwen4SharedSlot,
+                    ws.wrapSharedGate,
+                    shared,
+                    1);
+        }
     }
 
     /** {@code hb[s·H + r] = silu(gate_e[r] . xb) · (up_e[r] . xb)}, {@code e = selected[s]}. */
@@ -451,9 +491,19 @@ public final class Qwen4ExpFeedForward implements Qwen35FeedForward {
                                 32 * Qwen4ExpKernels.EXPERT_WARP_ROWS)
                         : Qwen4ExpTasks.groups(routedRows));
         scheduler.addWorkerGrid(
-                prefix + "moe_shared_gate_up", Qwen4ExpTasks.groups(experts.sharedHiddenDim()));
+                prefix + "moe_shared_gate_up",
+                warpShared
+                        ? warpRows(experts.sharedHiddenDim())
+                        : Qwen4ExpTasks.groups(experts.sharedHiddenDim()));
         scheduler.addWorkerGrid(prefix + "moe_down", downGrid(experts.used()));
-        scheduler.addWorkerGrid(prefix + "moe_shared_down", Qwen4ExpTasks.groups(dim));
+        scheduler.addWorkerGrid(
+                prefix + "moe_shared_down", warpShared ? warpRows(dim) : Qwen4ExpTasks.groups(dim));
+    }
+
+    /** {@code rows} rows a warp each, {@code Qwen4ExpKernels.EXPERT_WARP_ROWS} a workgroup. */
+    private static WorkerGrid warpRows(int rows) {
+        int per = Qwen4ExpKernels.EXPERT_WARP_ROWS;
+        return WorkerGridFactory.genericWorker((rows + per - 1) / per * 32 * per, 32 * per);
     }
 
     private WorkerGrid downGrid(int used) {

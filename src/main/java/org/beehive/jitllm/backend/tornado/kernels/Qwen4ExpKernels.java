@@ -664,6 +664,91 @@ public final class Qwen4ExpKernels {
         return partial;
     }
 
+    // @formatter:off
+    /**
+     * The shared expert's {@code hb[r] = silu(gate[r] . x) · (up[r] . x)} over Q8_0 {@code [H, n]}
+     * tensors, a warp per row and {@value #EXPERT_WARP_ROWS} rows per workgroup: lane {@code l}
+     * takes element {@code l} of every 32-weight block, so a block's quants are one coalesced read
+     * and its scale a broadcast, as {@code Gemma4Kernels.matrixVectorQ8_0Warp}; the gate and up
+     * rows share the activation loads. Worker: {@code ceil(H / 8) * 256} lanes, local 256.
+     */
+    // @formatter:on
+    public static void sharedGateUpSiLUQ8_0Warp(
+            KernelContext context,
+            FloatArray x,
+            FloatArray hb,
+            ByteArray gate,
+            ByteArray up,
+            int n,
+            int hidden) {
+        int lane = context.localIdx & 31;
+        int row = context.groupIdx * EXPERT_WARP_ROWS + (context.localIdx >> 5);
+        if (row >= hidden) {
+            return;
+        }
+        int blocks = n / 32;
+        int rowBase = row * blocks * Q8_0_BLOCK_BYTES;
+        float g = 0.0f;
+        float u = 0.0f;
+        for (int b = 0; b < blocks; b++) {
+            int off = rowBase + b * Q8_0_BLOCK_BYTES;
+            float xv = x.get(b * 32 + lane);
+            g += gate.getHalfFloat(off).getFloat32() * gate.get(off + 2 + lane) * xv;
+            u += up.getHalfFloat(off).getFloat32() * up.get(off + 2 + lane) * xv;
+        }
+        g += context.simdShuffleDown(g, 16);
+        g += context.simdShuffleDown(g, 8);
+        g += context.simdShuffleDown(g, 4);
+        g += context.simdShuffleDown(g, 2);
+        g += context.simdShuffleDown(g, 1);
+        u += context.simdShuffleDown(u, 16);
+        u += context.simdShuffleDown(u, 8);
+        u += context.simdShuffleDown(u, 4);
+        u += context.simdShuffleDown(u, 2);
+        u += context.simdShuffleDown(u, 1);
+        if (lane == 0) {
+            hb.set(row, g / (1.0f + TornadoMath.exp(-g)) * u);
+        }
+    }
+
+    /**
+     * The shared expert's {@code out[r] += gateWeight[0] · (down[r] . hb)} over a Q8_0 {@code [d,
+     * H]} tensor, in {@link #sharedGateUpSiLUQ8_0Warp}'s scheme. Worker: {@code ceil(d / 8) * 256}
+     * lanes, local 256.
+     */
+    public static void sharedDownResidualQ8_0Warp(
+            KernelContext context,
+            FloatArray hb,
+            FloatArray out,
+            ByteArray down,
+            FloatArray gateWeight,
+            int hidden,
+            int d) {
+        int lane = context.localIdx & 31;
+        int row = context.groupIdx * EXPERT_WARP_ROWS + (context.localIdx >> 5);
+        if (row >= d) {
+            return;
+        }
+        int blocks = hidden / 32;
+        int rowBase = row * blocks * Q8_0_BLOCK_BYTES;
+        float sum = 0.0f;
+        for (int b = 0; b < blocks; b++) {
+            int off = rowBase + b * Q8_0_BLOCK_BYTES;
+            sum +=
+                    down.getHalfFloat(off).getFloat32()
+                            * down.get(off + 2 + lane)
+                            * hb.get(b * 32 + lane);
+        }
+        sum += context.simdShuffleDown(sum, 16);
+        sum += context.simdShuffleDown(sum, 8);
+        sum += context.simdShuffleDown(sum, 4);
+        sum += context.simdShuffleDown(sum, 2);
+        sum += context.simdShuffleDown(sum, 1);
+        if (lane == 0) {
+            out.set(row, out.get(row) + gateWeight.get(0) * sum);
+        }
+    }
+
     /** Rows per workgroup of {@link #expertGateUpSiLUIQ4_XSWarp}, a warp each. */
     public static final int EXPERT_WARP_ROWS = 8;
 
