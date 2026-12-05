@@ -120,6 +120,15 @@ final class ConversationEncoder {
             toolsInjected = !injectInUserMessage;
         }
 
+        // A template that opens every conversation with a system turn of its own (Llama 3.2's date
+        // lines) writes it even when the caller sent no system message.
+        if (toolsJson == null && !hasSystemMessage && model.shouldAddSystemPrompt()) {
+            java.util.Optional<List<Integer>> turn = chatFormat.encodePlainSystemTurn(null);
+            if (turn.isPresent()) {
+                tokens.addAll(turn.get());
+            }
+        }
+
         // A conversation with no system turn still gets one for the instructions, which is what
         // the template does when it has instructions and no system message.
         if (!reasoningInstructions.isEmpty() && !hasSystemMessage) {
@@ -168,6 +177,12 @@ final class ConversationEncoder {
                     if (!reasoningInstructions.isEmpty()) {
                         content = reasoningInstructions + "\n\n" + content.strip();
                         reasoningInstructions = "";
+                    }
+                    java.util.Optional<List<Integer>> turn =
+                            chatFormat.encodePlainSystemTurn(content);
+                    if (turn.isPresent()) {
+                        tokens.addAll(turn.get());
+                        continue;
                     }
                     tokens.addAll(
                             chatFormat.encodeMessage(
