@@ -18,6 +18,7 @@
 package org.beehive.jitllm.server;
 
 import java.util.List;
+import org.beehive.jitllm.api.ChatContent;
 import org.beehive.jitllm.api.ChatMessage;
 import org.beehive.jitllm.api.FinishReason;
 import org.beehive.jitllm.api.GenerationRequest;
@@ -25,6 +26,7 @@ import org.beehive.jitllm.api.GenerationResult;
 import org.beehive.jitllm.api.GenerationSession;
 import org.beehive.jitllm.api.LocalModel;
 import org.beehive.jitllm.api.TextGenerationModel;
+import org.beehive.jitllm.api.ToolSpec;
 
 /**
  * Reusable, thread-safe inference wrapper over one loaded model.
@@ -63,39 +65,148 @@ public final class InferenceService {
      * covers the completions endpoint.
      */
     public record Request(
-            List<ChatMessage> messages, int maxTokens, float temperature, float topP, long seed) {}
+            List<ChatMessage> messages,
+            int maxTokens,
+            float temperature,
+            float topP,
+            long seed,
+            Options options) {
 
-    /** Result of a generation: the text and the token counts (for {@code usage}). */
-    public record Result(String text, int promptTokens, int completionTokens, boolean stopped) {}
+        public Request {
+            options = options == null ? Options.NONE : options;
+        }
+
+        public Request(
+                List<ChatMessage> messages,
+                int maxTokens,
+                float temperature,
+                float topP,
+                long seed) {
+            this(messages, maxTokens, temperature, topP, seed, Options.NONE);
+        }
+    }
+
+    /**
+     * What an OpenAI-style request may ask for beyond the basics; the neutral values ask for
+     * nothing.
+     *
+     * @param jsonSchema from {@code response_format}; {@code null} for free text
+     * @param grammar a GBNF grammar ({@code grammar}, as llama.cpp's server takes it), or {@code
+     *     null}
+     */
+    public record Options(
+            int topK,
+            float minP,
+            float repeatPenalty,
+            float presencePenalty,
+            float frequencyPenalty,
+            List<String> stop,
+            List<ToolSpec> tools,
+            String jsonSchema,
+            String grammar) {
+
+        public static final Options NONE =
+                new Options(0, 0f, 1f, 0f, 0f, List.of(), List.of(), null, null);
+
+        public Options {
+            stop = stop == null ? List.of() : List.copyOf(stop);
+            tools = tools == null ? List.of() : List.copyOf(tools);
+        }
+
+        /** Nothing beyond temperature, top-p, seed and the token cap. */
+        public boolean isPlain() {
+            return equals(NONE);
+        }
+    }
+
+    /**
+     * Result of a generation: the text, the token counts (for {@code usage}), why it ended, and the
+     * tool calls the model asked for.
+     */
+    public record Result(
+            String text,
+            int promptTokens,
+            int completionTokens,
+            FinishReason finishReason,
+            List<ChatContent.ToolCall> toolCalls) {
+
+        public Result {
+            toolCalls = toolCalls == null ? List.of() : List.copyOf(toolCalls);
+        }
+
+        /** The shape the continuous-batching engine reports: stopped on a stop token, or not. */
+        public Result(String text, int promptTokens, int completionTokens, boolean stopped) {
+            this(
+                    text,
+                    promptTokens,
+                    completionTokens,
+                    stopped ? FinishReason.STOP_TOKEN : FinishReason.MAX_TOKENS,
+                    List.of());
+        }
+
+        /** The model ended the answer itself: a stop token, a stop sequence or a tool call. */
+        public boolean stopped() {
+            return finishReason == FinishReason.STOP_TOKEN
+                    || finishReason == FinishReason.STOP_SEQUENCE
+                    || finishReason == FinishReason.TOOL_CALL;
+        }
+    }
+
+    /**
+     * The facade request for {@code req}. Building it validates every option, so the server calls
+     * this before it answers, to turn a bad value into a 400 rather than a failed generation.
+     *
+     * @throws IllegalArgumentException for a value the facade refuses
+     */
+    public static GenerationRequest toGenerationRequest(
+            Request req, java.util.function.Consumer<String> onToken) {
+        Options o = req.options();
+        GenerationRequest.Builder builder =
+                GenerationRequest.builder()
+                        .messages(req.messages())
+                        .maxNewTokens(req.maxTokens() > 0 ? req.maxTokens() : 256)
+                        .temperature(req.temperature())
+                        .topP(req.topP())
+                        .seed(req.seed())
+                        .topK(o.topK())
+                        .minP(o.minP())
+                        .repeatPenalty(o.repeatPenalty())
+                        .presencePenalty(o.presencePenalty())
+                        .frequencyPenalty(o.frequencyPenalty())
+                        .stopSequences(o.stop())
+                        .tools(o.tools());
+        if (o.jsonSchema() != null) {
+            builder.jsonSchema(o.jsonSchema());
+        }
+        if (o.grammar() != null) {
+            builder.grammar(o.grammar());
+        }
+        if (onToken != null) {
+            builder.onEvent(
+                    event -> {
+                        if (!event.text().isEmpty()) {
+                            onToken.accept(event.text());
+                        }
+                    });
+        }
+        return builder.build();
+    }
 
     /**
      * Generate a completion. If {@code onToken} is non-null each decoded token's text is streamed
      * to it as it is produced; the full text is always returned. Thread-safe (serialized).
      */
     public Result generate(Request req, java.util.function.Consumer<String> onToken) {
+        GenerationRequest request = toGenerationRequest(req, onToken);
         synchronized (lock) {
             session.reset();
-            GenerationRequest.Builder builder =
-                    GenerationRequest.builder()
-                            .messages(req.messages())
-                            .maxNewTokens(req.maxTokens() > 0 ? req.maxTokens() : 256)
-                            .temperature(req.temperature())
-                            .topP(req.topP())
-                            .seed(req.seed());
-            if (onToken != null) {
-                builder.onEvent(
-                        event -> {
-                            if (!event.text().isEmpty()) {
-                                onToken.accept(event.text());
-                            }
-                        });
-            }
-            GenerationResult result = session.generate(builder.build());
+            GenerationResult result = session.generate(request);
             return new Result(
                     result.text(),
                     result.promptTokens(),
                     result.generatedTokens(),
-                    result.finishReason() == FinishReason.STOP_TOKEN);
+                    result.finishReason(),
+                    result.toolCalls());
         }
     }
 
