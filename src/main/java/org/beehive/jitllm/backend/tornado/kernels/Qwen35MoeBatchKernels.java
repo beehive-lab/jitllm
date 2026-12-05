@@ -141,15 +141,22 @@ public final class Qwen35MoeBatchKernels {
     /** Tokens and experts of one {@link #routerTiled} block. */
     public static final int ROUTER_TILE = 64;
 
-    private static final int ROUTER_K = 32;
+    /** Columns of one {@link #routerTiled} chunk: K splits into whole chunks. */
+    public static final int ROUTER_K = 32;
 
     // @formatter:off
     /**
      * {@code logits[t][e] = router[e] . x[t]}, in FP32, as a tiled matrix product: block {@code
      * (groupIdx, groupIdy)} is 64 tokens by 64 experts, staged 32 columns at a time through shared
      * memory, each of the 256 lanes accumulating a 4 x 4 patch. Tokens past the active ones are
-     * computed and not stored. Worker: {@code WorkerGrid2D((batch / 64) * 256, experts / 64)},
-     * local 256; {@code experts} and {@code dim} multiples of 64 and 32.
+     * computed and not stored.
+     *
+     * <p>{@code splits > 1} splits K: block row {@code groupIdy} is expert tile {@code groupIdy /
+     * splits} and split {@code groupIdy % splits}, which sums its share of the 32-column chunks and
+     * writes them to slice {@code split} of {@code logits}, {@code sliceStride} floats apart, for
+     * {@link #routerTopKBatch} to add in split order. A 512-token chunk over 256 experts is only 32
+     * tiles, too few blocks for the device unsplit. Worker: {@code WorkerGrid2D((batch / 64) * 256,
+     * experts / 64 * splits)}, local 256; {@code experts} and {@code dim} multiples of 64 and 32.
      */
     // @formatter:on
     public static void routerTiled(
@@ -159,10 +166,18 @@ public final class Qwen35MoeBatchKernels {
             FloatArray logits,
             IntArray batchInfo,
             int dim,
-            int experts) {
+            int experts,
+            int splits,
+            int sliceStride) {
         int tid = ctx.localIdx;
         int tokenBase = ROUTER_TILE * ctx.groupIdx;
-        int expertBase = ROUTER_TILE * ctx.groupIdy;
+        int expertTile = ctx.groupIdy / splits;
+        int split = ctx.groupIdy - expertTile * splits;
+        int expertBase = ROUTER_TILE * expertTile;
+        int chunks = dim / ROUTER_K;
+        int chunksPerSplit = (chunks + splits - 1) / splits;
+        int kBegin = split * chunksPerSplit * ROUTER_K;
+        int kEnd = Math.min(chunks, (split + 1) * chunksPerSplit) * ROUTER_K;
         if (tokenBase < batchInfo.get(1) && expertBase < experts) {
             float[] xs = ctx.allocateFloatLocalArray(ROUTER_TILE * (ROUTER_K + 1));
             float[] rs = ctx.allocateFloatLocalArray(ROUTER_TILE * (ROUTER_K + 1));
@@ -172,7 +187,7 @@ public final class Qwen35MoeBatchKernels {
             for (int i = 0; i < 16; i++) {
                 acc[i] = 0.0f;
             }
-            for (int k0 = 0; k0 < dim; k0 += ROUTER_K) {
+            for (int k0 = kBegin; k0 < kEnd; k0 += ROUTER_K) {
                 for (int s = 0; s < 8; s++) {
                     int linear = tid + (s << 8);
                     int row = linear >> 5;
@@ -215,7 +230,9 @@ public final class Qwen35MoeBatchKernels {
                 int token = tokenBase + ty * 4 + i;
                 if (token < active) {
                     for (int j = 0; j < 4; j++) {
-                        logits.set(token * experts + expertBase + tx * 4 + j, acc[i * 4 + j]);
+                        logits.set(
+                                split * sliceStride + token * experts + expertBase + tx * 4 + j,
+                                acc[i * 4 + j]);
                     }
                 }
             }
@@ -248,8 +265,10 @@ public final class Qwen35MoeBatchKernels {
     }
 
     /**
-     * {@link Qwen35MoeKernels#routerTopK} for every active token, a 32-lane block each. Worker:
-     * {@code batch * 32} lanes, local 32.
+     * {@link Qwen35MoeKernels#routerTopK} for every active token, a 32-lane block each. A token's
+     * logit is the sum of its {@code splits} slices of {@code logits}, {@code sliceStride} floats
+     * apart, added in split order: {@link #routerTiled}'s K-split partial sums, or the logits
+     * themselves with one split. Worker: {@code batch * 32} lanes, local 32.
      */
     public static void routerTopKBatch(
             KernelContext context,
@@ -258,13 +277,19 @@ public final class Qwen35MoeBatchKernels {
             FloatArray weights,
             IntArray batchInfo,
             int experts,
-            int used) {
+            int used,
+            int splits,
+            int sliceStride) {
         int token = context.groupIdx;
         int lane = context.localIdx;
         float[] scores = context.allocateFloatLocalArray(Qwen35MoeKernels.MAX_EXPERTS);
         if (token < batchInfo.get(1)) {
             for (int e = lane; e < experts; e += 32) {
-                scores[e] = logits.get(token * experts + e);
+                float logit = logits.get(token * experts + e);
+                for (int s = 1; s < splits; s++) {
+                    logit += logits.get(s * sliceStride + token * experts + e);
+                }
+                scores[e] = logit;
             }
         }
         context.localBarrier();

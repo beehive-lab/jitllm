@@ -70,6 +70,12 @@ public final class Qwen35MoeBatchFeedForward implements Qwen35BatchFeedForward {
     private final int sharedSplits;
 
     /**
+     * How many parts {@link Qwen35MoeBatchKernels#routerTiled} splits K into, by the same rule:
+     * Qwen4 35B-A3B's 256 experts at a 512-row chunk are only 32 tiles.
+     */
+    private final int routerSplits;
+
+    /**
      * @param experts the experts' shape
      * @param tensors their tensors, per layer
      * @param dim the model width
@@ -92,6 +98,19 @@ public final class Qwen35MoeBatchFeedForward implements Qwen35BatchFeedForward {
         this.tensors = tensors;
         this.dim = dim;
         this.batchSize = batchSize;
+        this.routerSplits =
+                experts.count() % Qwen35MoeBatchKernels.ROUTER_TILE == 0
+                        ? Qwen35BatchPrefillLayers.int8GemmSplits(
+                                (batchSize / Qwen35MoeBatchKernels.ROUTER_TILE)
+                                        * (experts.count() / Qwen35MoeBatchKernels.ROUTER_TILE),
+                                dim / Qwen35MoeBatchKernels.ROUTER_K)
+                        : 1;
+        if (routerSplits > 1) {
+            int partials = routerSplits * batchSize * experts.count();
+            if (workspace.wrapMoeLogitsBatch.getSize() < partials) {
+                workspace.wrapMoeLogitsBatch = TornadoWorkspaces.floats(partials);
+            }
+        }
         int shared = experts.sharedHiddenDim();
         this.sharedSplits =
                 shared > 0 && shared % GEMM_TILE == 0 && dim % Int8GemmKernels.I8_BK == 0
@@ -137,7 +156,9 @@ public final class Qwen35MoeBatchFeedForward implements Qwen35BatchFeedForward {
                 ws.wrapMoeLogitsBatch,
                 ws.batchStartPosHolder,
                 dim,
-                experts.count());
+                experts.count(),
+                routerSplits,
+                batchSize * experts.count());
     }
 
     /** Every token's shared-expert gate. */
@@ -166,7 +187,9 @@ public final class Qwen35MoeBatchFeedForward implements Qwen35BatchFeedForward {
                 ws.wrapMoeWeightsBatch,
                 ws.batchStartPosHolder,
                 experts.count(),
-                experts.used());
+                experts.used(),
+                routerSplits,
+                batchSize * experts.count());
     }
 
     /**
@@ -457,7 +480,7 @@ public final class Qwen35MoeBatchFeedForward implements Qwen35BatchFeedForward {
         WorkerGrid router =
                 new WorkerGrid2D(
                         batchSize / Qwen35MoeBatchKernels.ROUTER_TILE * 256,
-                        experts.count() / Qwen35MoeBatchKernels.ROUTER_TILE);
+                        experts.count() / Qwen35MoeBatchKernels.ROUTER_TILE * routerSplits);
         router.setLocalWork(256, 1, 1);
         scheduler.addWorkerGrid(prefix + "moe_router", router);
         scheduler.addWorkerGrid(
