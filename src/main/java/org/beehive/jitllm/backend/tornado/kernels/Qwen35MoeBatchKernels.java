@@ -1515,6 +1515,202 @@ public final class Qwen35MoeBatchKernels {
         }
     }
 
+    /**
+     * The scale {@code d * (ls - 32)} of 32-block {@code blk} of the IQ4_XS row at {@code
+     * rowOffset}.
+     */
+    private static float scaleIQ4_XS(ByteArray w, int rowOffset, int blk) {
+        int superOffset = rowOffset + (blk >> 3) * 136;
+        return TransformerComputeKernelsIQ4_XS.groupScale(w, superOffset, blk & 7);
+    }
+
+    /**
+     * Entry {@code b} of the byte-pair table {@link #stageBIQ4_XS} decodes through: byte {@code
+     * b}'s low nibble's {@code kvalues_iq4nl} entry in bits 0..7, its high nibble's in bits 16..23.
+     */
+    private static int iq4XsBytePair(int b) {
+        return (TransformerComputeKernelsIQ4_XS.kvalue(b & 0xF) & 0xFF)
+                | ((TransformerComputeKernelsIQ4_XS.kvalue((b >> 4) & 0xF) & 0xFF) << 16);
+    }
+
+    // @formatter:off
+    /**
+     * {@link #stageBQ4_K} for IQ4_XS weights, through the 256-entry byte-pair table {@code kv}
+     * ({@link #iq4XsBytePair}): a lane loads the two quant bytes of k-pair {@code kLow} of a column
+     * once and writes both the low-nibble word (k-pair {@code kLow}) and the high-nibble word
+     * ({@code kLow + 8}), the layout {@code pairIQ4_XS} wrote one word at a time.
+     */
+    // @formatter:on
+    private static void stageBIQ4_XS(
+            int[] bTile,
+            float[] sW,
+            int[] kv,
+            ByteArray w,
+            int firstRow,
+            int rowBytes,
+            int round,
+            int buf,
+            int tid) {
+        int kLow = tid & 7;
+        int colPair = (tid >> 3) & 15;
+        int half = tid >> 7;
+        int blk = round * 2 + half;
+        int row = firstRow + (colPair << 1);
+        int qOffset = (blk >> 3) * 136 + 8 + (blk & 7) * 16 + (kLow << 1);
+        int slot = ((colPair >> 2) << 6) + (kLow << 2) + (colPair & 3);
+        int dst = buf * 2 * B_WORDS + half * B_WORDS + slot;
+        for (int s = 0; s < 4; s++) {
+            int rowOffset = (row + s * 32) * rowBytes + qOffset;
+            int c0 = halfBits(w, rowOffset);
+            int c1 = halfBits(w, rowOffset + rowBytes);
+            int p0 = kv[c0 & 0xFF] | (kv[(c0 >> 8) & 0xFF] << 8);
+            int p1 = kv[c1 & 0xFF] | (kv[(c1 >> 8) & 0xFF] << 8);
+            bTile[dst + s * 256] = (p0 & 0xFFFF) | (p1 << 16);
+            bTile[dst + s * 256 + 32] = ((p0 >> 16) & 0xFFFF) | (p1 & 0xFFFF0000);
+        }
+        int b = tid >> 7;
+        int col = tid & 127;
+        sW[buf * 256 + b * 128 + col] = scaleIQ4_XS(w, (firstRow + col) * rowBytes, round * 2 + b);
+    }
+
+    /**
+     * {@link #groupedGateUpQ8_0} over stacked IQ4_XS experts: no minima, the quants already signed.
+     */
+    public static void groupedGateUpIQ4_XS(
+            KernelContext ctx,
+            ByteArray a8,
+            FloatArray dA,
+            IntArray sortedToken,
+            IntArray tiles,
+            ByteArray gateExperts,
+            ByteArray upExperts,
+            FloatArray hidden,
+            int dim,
+            int hiddenDim) {
+        int tid = ctx.localIdx;
+        int tile = ctx.groupIdy;
+        int blockCol = TILE_COLS * ctx.groupIdx;
+        if (tile < tiles.get(0) && blockCol < hiddenDim) {
+            int expert = tiles.get(1 + 3 * tile);
+            int rowStart = tiles.get(2 + 3 * tile);
+            int rows = tiles.get(3 + 3 * tile);
+            int warp = tid >> 5;
+            int lane = tid & 31;
+            int rounds = dim / (2 * QK);
+            int rowBytes = (dim / 256) * 136;
+            int firstRow = expert * hiddenDim + blockCol;
+
+            int[] aTile = ctx.allocateIntLocalArray(2 * 2 * A_WORDS);
+            int[] gTile = ctx.allocateIntLocalArray(2 * 2 * B_WORDS);
+            int[] uTile = ctx.allocateIntLocalArray(2 * 2 * B_WORDS);
+            float[] sA = ctx.allocateFloatLocalArray(2 * 2 * TILE_ROWS);
+            float[] sG = ctx.allocateFloatLocalArray(2 * 256);
+            float[] sU = ctx.allocateFloatLocalArray(2 * 256);
+            int[] kv = ctx.allocateIntLocalArray(256);
+            kv[tid] = iq4XsBytePair(tid);
+            ctx.localBarrier();
+
+            float[] gate = new float[SUB_TILES * 8];
+            float[] up = new float[SUB_TILES * 8];
+            for (int i = 0; i < SUB_TILES * 8; i++) {
+                gate[i] = 0.0f;
+                up[i] = 0.0f;
+            }
+            int rowInWarp = lane >> 2;
+            int colInWarp = (lane & 3) << 1;
+            int activeSub = (rows + 15) >> 4;
+
+            stageA(ctx, aTile, sA, a8, dA, sortedToken, 1, rowStart, rows, 0, 0, dim, tid);
+            stageBIQ4_XS(gTile, sG, kv, gateExperts, firstRow, rowBytes, 0, 0, tid);
+            stageBIQ4_XS(uTile, sU, kv, upExperts, firstRow, rowBytes, 0, 0, tid);
+            ctx.asyncCopyCommit();
+            ctx.asyncCopyWaitGroup(0);
+            ctx.localBarrier();
+
+            for (int round = 0; round < rounds; round++) {
+                int buf = round & 1;
+                int next = 1 - buf;
+                if (round + 1 < rounds) {
+                    stageA(
+                            ctx,
+                            aTile,
+                            sA,
+                            a8,
+                            dA,
+                            sortedToken,
+                            1,
+                            rowStart,
+                            rows,
+                            round + 1,
+                            next,
+                            dim,
+                            tid);
+                    ctx.asyncCopyCommit();
+                    stageBIQ4_XS(
+                            gTile, sG, kv, gateExperts, firstRow, rowBytes, round + 1, next, tid);
+                    stageBIQ4_XS(
+                            uTile, sU, kv, upExperts, firstRow, rowBytes, round + 1, next, tid);
+                }
+                for (int b = 0; b < 2; b++) {
+                    for (int j = 0; j < 2; j++) {
+                        int bOff = (buf * 2 + b) * B_WORDS * 4 + (warp * 2 + j) * 256;
+                        int sCol = buf * 256 + b * 128 + warp * 16 + j * 8 + colInWarp;
+                        byte[] fg = ctx.mmaLoadBInt8(gTile, 32, bOff);
+                        byte[] fu = ctx.mmaLoadBInt8(uTile, 32, bOff);
+                        float g0 = sG[sCol];
+                        float g1 = sG[sCol + 1];
+                        float u0 = sU[sCol];
+                        float u1 = sU[sCol + 1];
+                        for (int t = 0; t < SUB_TILES; t++) {
+                            if (t < activeSub) {
+                                byte[] fa =
+                                        ctx.mmaLoadAInt8(
+                                                aTile, 32, (buf * 2 + b) * A_WORDS * 4 + t * 512);
+                                int sRow = buf * 2 * TILE_ROWS + b * TILE_ROWS + t * 16 + rowInWarp;
+                                float dA0 = sA[sRow];
+                                float dA1 = sA[sRow + 8];
+                                int[] dg =
+                                        ctx.mmaInt8(
+                                                fa, fg, ctx.mmaFragmentInt(0), MMAShape.M16N8K32);
+                                int[] du =
+                                        ctx.mmaInt8(
+                                                fa, fu, ctx.mmaFragmentInt(0), MMAShape.M16N8K32);
+                                int o = t * 8 + j * 4;
+                                gate[o] += dA0 * (float) dg[0] * g0;
+                                gate[o + 1] += dA0 * (float) dg[1] * g1;
+                                gate[o + 2] += dA1 * (float) dg[2] * g0;
+                                gate[o + 3] += dA1 * (float) dg[3] * g1;
+                                up[o] += dA0 * (float) du[0] * u0;
+                                up[o + 1] += dA0 * (float) du[1] * u1;
+                                up[o + 2] += dA1 * (float) du[2] * u0;
+                                up[o + 3] += dA1 * (float) du[3] * u1;
+                            }
+                        }
+                    }
+                }
+                if (round + 1 < rounds) {
+                    ctx.asyncCopyWaitGroup(0);
+                }
+                ctx.localBarrier();
+            }
+
+            for (int t = 0; t < SUB_TILES; t++) {
+                for (int j = 0; j < 2; j++) {
+                    int col = blockCol + warp * 16 + j * 8 + colInWarp;
+                    for (int e = 0; e < 4; e++) {
+                        int row = t * 16 + rowInWarp + 8 * (e >> 1);
+                        if (row < rows) {
+                            float g = gate[t * 8 + j * 4 + e];
+                            hidden.set(
+                                    (rowStart + row) * hiddenDim + col + (e & 1),
+                                    g / (1.0f + TornadoMath.exp(-g)) * up[t * 8 + j * 4 + e]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /** {@link #groupedDownQ8_0} over stacked Q4_K experts. */
     public static void groupedDownQ4_K(
             KernelContext ctx,

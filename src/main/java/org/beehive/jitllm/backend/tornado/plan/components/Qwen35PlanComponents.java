@@ -150,7 +150,12 @@ public class Qwen35PlanComponents
 
     @Override
     public ActivationTaskGraph batchDecodeActivation(String lastBatchLayerId) {
-        return new Qwen35BatchDecodeActivation(state, weights, config, lastBatchLayerId);
+        Qwen35FeedForward feedForward = feedForward();
+        Object[] relayed =
+                feedForward == null || feedForward.frame() == null
+                        ? new Object[0]
+                        : feedForward.frame().recurrent();
+        return new Qwen35BatchDecodeActivation(state, weights, config, lastBatchLayerId, relayed);
     }
 
     @Override

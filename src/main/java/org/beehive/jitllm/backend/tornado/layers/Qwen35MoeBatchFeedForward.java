@@ -183,6 +183,7 @@ public final class Qwen35MoeBatchFeedForward implements Qwen35BatchFeedForward {
                     case Q4_K -> Qwen35MoeBatchKernels::groupedGateUpQ4_K;
                     case Q5_K -> Qwen35MoeBatchKernels::groupedGateUpQ5_K;
                     case Q6_K -> Qwen35MoeBatchKernels::groupedGateUpQ6_K;
+                    case IQ4_XS -> Qwen35MoeBatchKernels::groupedGateUpIQ4_XS;
                     default -> throw unsupported(gate, "routed gate and up");
                 },
                 context,

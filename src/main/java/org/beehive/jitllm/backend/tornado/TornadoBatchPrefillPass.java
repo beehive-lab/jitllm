@@ -360,7 +360,7 @@ public final class TornadoBatchPrefillPass {
                     (System.nanoTime() - embStart) / 1e6);
         }
         long stageStart = TIME_STAGING ? System.nanoTime() : 0L;
-        model.stageBatchDeviceInputs(state, tokens, chunkSize);
+        model.stageBatchDeviceInputs(state, tokens, startPos, chunkSize);
         if (TIME_STAGING) {
             LOGGER.log(
                     System.Logger.Level.INFO,
@@ -392,7 +392,7 @@ public final class TornadoBatchPrefillPass {
 
         // The same per-token staging the single-token pass does first: a family with a device input
         // besides the token embedding needs it on every decode step, batched plan or not.
-        model.stagePerTokenDeviceInputs(state, token);
+        model.stagePerTokenDeviceInputs(state, token, position);
 
         switch (weights.getTokenEmbeddingTable().dataType()) {
             case F16 -> {
