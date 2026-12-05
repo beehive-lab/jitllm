@@ -24,6 +24,7 @@ import java.util.Set;
 import java.util.function.IntConsumer;
 import org.beehive.jitllm.inference.CancellableTokenConsumer;
 import org.beehive.jitllm.inference.sampler.Sampler;
+import org.beehive.jitllm.inference.sampler.SamplingParams;
 import org.beehive.jitllm.model.Model;
 import org.beehive.jitllm.model.format.ChatFormat;
 import org.beehive.jitllm.runtime.diagnostics.DiagnosticCode;
@@ -214,12 +215,25 @@ final class DelegatingSession implements GenerationSession {
         // Consumed by this turn's prompt, or superseded by a conversation-form request.
         carriedHistory = List.of();
 
-        Sampler sampler =
-                Sampler.selectSampler(
-                        model.configuration().vocabularySize(),
+        SamplingParams sampling =
+                new SamplingParams(
                         request.temperature(),
                         request.topP(),
+                        request.topK(),
+                        request.minP(),
+                        request.repeatPenalty(),
+                        request.presencePenalty(),
+                        request.frequencyPenalty(),
                         request.seed() != null ? request.seed() : System.nanoTime());
+        // Device-side argmax returns a token id and never shows the host the scores, so a
+        // processor here would be skipped without a word. Refuse instead.
+        if (!sampling.isPlain() && Boolean.getBoolean("jitllm.deviceSample")) {
+            throw new IllegalArgumentException(
+                    DiagnosticCode.REQUEST_INVALID.prefix()
+                            + "topK, minP and the penalties need host sampling, but"
+                            + " -Djitllm.deviceSample=true samples on the device");
+        }
+        Sampler sampler = Sampler.select(model.configuration().vocabularySize(), sampling);
 
         // Tool-aware stop handling is a consequence of attaching tools, never an independent
         // choice, and the facade never exposes a stop-token set [§6].
