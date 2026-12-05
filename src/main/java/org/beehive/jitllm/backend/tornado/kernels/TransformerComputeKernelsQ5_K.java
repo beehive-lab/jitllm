@@ -242,6 +242,21 @@ public final class TransformerComputeKernelsQ5_K {
         return (sc << 8) | m;
     }
 
+    /**
+     * {@link #scaleAndMin} of sub-block {@code subBlock} from the twelve scale bytes held as three
+     * little-endian words: byte {@code i} is byte {@code i & 3} of word {@code i >> 2}.
+     */
+    private static int scaleAndMinFromWords(int s0, int s1, int s2, int subBlock) {
+        int shift = (subBlock & 3) << 3;
+        int low = subBlock < 4 ? 1 : 0;
+        int a = ((low == 1 ? s0 : s1) >>> shift) & 0xFF;
+        int b = ((low == 1 ? s1 : s2) >>> shift) & 0xFF;
+        int c = (s0 >>> shift) & 0xFF;
+        int sc = low * (a & 63) + (1 - low) * ((b & 0xF) | ((c >> 6) << 4));
+        int m = low * (b & 63) + (1 - low) * (((b >> 4) & 0xF) | ((a >> 6) << 4));
+        return (sc << 8) | m;
+    }
+
     /** One row's dot product against {@code x}, reduced across a 32-lane subgroup. */
     private static float rowDotSimd32(
             KernelContext context, FloatArray x, ByteArray w, int n, int rowId) {
@@ -328,14 +343,21 @@ public final class TransformerComputeKernelsQ5_K {
      *
      * <p>The fifth bits are brought down by shifts decided by the run index, constant amounts, as
      * {@link #decode} brings its own down: a variable shift of a loaded value is what TornadoVM's
-     * CUDA backend cannot lower.
+     * CUDA backend cannot lower. The weight bytes and the twelve scale bytes are read as whole
+     * words, not byte by byte: the matrix-vector kernels are bound by the number of load
+     * instructions, not by bytes.
      */
     private static float dot8(
             ByteArray w, int blockByteOffset, int pairIndex, int posInRun, FloatArray x, int xAt) {
         float d = w.getHalfFloat(blockByteOffset).getFloat32();
         float dmin = w.getHalfFloat(blockByteOffset + 2).getFloat32();
-        int lowPacked = scaleAndMin(w, blockByteOffset + SCALES_OFFSET, pairIndex * 2);
-        int highPacked = scaleAndMin(w, blockByteOffset + SCALES_OFFSET, pairIndex * 2 + 1);
+        // The twelve scale bytes as three words, byte i of word i / 4: sub-blocks 2 * pairIndex
+        // and 2 * pairIndex + 1 decoded from them as scaleAndMin decodes them from the bytes.
+        int s0 = w.getInt(blockByteOffset + SCALES_OFFSET);
+        int s1 = w.getInt(blockByteOffset + SCALES_OFFSET + 4);
+        int s2 = w.getInt(blockByteOffset + SCALES_OFFSET + 8);
+        int lowPacked = scaleAndMinFromWords(s0, s1, s2, pairIndex * 2);
+        int highPacked = scaleAndMinFromWords(s0, s1, s2, pairIndex * 2 + 1);
         float lowScale = d * (lowPacked >> 8);
         float lowMinimum = dmin * (lowPacked & 0xFF);
         float highScale = d * (highPacked >> 8);
@@ -345,14 +367,10 @@ public final class TransformerComputeKernelsQ5_K {
         int qhAt = blockByteOffset + QH_OFFSET + posInRun;
         float sum = 0.0f;
         for (int g = 0; g < 8; g += 4) {
-            // Four bytes at a time, as words of two two-byte loads: the block is 176 bytes and
-            // both offsets add multiples of eight, so every address is even.
-            int qsWord =
-                    (w.getHalfFloat(qsAt + g).getHalfFloatValue() & 0xFFFF)
-                            | ((w.getHalfFloat(qsAt + g + 2).getHalfFloatValue() & 0xFFFF) << 16);
-            int qhWord =
-                    (w.getHalfFloat(qhAt + g).getHalfFloatValue() & 0xFFFF)
-                            | ((w.getHalfFloat(qhAt + g + 2).getHalfFloatValue() & 0xFFFF) << 16);
+            // Four bytes at a time, as one word: the block is 176 bytes and both offsets add
+            // multiples of four.
+            int qsWord = w.getInt(qsAt + g);
+            int qhWord = w.getInt(qhAt + g);
             if (pairIndex >= 2) {
                 qhWord = qhWord >>> 4;
             }
