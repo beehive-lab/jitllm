@@ -204,3 +204,19 @@ formats do. Tool-call parsing, stop tokens and the prompt form stay with the fam
 The renderer covers the Jinja subset chat templates use and refuses anything else with the template
 line; `ChatTemplateConformanceTest` holds it to the Jinja2 renders under
 `src/test/resources/chat-templates` byte for byte.
+
+## Diagnostics
+
+**Performance cliffs.** When a session first prepares its plan, configurations that run correctly but
+much slower than they could are logged once per process as warnings (stderr by default), each with a code and the fix:
+`GPUL-PERF-001` JIT compiler disabled, `002` CPU path without the Vector API, `003` native image on
+the CPU path, `004` batched prefill off on a GPU, `005` CUDA graphs off on CUDA, `006` FP32 key/value
+cache forced where FP16 runs, `007` native image on Metal. `-Djitllm.performanceWarnings=false`
+silences the warning; the JFR event below is still written. Warnings go through `System.Logger`, so they follow
+the application's logging configuration.
+
+**Flight Recorder events** (free unless a recording is on, e.g. `-XX:StartFlightRecording` or
+`jcmd <pid> JFR.start`): `jitllm.ModelLoad` (file, architecture, weights, GPU, context length, file
+size; duration = load), `jitllm.Generation` (prompt and generated tokens, prefill and decode time,
+decode tokens/s, finish reason; duration = the `generate` call) and `jitllm.PerformanceCliff`
+(code, problem, remedy). `jfr print --events jitllm.Generation recording.jfr` lists them.
