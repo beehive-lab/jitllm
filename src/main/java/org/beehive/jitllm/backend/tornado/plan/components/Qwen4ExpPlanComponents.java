@@ -60,6 +60,7 @@ public final class Qwen4ExpPlanComponents extends Qwen35MoePlanComponents {
                 model.experts(),
                 weights.experts(),
                 config().dim(),
+                config().numberOfLayers(),
                 Qwen4ExpFrame.token(state.workspace, weights, config(), model.hyperparameters()));
     }
 

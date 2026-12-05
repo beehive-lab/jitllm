@@ -22,11 +22,13 @@ import java.util.function.UnaryOperator;
 import org.beehive.jitllm.backend.tornado.kernels.Lfm2Kernels;
 import org.beehive.jitllm.backend.tornado.kernels.Qwen35MoeKernels;
 import org.beehive.jitllm.backend.tornado.kernels.Qwen4ExpKernels;
+import org.beehive.jitllm.backend.tornado.kernels.TransformerComputeKernelsQ4_K;
 import org.beehive.jitllm.backend.tornado.scheduling.WorkerGridFactory;
 import org.beehive.jitllm.backend.tornado.tensor.TornadoTensor;
 import org.beehive.jitllm.backend.tornado.workspace.TornadoWorkspace;
 import org.beehive.jitllm.inference.weights.Qwen35ExpertWeights;
 import org.beehive.jitllm.model.qwen35moe.Qwen35Experts;
+import org.beehive.jitllm.runtime.tensor.DataType;
 import uk.ac.manchester.tornado.api.GridScheduler;
 import uk.ac.manchester.tornado.api.KernelContext;
 import uk.ac.manchester.tornado.api.TaskGraph;
@@ -56,17 +58,31 @@ public final class Qwen4ExpFeedForward implements Qwen35FeedForward {
     private final int dim;
     private final Qwen4ExpFrame frame;
 
+    /**
+     * Whether the routed down projection runs a SIMD group per slot ({@code
+     * expertDownResidualQ4_KWarpPerSlot}): every layer's down tensor Q4_K, which the grid, set once
+     * for all layers, needs.
+     */
+    private final boolean warpDown;
+
     public Qwen4ExpFeedForward(
             TornadoWorkspace ws,
             Qwen35Experts experts,
             Qwen35ExpertWeights<TornadoTensor> tensors,
             int dim,
+            int layers,
             Qwen4ExpFrame frame) {
         this.ws = ws;
         this.experts = experts;
         this.tensors = tensors;
         this.dim = dim;
         this.frame = frame;
+        this.warpDown =
+                experts.used() <= TransformerComputeKernelsQ4_K.MAX_SLOTS
+                        // The trunk's layers: the multi-token-prediction block after them is
+                        // stacked here too, in its own type, and never runs.
+                        && java.util.Arrays.stream(tensors.downExperts(), 0, layers)
+                                .allMatch(t -> t.dataType() == DataType.Q4_K);
     }
 
     @Override
@@ -261,6 +277,23 @@ public final class Qwen4ExpFeedForward implements Qwen35FeedForward {
             int slots) {
         FloatArray x = ws.wrapX;
         ByteArray d = down.asByteArray();
+        // The routed experts only: the shared expert comes through here too, as one slot.
+        if (warpDown && down.dataType() == DataType.Q4_K && slots == experts.used()) {
+            // A SIMD group per slot over four rows (grid: downGrid).
+            layer.task(
+                    name,
+                    TransformerComputeKernelsQ4_K::expertDownResidualQ4_KWarpPerSlot,
+                    c,
+                    hb,
+                    x,
+                    d,
+                    selected,
+                    weights,
+                    dim,
+                    hidden,
+                    slots);
+            return;
+        }
         switch (down.dataType()) {
             case IQ4_XS ->
                     layer.task(
@@ -381,8 +414,18 @@ public final class Qwen4ExpFeedForward implements Qwen35FeedForward {
                 prefix + "moe_gate_up", Qwen4ExpTasks.groups(experts.used() * experts.hiddenDim()));
         scheduler.addWorkerGrid(
                 prefix + "moe_shared_gate_up", Qwen4ExpTasks.groups(experts.sharedHiddenDim()));
-        scheduler.addWorkerGrid(prefix + "moe_down", Qwen4ExpTasks.groups(dim));
+        scheduler.addWorkerGrid(prefix + "moe_down", downGrid(experts.used()));
         scheduler.addWorkerGrid(prefix + "moe_shared_down", Qwen4ExpTasks.groups(dim));
+    }
+
+    private WorkerGrid downGrid(int used) {
+        if (warpDown) {
+            int groups =
+                    (dim + TransformerComputeKernelsQ4_K.SIMDGROUP_ROWS - 1)
+                            / TransformerComputeKernelsQ4_K.SIMDGROUP_ROWS;
+            return WorkerGridFactory.genericWorker(groups * 32 * used, 32 * used);
+        }
+        return Qwen4ExpTasks.groups(dim);
     }
 
     private static WorkerGrid warpWorker(int warps) {
