@@ -33,15 +33,20 @@ import org.beehive.jitllm.api.TextGenerationModel;
  * context, so requests run one at a time. The session owns the KV lease, the execution plan, the
  * chat template and the incremental decode, which is why none of that appears here.
  *
- * <p>Each request is independent: the server's endpoints carry the whole conversation in {@code
- * messages}, so the session is {@link GenerationSession#reset() reset} before every generation
- * rather than accumulating history of its own.
+ * <p>Each request carries the whole conversation in {@code messages}, and the session keeps the
+ * key/value cache of the last one. A request that continues it (the next turn of a chat, which
+ * repeats the conversation so far) feeds only the new tokens; any other request starts over.
+ * Correctness does not depend on the previous request: what the session holds is reused only when
+ * it is a token-for-token prefix of the new input. {@code -Djitllm.server.promptCache=false} resets
+ * the session before every request instead.
  */
 public final class InferenceService {
 
     private final LocalModel model;
     private final GenerationSession session;
     private final Object lock = new Object();
+    private final boolean promptCache =
+            !"false".equalsIgnoreCase(System.getProperty("jitllm.server.promptCache"));
 
     public InferenceService(LocalModel model) {
         this.model = model;
@@ -65,8 +70,23 @@ public final class InferenceService {
     public record Request(
             List<ChatMessage> messages, int maxTokens, float temperature, float topP, long seed) {}
 
-    /** Result of a generation: the text and the token counts (for {@code usage}). */
-    public record Result(String text, int promptTokens, int completionTokens, boolean stopped) {}
+    /**
+     * Result of a generation: the text and the token counts (for {@code usage}).
+     *
+     * @param promptTokens the whole prompt, cached part included
+     * @param cachedPromptTokens how much of the prompt the session already held
+     */
+    public record Result(
+            String text,
+            int promptTokens,
+            int completionTokens,
+            boolean stopped,
+            int cachedPromptTokens) {
+
+        public Result(String text, int promptTokens, int completionTokens, boolean stopped) {
+            this(text, promptTokens, completionTokens, stopped, 0);
+        }
+    }
 
     /**
      * Generate a completion. If {@code onToken} is non-null each decoded token's text is streamed
@@ -74,7 +94,9 @@ public final class InferenceService {
      */
     public Result generate(Request req, java.util.function.Consumer<String> onToken) {
         synchronized (lock) {
-            session.reset();
+            if (!promptCache) {
+                session.reset();
+            }
             GenerationRequest.Builder builder =
                     GenerationRequest.builder()
                             .messages(req.messages())
@@ -91,11 +113,13 @@ public final class InferenceService {
                         });
             }
             GenerationResult result = session.generate(builder.build());
+            int cached = result.timings().reusedPromptTokens();
             return new Result(
                     result.text(),
-                    result.promptTokens(),
+                    result.promptTokens() + cached,
                     result.generatedTokens(),
-                    result.finishReason() == FinishReason.STOP_TOKEN);
+                    result.finishReason() == FinishReason.STOP_TOKEN,
+                    cached);
         }
     }
 

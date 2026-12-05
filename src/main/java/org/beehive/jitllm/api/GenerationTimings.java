@@ -38,13 +38,37 @@ public final class GenerationTimings {
     private final Duration decode;
     private final int promptTokens;
     private final int generatedTokens;
+    private final int reusedPromptTokens;
 
     public GenerationTimings(
             Duration prefill, Duration decode, int promptTokens, int generatedTokens) {
+        this(prefill, decode, promptTokens, generatedTokens, 0);
+    }
+
+    /**
+     * @param reusedPromptTokens prompt tokens the session already held in its key/value cache and
+     *     did not feed again
+     */
+    public GenerationTimings(
+            Duration prefill,
+            Duration decode,
+            int promptTokens,
+            int generatedTokens,
+            int reusedPromptTokens) {
         this.prefill = prefill == null ? Duration.ZERO : prefill;
         this.decode = decode == null ? Duration.ZERO : decode;
         this.promptTokens = promptTokens;
         this.generatedTokens = generatedTokens;
+        this.reusedPromptTokens = reusedPromptTokens;
+    }
+
+    /**
+     * Prompt tokens served from the session's cache instead of being fed again. The full prompt is
+     * {@code reusedPromptTokens() + } {@link GenerationResult#promptTokens()}, which counts only
+     * the tokens fed.
+     */
+    public int reusedPromptTokens() {
+        return reusedPromptTokens;
     }
 
     /** Time spent consuming the prompt. */
