@@ -21,6 +21,7 @@ import java.util.Arrays;
 import org.beehive.jitllm.backend.tornado.workspace.TornadoWorkspace;
 import org.beehive.jitllm.backend.tornado.workspace.TornadoWorkspaces;
 import org.beehive.jitllm.model.Configuration;
+import org.beehive.jitllm.model.qwen35.Qwen35Configuration;
 import org.beehive.jitllm.model.qwen35moe.Qwen35Experts;
 import org.beehive.jitllm.model.qwen4exp.Qwen4ExpHyperparameters;
 import org.beehive.jitllm.tensor.standard.ArrayFloatTensor;
@@ -136,7 +137,7 @@ public final class Qwen4ExpState extends Qwen35MoeState {
         if (workspace.wrapX != null) {
             allocateDevice(workspace, dim, experts, hp);
             if (prefillBatchWidth > 1) {
-                allocateDeviceBatch(workspace, dim, hp, prefillBatchWidth);
+                allocateDeviceBatch(workspace, config, hp, prefillBatchWidth);
             }
         }
     }
@@ -167,8 +168,24 @@ public final class Qwen4ExpState extends Qwen35MoeState {
 
     /** The same scratch a chunk wide, row-major. */
     private static void allocateDeviceBatch(
-            TornadoWorkspace ws, int dim, Qwen4ExpHyperparameters hp, int batch) {
+            TornadoWorkspace ws, Configuration config, Qwen4ExpHyperparameters hp, int batch) {
+        int dim = config.dim();
         int hcDim = hp.hcDim(dim);
+        // The tensor-core projections' scratch, sized by Qwen35State for the trunk's widest
+        // input (hiddenDim), grown to the hyper-connections': the down and inject projections read
+        // the wide residual (hcDim), the up projection's decoded weight is hcDim x lowRank.
+        if (hcDim > config.hiddenDim()) {
+            int padded = ((batch + 15) / 16) * 16;
+            ws.wrapHbFP16BatchMMA = TornadoWorkspaces.halfFloats(padded * hcDim);
+            if (Qwen35Configuration.dequantGemmWidth(batch)) {
+                ws.wrapQ8ActBatch = TornadoWorkspaces.bytes(batch * hcDim);
+                ws.wrapQ8ActScales = TornadoWorkspaces.floats(batch * hcDim / 32);
+            }
+        }
+        if (Qwen35Configuration.dequantGemmWidth(batch)
+                && (long) hcDim * hp.hcLowRank() > (long) config.hiddenDim() * dim) {
+            ws.wrapDequantScratchFP16 = TornadoWorkspaces.halfFloats(hcDim * hp.hcLowRank());
+        }
         ws.wrapHcResidualBatch = TornadoWorkspaces.floats(batch * hcDim);
         ws.wrapHcNormedBatch = TornadoWorkspaces.floats(batch * hcDim);
         ws.wrapHcLowBatch = TornadoWorkspaces.floats(batch * hp.hcLowRank());

@@ -219,6 +219,12 @@ public class Qwen35BatchPrefillLayers
      */
     private final java.util.Set<String> residualPasses = new java.util.LinkedHashSet<>();
 
+    /**
+     * The layer frame's projections this class placed (qwen4exp's hyper-connection and PLE ones),
+     * qualified, to their outputs: their grids come from {@link #matVecWorker} like the trunk's.
+     */
+    private final java.util.Map<String, Integer> frameProjections = new java.util.LinkedHashMap<>();
+
     /** The int8 pair's activation quantizations, with their lane counts. */
     private final java.util.Map<String, Integer> quantizeTasks = new java.util.LinkedHashMap<>();
 
@@ -698,7 +704,8 @@ public class Qwen35BatchPrefillLayers
             return state.workspace.wrapNormedFP16Batch;
         }
         // Named as the Q4_0 paths name their conversion: attn_output_fp16, ffn_down_fp16.
-        String convert = task.replace("_proj", "_fp16");
+        // A task without the suffix (the qwen4exp hyper-connection projections) gets it appended.
+        String convert = task.contains("_proj") ? task.replace("_proj", "_fp16") : task + "_fp16";
         fp16Converts.put(family.batchLayer(layer) + "." + convert, batchSize * inputs);
         graph.task(
                 convert,
@@ -2005,6 +2012,27 @@ public class Qwen35BatchPrefillLayers
 
         Qwen35LayerFrame frame = frame();
         if (frame != null) {
+            frame.batchProjector(
+                    (graph, task, w, x, out, inputs, outputs) -> {
+                        frameProjections.put(family.batchLayer(layerIndex) + "." + task, outputs);
+                        if (task.endsWith("hc_down")) {
+                            // The frame re-normalizes into the same buffer before each block's
+                            // down projection, so an earlier quantization of it is stale.
+                            quantizedInput = null;
+                        }
+                        projection(
+                                graph,
+                                layerIndex,
+                                task,
+                                "hyper-connection",
+                                w,
+                                x,
+                                out,
+                                inputs,
+                                outputs,
+                                false,
+                                false);
+                    });
             frame.appendBlockInput(layer, context, layerIndex, false, name -> name);
             prepareNormed(
                     layer, layerIndex, "attn_rms_apply", normedNeedsQuantizing(layerIndex, false));
@@ -3436,6 +3464,9 @@ public class Qwen35BatchPrefillLayers
         }
         for (String task : residualPasses) {
             scheduler.addWorkerGrid(task, residualAdd);
+        }
+        for (var entry : frameProjections.entrySet()) {
+            scheduler.addWorkerGrid(entry.getKey(), matVecWorker(entry.getKey(), entry.getValue()));
         }
     }
 

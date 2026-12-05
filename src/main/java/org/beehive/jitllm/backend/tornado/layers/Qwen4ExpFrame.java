@@ -187,6 +187,16 @@ public final class Qwen4ExpFrame implements Qwen35LayerFrame {
         return hp.hcDim(dim);
     }
 
+    /** The batched-prefill layer graph's projector; null for the single-token frame. */
+    private BatchProjector projector;
+
+    @Override
+    public void batchProjector(BatchProjector projector) {
+        if (batch) {
+            this.projector = projector;
+        }
+    }
+
     private boolean pleAt(int layerIndex) {
         return weights.ple != null && layerIndex == hp.pleLayer();
     }
@@ -200,7 +210,9 @@ public final class Qwen4ExpFrame implements Qwen35LayerFrame {
             FloatArray out,
             int n,
             int d) {
-        if (batch) {
+        if (projector != null) {
+            projector.project(graph, name, w, in, out, n, d);
+        } else if (batch) {
             Qwen4ExpTasks.matVecBatch(graph, name, context, w, in, out, n, d, info);
         } else {
             Qwen4ExpTasks.matVec(graph, name, context, w, in, out, n, d);
@@ -439,22 +451,29 @@ public final class Qwen4ExpFrame implements Qwen35LayerFrame {
         }
         for (String p : new String[] {"attn_hc_", "ffn_hc_"}) {
             scheduler.addWorkerGrid(prefix + p + "norm", Qwen4ExpTasks.groups(rows * hc));
-            scheduler.addWorkerGrid(prefix + p + "down", projection(hcDim(), lowRank));
+            projectionGrid(scheduler, prefix + p + "down", hcDim(), lowRank);
             scheduler.addWorkerGrid(prefix + p + "act", Qwen4ExpTasks.elementwise(rows * lowRank));
-            scheduler.addWorkerGrid(prefix + p + "up", projection(lowRank, hcDim()));
+            projectionGrid(scheduler, prefix + p + "up", lowRank, hcDim());
             scheduler.addWorkerGrid(prefix + p + "collapse", Qwen4ExpTasks.elementwise(rows * dim));
-            scheduler.addWorkerGrid(prefix + p + "inject", projection(hcDim(), hc));
+            projectionGrid(scheduler, prefix + p + "inject", hcDim(), hc);
             scheduler.addWorkerGrid(
                     prefix + p + "combine", Qwen4ExpTasks.elementwise(rows * hcDim()));
         }
         if (pleAt(layerIndex)) {
-            scheduler.addWorkerGrid(prefix + "ple_key", projection(hp.pleEmbeddingDim(), hcDim()));
-            scheduler.addWorkerGrid(prefix + "ple_value", projection(hp.pleEmbeddingDim(), dim));
+            projectionGrid(scheduler, prefix + "ple_key", hp.pleEmbeddingDim(), hcDim());
+            projectionGrid(scheduler, prefix + "ple_value", hp.pleEmbeddingDim(), dim);
             scheduler.addWorkerGrid(prefix + "ple_norm_key", Qwen4ExpTasks.groups(rows * hc));
             scheduler.addWorkerGrid(prefix + "ple_norm_query", Qwen4ExpTasks.groups(rows * hc));
             scheduler.addWorkerGrid(prefix + "ple_gate", Qwen4ExpTasks.groups(rows * hc));
             scheduler.addWorkerGrid(prefix + "ple_norm_conv", Qwen4ExpTasks.groups(rows * hc));
             scheduler.addWorkerGrid(prefix + "ple_conv", Qwen4ExpTasks.elementwise(hcDim()));
+        }
+    }
+
+    /** Registers a projection's grid, unless the layer graph's projector scheduled it. */
+    private void projectionGrid(GridScheduler scheduler, String name, int n, int d) {
+        if (projector == null) {
+            scheduler.addWorkerGrid(name, projection(n, d));
         }
     }
 

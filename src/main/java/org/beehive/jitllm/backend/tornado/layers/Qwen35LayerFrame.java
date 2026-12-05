@@ -41,6 +41,29 @@ import uk.ac.manchester.tornado.api.TaskGraph;
 // @formatter:on
 public interface Qwen35LayerFrame {
 
+    /**
+     * A chunk-wide projection {@code out[b] = w . x[b]} of {@code outputs} over {@code inputs}, by
+     * whatever kernel the layer graph picks for its own projections (the int8 or FP16 tensor-core
+     * GEMMs where the shape tiles), which also schedules it.
+     */
+    @FunctionalInterface
+    interface BatchProjector {
+        void project(
+                TaskGraph graph,
+                String task,
+                org.beehive.jitllm.backend.tornado.tensor.TornadoTensor w,
+                uk.ac.manchester.tornado.api.types.arrays.FloatArray x,
+                uk.ac.manchester.tornado.api.types.arrays.FloatArray out,
+                int inputs,
+                int outputs);
+    }
+
+    /**
+     * The batched-prefill layer graph's projector, for the layer about to be appended; a frame that
+     * projects through it registers no grids of its own for those tasks. Default: unused.
+     */
+    default void batchProjector(BatchProjector projector) {}
+
     /** Before layer {@code layerIndex}'s mixer ({@code feedForward} false) or feed-forward. */
     void appendBlockInput(
             TaskGraph layer,
