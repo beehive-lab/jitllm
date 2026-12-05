@@ -440,6 +440,52 @@ public final class TransformerComputeKernelsQ5_K {
         }
     }
 
+    // @formatter:off
+    /**
+     * {@code output[row] = w[row]·x}, one warp per row and {@code
+     * Gemma4Kernels.WARP_ROWS_PER_GROUP} rows per workgroup. Lane {@code l} takes the 16-weight
+     * units {@code l, l + 32, ...} of its row — eight positions of one 32-byte nibble run, both its
+     * sub-blocks — through {@link #dot8}, so neighbouring lanes read neighbouring bytes of a block;
+     * a shuffle tree sums the lanes. The generic kernel gives every row a workgroup and a
+     * shared-memory tree. Same products; the sum is reassociated across lanes. Example:
+     * Qwen4-35B-A3B's delta-net qkv and gate projections, 8192 and 4096 rows over {@code n = 2048}:
+     * four units a lane. Worker: {@code ceil(d / 8) * 256} lanes, local 256.
+     */
+    // @formatter:on
+    public static void matrixVectorQ5_KWarp(
+            KernelContext context, FloatArray x, FloatArray output, ByteArray w, int n, int d) {
+        int warp = context.localIdx >> 5;
+        int lane = context.localIdx & 31;
+        int rowId = context.groupIdx * Gemma4Kernels.WARP_ROWS_PER_GROUP + warp;
+        if (rowId >= d) {
+            return;
+        }
+        int blocks = n / QK_K;
+        int rowByteOffset = rowId * blocks * BLOCK_BYTES;
+        float sum = 0.0f;
+        for (int unit = lane; unit < blocks * 16; unit += 32) {
+            int block = unit >> 4;
+            int pair = (unit >> 2) & 3;
+            int pos = (unit & 3) * 8;
+            sum +=
+                    dot8(
+                            w,
+                            rowByteOffset + block * BLOCK_BYTES,
+                            pair,
+                            pos,
+                            x,
+                            block * QK_K + pair * 64 + pos);
+        }
+        sum += context.simdShuffleDown(sum, 16);
+        sum += context.simdShuffleDown(sum, 8);
+        sum += context.simdShuffleDown(sum, 4);
+        sum += context.simdShuffleDown(sum, 2);
+        sum += context.simdShuffleDown(sum, 1);
+        if (lane == 0) {
+            output.set(rowId, sum);
+        }
+    }
+
     /** Subgroup-shuffle variant of {@link #matrixVectorGenericQ5_K}. */
     public static void matrixVectorGenericQ5_KSimd32(
             KernelContext context, FloatArray x, FloatArray output, ByteArray w, int n, int d) {

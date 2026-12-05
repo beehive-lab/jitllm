@@ -20,6 +20,7 @@ package org.beehive.jitllm.backend.tornado.layers;
 import java.util.ArrayList;
 import java.util.List;
 import org.beehive.jitllm.backend.tornado.device.TornadoDevices;
+import org.beehive.jitllm.backend.tornado.kernels.Gemma4Kernels;
 import org.beehive.jitllm.backend.tornado.kernels.Qwen35AttentionKernels;
 import org.beehive.jitllm.backend.tornado.kernels.Qwen35DeltaNetKernels;
 import org.beehive.jitllm.backend.tornado.kernels.Qwen3Kernels;
@@ -639,6 +640,18 @@ public class Qwen35FFNLayers
                             n,
                             d,
                             matVecLocal());
+                } else if (!residual && warpQ5_K()) {
+                    // A warp per row, eight rows a workgroup (grid: projWorker).
+                    warpQ5_KTasks().add(layer + "." + task);
+                    graph.task(
+                            tn(task),
+                            TransformerComputeKernelsQ5_K::matrixVectorQ5_KWarp,
+                            context,
+                            x,
+                            out,
+                            w.asByteArray(),
+                            n,
+                            d);
                 } else if (residual) {
                     graph.task(
                             tn(task),
@@ -2381,6 +2394,24 @@ public class Qwen35FFNLayers
         return simdgroupQ4_KTasks;
     }
 
+    /** The decode tasks on {@code matrixVectorQ5_KWarp}, with its eight-rows-a-workgroup grid. */
+    private java.util.Set<String> warpQ5_KTasks;
+
+    private java.util.Set<String> warpQ5_KTasks() {
+        if (warpQ5_KTasks == null) {
+            warpQ5_KTasks = new java.util.HashSet<>();
+        }
+        return warpQ5_KTasks;
+    }
+
+    /**
+     * Whether Q5_K projections without a residual run a warp per row: on CUDA, as LFM2's warp
+     * expert kernels ({@link Lfm2Layers#warpExperts}).
+     */
+    private static boolean warpQ5_K() {
+        return Lfm2Layers.warpExperts();
+    }
+
     /**
      * Whether {@code w} runs the SIMD-group Q4_K kernels: Q4_K where a 32-lane shuffle is verified.
      */
@@ -2393,6 +2424,11 @@ public class Qwen35FFNLayers
      * {@link #matVecWorker}, or the prepacked kernels' grid where the task's weight is prepacked.
      */
     private WorkerGrid projWorker(int layer, String task, int rows) {
+        if (warpQ5_KTasks().contains(layer + "." + task)) {
+            int rowsPerGroup = Gemma4Kernels.WARP_ROWS_PER_GROUP;
+            return WorkerGridFactory.genericWorker(
+                    (rows + rowsPerGroup - 1) / rowsPerGroup * 256, 256);
+        }
         if (simdgroupQ4_KTasks().contains(layer + "." + task)) {
             int rowsPerGroup = TransformerComputeKernelsQ4_K.SIMDGROUP_GROUP_ROWS;
             int threads = 32 * TransformerComputeKernelsQ4_K.SIMDGROUPS;
