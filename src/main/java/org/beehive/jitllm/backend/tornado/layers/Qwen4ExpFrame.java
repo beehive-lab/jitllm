@@ -439,17 +439,17 @@ public final class Qwen4ExpFrame implements Qwen35LayerFrame {
         }
         for (String p : new String[] {"attn_hc_", "ffn_hc_"}) {
             scheduler.addWorkerGrid(prefix + p + "norm", Qwen4ExpTasks.groups(rows * hc));
-            scheduler.addWorkerGrid(prefix + p + "down", projection(lowRank));
+            scheduler.addWorkerGrid(prefix + p + "down", projection(hcDim(), lowRank));
             scheduler.addWorkerGrid(prefix + p + "act", Qwen4ExpTasks.elementwise(rows * lowRank));
-            scheduler.addWorkerGrid(prefix + p + "up", projection(hcDim()));
+            scheduler.addWorkerGrid(prefix + p + "up", projection(lowRank, hcDim()));
             scheduler.addWorkerGrid(prefix + p + "collapse", Qwen4ExpTasks.elementwise(rows * dim));
-            scheduler.addWorkerGrid(prefix + p + "inject", projection(hc));
+            scheduler.addWorkerGrid(prefix + p + "inject", projection(hcDim(), hc));
             scheduler.addWorkerGrid(
                     prefix + p + "combine", Qwen4ExpTasks.elementwise(rows * hcDim()));
         }
         if (pleAt(layerIndex)) {
-            scheduler.addWorkerGrid(prefix + "ple_key", projection(hcDim()));
-            scheduler.addWorkerGrid(prefix + "ple_value", projection(dim));
+            scheduler.addWorkerGrid(prefix + "ple_key", projection(hp.pleEmbeddingDim(), hcDim()));
+            scheduler.addWorkerGrid(prefix + "ple_value", projection(hp.pleEmbeddingDim(), dim));
             scheduler.addWorkerGrid(prefix + "ple_norm_key", Qwen4ExpTasks.groups(rows * hc));
             scheduler.addWorkerGrid(prefix + "ple_norm_query", Qwen4ExpTasks.groups(rows * hc));
             scheduler.addWorkerGrid(prefix + "ple_gate", Qwen4ExpTasks.groups(rows * hc));
@@ -458,7 +458,7 @@ public final class Qwen4ExpFrame implements Qwen35LayerFrame {
         }
     }
 
-    private uk.ac.manchester.tornado.api.WorkerGrid projection(int d) {
-        return batch ? Qwen4ExpTasks.batchRows(d, rows) : Qwen4ExpTasks.warpRows(d);
+    private uk.ac.manchester.tornado.api.WorkerGrid projection(int n, int d) {
+        return batch ? Qwen4ExpTasks.batchRows(d, rows) : Qwen4ExpTasks.matVecGrid(n, d);
     }
 }

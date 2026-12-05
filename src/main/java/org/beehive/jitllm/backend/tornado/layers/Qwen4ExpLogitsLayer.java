@@ -157,9 +157,12 @@ public class Qwen4ExpLogitsLayer extends PackedQ8_0LogitsLayer {
         Qwen4ExpHyperparameters hp = ((Qwen4ExpState) state).hyperparameters;
         int hc = hp.hcCount();
         scheduler.addWorkerGrid("logits.head_norm", Qwen4ExpTasks.groups(hc));
-        scheduler.addWorkerGrid("logits.head_down", Qwen4ExpTasks.warpRows(hp.hcLowRank()));
+        scheduler.addWorkerGrid(
+                "logits.head_down",
+                Qwen4ExpTasks.matVecGrid(hp.hcDim(config.dim()), hp.hcLowRank()));
         scheduler.addWorkerGrid("logits.head_act", Qwen4ExpTasks.elementwise(hp.hcLowRank()));
-        scheduler.addWorkerGrid("logits.head_up", Qwen4ExpTasks.warpRows(hp.hcDim(config.dim())));
+        scheduler.addWorkerGrid(
+                "logits.head_up", Qwen4ExpTasks.matVecGrid(hp.hcLowRank(), hp.hcDim(config.dim())));
         scheduler.addWorkerGrid("logits.head_collapse", Qwen4ExpTasks.elementwise(config.dim()));
         if (deviceSample()) {
             scheduler.addWorkerGrid(

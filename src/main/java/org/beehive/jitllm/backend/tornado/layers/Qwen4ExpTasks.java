@@ -43,11 +43,14 @@ final class Qwen4ExpTasks {
     private Qwen4ExpTasks() {}
 
     /**
-     * {@code out = w . x}, one token: {@code d} rows of {@code n}, a warp per row and {@value
-     * #WARP_ROWS} rows per workgroup (grid {@link #warpRows}). The hyper-connection projections
-     * have rows as short as one Q6_K super-block, where a workgroup per row leaves all but a few of
-     * its lanes idle.
+     * Rows at most this long take a warp each; longer ones a workgroup. The hyper-connection up
+     * projection's rows are one Q6_K super-block (256), where a workgroup leaves all but a handful
+     * of lanes idle; the down and inject projections' rows are 8192 long and few (256 and 4), where
+     * a warp each leaves the device nearly empty.
      */
+    static final int WARP_ROW_MAX = 1024;
+
+    /** {@code out = w . x}, one token: {@code d} rows of {@code n}; grid {@link #matVecGrid}. */
     static void matVec(
             TaskGraph graph,
             String name,
@@ -57,8 +60,10 @@ final class Qwen4ExpTasks {
             FloatArray out,
             int n,
             int d) {
+        boolean warp = n <= WARP_ROW_MAX;
         switch (w.dataType()) {
-            case Q8_0 ->
+            case Q8_0 -> {
+                if (warp) {
                     graph.task(
                             name,
                             Gemma4Kernels::matrixVectorQ8_0Warp,
@@ -68,7 +73,21 @@ final class Qwen4ExpTasks {
                             w.asByteArray(),
                             n,
                             d);
-            case Q6_K ->
+                } else {
+                    graph.task(
+                            name,
+                            Qwen4ExpKernels::matVecQ8_0,
+                            context,
+                            x,
+                            out,
+                            w.asByteArray(),
+                            n,
+                            d,
+                            LOCAL);
+                }
+            }
+            case Q6_K -> {
+                if (warp) {
                     graph.task(
                             name,
                             TransformerComputeKernelsQ6_K::matrixVectorQ6_KWarp,
@@ -78,7 +97,21 @@ final class Qwen4ExpTasks {
                             w.asByteArray(),
                             n,
                             d);
-            case F16 ->
+                } else {
+                    graph.task(
+                            name,
+                            Qwen4ExpKernels::matVecQ6_K,
+                            context,
+                            x,
+                            out,
+                            w.asByteArray(),
+                            n,
+                            d,
+                            LOCAL);
+                }
+            }
+            case F16 -> {
+                if (warp) {
                     graph.task(
                             name,
                             Qwen4ExpKernels::matVecF16Warp,
@@ -88,6 +121,19 @@ final class Qwen4ExpTasks {
                             w.asHalfFloatArray(),
                             n,
                             d);
+                } else {
+                    graph.task(
+                            name,
+                            Qwen4ExpKernels::matVecF16,
+                            context,
+                            x,
+                            out,
+                            w.asHalfFloatArray(),
+                            n,
+                            d,
+                            LOCAL);
+                }
+            }
             default -> throw unsupported(name, w);
         }
     }
@@ -157,9 +203,11 @@ final class Qwen4ExpTasks {
     /** Rows per workgroup of the single-token {@link #matVec} kernels, a warp each. */
     static final int WARP_ROWS = Gemma4Kernels.WARP_ROWS_PER_GROUP;
 
-    /** The grid of a single-token {@link #matVec} over {@code d} rows. */
-    static WorkerGrid warpRows(int d) {
-        return WorkerGridFactory.genericWorker((d + WARP_ROWS - 1) / WARP_ROWS * LOCAL, LOCAL);
+    /** The grid of a single-token {@link #matVec}: {@code d} rows of {@code n}. */
+    static WorkerGrid matVecGrid(int n, int d) {
+        return n <= WARP_ROW_MAX
+                ? WorkerGridFactory.genericWorker((d + WARP_ROWS - 1) / WARP_ROWS * LOCAL, LOCAL)
+                : groups(d);
     }
 
     static WorkerGrid groups(int groups) {

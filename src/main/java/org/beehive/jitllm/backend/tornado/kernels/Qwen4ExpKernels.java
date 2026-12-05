@@ -86,7 +86,85 @@ public final class Qwen4ExpKernels {
         return sums[0];
     }
 
-    // ---- single-token projections: a warp per output row ------------------------------------
+    // ---- single-token projections ----------------------------------------------------------
+    // A workgroup per row for long rows; a warp per row (matVecF16Warp and the shared
+    // matrixVector*Warp kernels) for short ones, where a workgroup would leave lanes idle.
+
+    /** {@code out[r] = w[r] . x}, Q8_0. */
+    public static void matVecQ8_0(
+            KernelContext context,
+            FloatArray x,
+            FloatArray out,
+            ByteArray w,
+            int n,
+            int d,
+            int localSize) {
+        int r = context.groupIdx;
+        if (r >= d) {
+            return;
+        }
+        float[] sums = context.allocateFloatLocalArray(localSize);
+        float partial = 0.0f;
+        for (int k = context.localIdx; k < n; k += localSize) {
+            partial += q8_0(w, r, n, k) * x.get(k);
+        }
+        sums[context.localIdx] = partial;
+        float total = reduce(context, sums, localSize);
+        if (context.localIdx == 0) {
+            out.set(r, total);
+        }
+    }
+
+    /** {@code out[r] = w[r] . x}, Q6_K. */
+    public static void matVecQ6_K(
+            KernelContext context,
+            FloatArray x,
+            FloatArray out,
+            ByteArray w,
+            int n,
+            int d,
+            int localSize) {
+        int r = context.groupIdx;
+        if (r >= d) {
+            return;
+        }
+        float[] sums = context.allocateFloatLocalArray(localSize);
+        float partial = 0.0f;
+        for (int k = context.localIdx; k < n; k += localSize) {
+            partial += q6_K(w, r, n, k) * x.get(k);
+        }
+        sums[context.localIdx] = partial;
+        float total = reduce(context, sums, localSize);
+        if (context.localIdx == 0) {
+            out.set(r, total);
+        }
+    }
+
+    /** {@code out[r] = w[r] . x}, F16. */
+    public static void matVecF16(
+            KernelContext context,
+            FloatArray x,
+            FloatArray out,
+            HalfFloatArray w,
+            int n,
+            int d,
+            int localSize) {
+        int r = context.groupIdx;
+        if (r >= d) {
+            return;
+        }
+        float[] sums = context.allocateFloatLocalArray(localSize);
+        float partial = 0.0f;
+        int base = r * n;
+        for (int k = context.localIdx; k < n; k += localSize) {
+            partial += w.get(base + k).getFloat32() * x.get(k);
+        }
+        sums[context.localIdx] = partial;
+        float total = reduce(context, sums, localSize);
+        if (context.localIdx == 0) {
+            out.set(r, total);
+        }
+    }
 
     /**
      * {@code out[r] = w[r] . x}, F16, a warp per row and {@code Gemma4Kernels.WARP_ROWS_PER_GROUP}
