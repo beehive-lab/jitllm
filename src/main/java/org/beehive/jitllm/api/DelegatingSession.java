@@ -23,6 +23,8 @@ import java.util.List;
 import java.util.Set;
 import java.util.function.IntConsumer;
 import org.beehive.jitllm.inference.CancellableTokenConsumer;
+import org.beehive.jitllm.inference.grammar.Grammar;
+import org.beehive.jitllm.inference.grammar.GrammarConstraint;
 import org.beehive.jitllm.inference.sampler.Sampler;
 import org.beehive.jitllm.inference.sampler.SamplingParams;
 import org.beehive.jitllm.model.Model;
@@ -227,17 +229,29 @@ final class DelegatingSession implements GenerationSession {
                         request.seed() != null ? request.seed() : System.nanoTime());
         // Device-side argmax returns a token id and never shows the host the scores, so a
         // processor here would be skipped without a word. Refuse instead.
-        if (!sampling.isPlain() && Boolean.getBoolean("jitllm.deviceSample")) {
+        Grammar grammar = request.compiledGrammar();
+        if ((!sampling.isPlain() || grammar != null) && Boolean.getBoolean("jitllm.deviceSample")) {
             throw new IllegalArgumentException(
                     DiagnosticCode.REQUEST_INVALID.prefix()
-                            + "topK, minP and the penalties need host sampling, but"
+                            + "topK, minP, the penalties and grammars need host sampling, but"
                             + " -Djitllm.deviceSample=true samples on the device");
         }
-        Sampler sampler = Sampler.select(model.configuration().vocabularySize(), sampling);
 
         // Tool-aware stop handling is a consequence of attaching tools, never an independent
         // choice, and the facade never exposes a stop-token set [§6].
         Set<Integer> stopTokens = encoder.stopTokens(!request.tools().isEmpty());
+
+        int vocabularySize = model.configuration().vocabularySize();
+        GrammarConstraint mask =
+                grammar == null
+                        ? null
+                        : new GrammarConstraint(
+                                grammar,
+                                model.tokenizer(),
+                                vocabularySize,
+                                model.tokenizer()::tokenBytes,
+                                stopTokens);
+        Sampler sampler = Sampler.select(vocabularySize, sampling, mask);
 
         TokenEventStream events =
                 new TokenEventStream(
@@ -308,6 +322,9 @@ final class DelegatingSession implements GenerationSession {
         }
 
         runtime.endTurn();
+        if (mask != null) {
+            mask.close(); // its automaton stays warm for the next request with this grammar
+        }
 
         boolean hitStopToken =
                 !responseTokens.isEmpty() && stopTokens.contains(responseTokens.getLast());

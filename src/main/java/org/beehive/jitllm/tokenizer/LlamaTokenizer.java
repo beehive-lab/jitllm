@@ -329,4 +329,12 @@ public class LlamaTokenizer implements Tokenizer {
         }
         return new String(rawBytes, StandardCharsets.UTF_8);
     }
+
+    @Override
+    public byte[] tokenBytes(int token) {
+        if (token < 0 || token >= vocabulary.size() || isSpecialToken(token)) {
+            return null;
+        }
+        return Tokenizer.byteLevelBytes(vocabulary.get(token), BYTE_DECODER);
+    }
 }
