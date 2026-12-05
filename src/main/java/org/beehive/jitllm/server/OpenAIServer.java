@@ -729,15 +729,26 @@ public final class OpenAIServer implements AutoCloseable {
         resp.put("created", created);
         resp.put("model", servedModel);
         resp.put("choices", List.of(choice));
-        resp.put("usage", usage(r.promptTokens(), r.completionTokens()));
+        resp.put("usage", usage(r.promptTokens(), r.completionTokens(), r.cachedPromptTokens()));
         sendJson(ex, 200, resp);
     }
 
     static Map<String, Object> usage(int promptTokens, int completionTokens) {
+        return usage(promptTokens, completionTokens, 0);
+    }
+
+    /**
+     * The OpenAI usage object; {@code prompt_tokens_details.cached_tokens} says how much of the
+     * prompt came from the session's cache, as OpenAI reports prompt caching.
+     */
+    static Map<String, Object> usage(int promptTokens, int completionTokens, int cachedTokens) {
         Map<String, Object> u = new LinkedHashMap<>();
         u.put("prompt_tokens", promptTokens);
         u.put("completion_tokens", completionTokens);
         u.put("total_tokens", promptTokens + completionTokens);
+        if (cachedTokens > 0) {
+            u.put("prompt_tokens_details", Map.of("cached_tokens", cachedTokens));
+        }
         return u;
     }
 
@@ -802,7 +813,8 @@ public final class OpenAIServer implements AutoCloseable {
                                         created,
                                         servedModel,
                                         r.promptTokens(),
-                                        r.completionTokens())));
+                                        r.completionTokens(),
+                                        r.cachedPromptTokens())));
             }
             os.write("data: [DONE]\n\n".getBytes(StandardCharsets.UTF_8));
             os.flush();
@@ -835,13 +847,24 @@ public final class OpenAIServer implements AutoCloseable {
             String model,
             int promptTokens,
             int completionTokens) {
+        return usageChunk(id, object, created, model, promptTokens, completionTokens, 0);
+    }
+
+    static Map<String, Object> usageChunk(
+            String id,
+            String object,
+            long created,
+            String model,
+            int promptTokens,
+            int completionTokens,
+            int cachedTokens) {
         Map<String, Object> obj = new LinkedHashMap<>();
         obj.put("id", id);
         obj.put("object", object);
         obj.put("created", created);
         obj.put("model", model);
         obj.put("choices", List.of());
-        obj.put("usage", usage(promptTokens, completionTokens));
+        obj.put("usage", usage(promptTokens, completionTokens, cachedTokens));
         return obj;
     }
 
