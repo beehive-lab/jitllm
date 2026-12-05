@@ -3298,7 +3298,8 @@ public class Qwen35BatchPrefillLayers
         WorkerGrid deltaColumns =
                 warpScan(config.headValueDim())
                         ? WorkerGridFactory.genericWorker(
-                                config.numberOfValueHeads() * config.headValueDim() * 32,
+                                Qwen35BatchKernels.deltaWarpThreads(
+                                        config.numberOfValueHeads(), config.headValueDim()),
                                 Qwen35BatchKernels.DELTA_WARP_LOCAL)
                         : Qwen35BatchKernels.deltaSharedEligible(config.headValueDim())
                                 ? WorkerGridFactory.genericWorker(
