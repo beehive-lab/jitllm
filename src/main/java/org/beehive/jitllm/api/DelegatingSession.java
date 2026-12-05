@@ -23,6 +23,8 @@ import java.util.List;
 import java.util.Set;
 import java.util.function.IntConsumer;
 import org.beehive.jitllm.inference.CancellableTokenConsumer;
+import org.beehive.jitllm.inference.grammar.Grammar;
+import org.beehive.jitllm.inference.grammar.GrammarConstraint;
 import org.beehive.jitllm.inference.sampler.Sampler;
 import org.beehive.jitllm.inference.sampler.SamplingParams;
 import org.beehive.jitllm.model.Model;
@@ -217,14 +219,15 @@ final class DelegatingSession implements GenerationSession {
         // the one the generation loops and logits layers read, after DeviceSamplingSupport has
         // sent a family that cannot sample on the device back to the host; the system property
         // is neither.
-        if (!sampling.isPlain()
+        Grammar grammar = request.compiledGrammar();
+        if ((!sampling.isPlain() || grammar != null)
                 && executionPolicy.samplingResidency()
                         == org.beehive.jitllm.runtime.policy.ExecutionPolicy.SamplingResidency
                                 .DEVICE) {
             throw new IllegalArgumentException(
                     DiagnosticCode.REQUEST_INVALID.prefix()
-                            + "topK, minP and the penalties need host sampling, but this session"
-                            + " samples on the device (-Djitllm.deviceSample=true or"
+                            + "topK, minP, the penalties and grammars need host sampling, but this"
+                            + " session samples on the device (-Djitllm.deviceSample=true or"
                             + " SamplingResidency.DEVICE)");
         }
 
@@ -243,11 +246,21 @@ final class DelegatingSession implements GenerationSession {
         // Consumed by this turn's prompt, or superseded by a conversation-form request.
         carriedHistory = List.of();
 
-        Sampler sampler = Sampler.select(model.configuration().vocabularySize(), sampling);
-
         // Tool-aware stop handling is a consequence of attaching tools, never an independent
         // choice, and the facade never exposes a stop-token set [§6].
         Set<Integer> stopTokens = encoder.stopTokens(!request.tools().isEmpty());
+
+        int vocabularySize = model.configuration().vocabularySize();
+        GrammarConstraint mask =
+                grammar == null
+                        ? null
+                        : new GrammarConstraint(
+                                grammar,
+                                model.tokenizer(),
+                                vocabularySize,
+                                model.tokenizer()::tokenBytes,
+                                stopTokens);
+        Sampler sampler = Sampler.select(vocabularySize, sampling, mask);
 
         TokenEventStream events =
                 new TokenEventStream(
@@ -318,6 +331,9 @@ final class DelegatingSession implements GenerationSession {
         }
 
         runtime.endTurn();
+        if (mask != null) {
+            mask.close(); // its automaton stays warm for the next request with this grammar
+        }
 
         boolean hitStopToken =
                 !responseTokens.isEmpty() && stopTokens.contains(responseTokens.getLast());
