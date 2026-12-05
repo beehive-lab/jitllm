@@ -184,9 +184,40 @@ final class DelegatingSession implements GenerationSession {
                 false);
     }
 
+    /** Whether this session has checked its plan for performance cliffs. */
+    private boolean cliffsChecked;
+
     @Override
     public GenerationResult generate(GenerationRequest request) {
         ensureUsable();
+        if (!cliffsChecked) {
+            cliffsChecked = true;
+            org.beehive.jitllm.runtime.diagnostics.PerformanceCliffs.report(
+                    org.beehive.jitllm.runtime.diagnostics.PerformanceCliffs.detect(
+                            org.beehive.jitllm.runtime.diagnostics.PerformanceCliffs.factsOf(
+                                    prepare(), gpu)));
+        }
+        org.beehive.jitllm.runtime.diagnostics.JitllmEvents.Generation event =
+                new org.beehive.jitllm.runtime.diagnostics.JitllmEvents.Generation();
+        event.begin();
+        GenerationResult result = generateUnrecorded(request);
+        event.end();
+        if (event.shouldCommit()) {
+            event.architecture = model.getModelType().name();
+            event.gpu = gpu;
+            event.promptTokens = result.promptTokens();
+            event.generatedTokens = result.generatedTokens();
+            GenerationTimings t = result.timings();
+            event.prefillNanos = t.prefill().toNanos();
+            event.decodeNanos = t.decode().toNanos();
+            event.decodeTokensPerSecond = t.generatedTokensPerSecond();
+            event.finishReason = result.finishReason().name();
+            event.commit();
+        }
+        return result;
+    }
+
+    private GenerationResult generateUnrecorded(GenerationRequest request) {
 
         // Cancelled before it started: return without touching the session's state.
         CancellationToken cancellation = request.cancellation();
