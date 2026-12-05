@@ -237,7 +237,7 @@ public final class Qwen4ExpFrame implements Qwen35LayerFrame {
                 hc(),
                 eps,
                 info,
-                Qwen4ExpTasks.LOCAL);
+                Qwen4ExpTasks.normLocal(batch));
     }
 
     @Override
@@ -450,7 +450,9 @@ public final class Qwen4ExpFrame implements Qwen35LayerFrame {
             scheduler.addWorkerGrid(prefix + "hc_init", Qwen4ExpTasks.elementwise(rows * hcDim()));
         }
         for (String p : new String[] {"attn_hc_", "ffn_hc_"}) {
-            scheduler.addWorkerGrid(prefix + p + "norm", Qwen4ExpTasks.groups(rows * hc));
+            scheduler.addWorkerGrid(
+                    prefix + p + "norm",
+                    Qwen4ExpTasks.normGroups(rows * hc, Qwen4ExpTasks.normLocal(batch)));
             projectionGrid(scheduler, prefix + p + "down", hcDim(), lowRank);
             scheduler.addWorkerGrid(prefix + p + "act", Qwen4ExpTasks.elementwise(rows * lowRank));
             projectionGrid(scheduler, prefix + p + "up", lowRank, hcDim());
@@ -462,10 +464,16 @@ public final class Qwen4ExpFrame implements Qwen35LayerFrame {
         if (pleAt(layerIndex)) {
             projectionGrid(scheduler, prefix + "ple_key", hp.pleEmbeddingDim(), hcDim());
             projectionGrid(scheduler, prefix + "ple_value", hp.pleEmbeddingDim(), dim);
-            scheduler.addWorkerGrid(prefix + "ple_norm_key", Qwen4ExpTasks.groups(rows * hc));
-            scheduler.addWorkerGrid(prefix + "ple_norm_query", Qwen4ExpTasks.groups(rows * hc));
+            scheduler.addWorkerGrid(
+                    prefix + "ple_norm_key",
+                    Qwen4ExpTasks.normGroups(rows * hc, Qwen4ExpTasks.normLocal(batch)));
+            scheduler.addWorkerGrid(
+                    prefix + "ple_norm_query",
+                    Qwen4ExpTasks.normGroups(rows * hc, Qwen4ExpTasks.normLocal(batch)));
             scheduler.addWorkerGrid(prefix + "ple_gate", Qwen4ExpTasks.groups(rows * hc));
-            scheduler.addWorkerGrid(prefix + "ple_norm_conv", Qwen4ExpTasks.groups(rows * hc));
+            scheduler.addWorkerGrid(
+                    prefix + "ple_norm_conv",
+                    Qwen4ExpTasks.normGroups(rows * hc, Qwen4ExpTasks.normLocal(batch)));
             scheduler.addWorkerGrid(prefix + "ple_conv", Qwen4ExpTasks.elementwise(hcDim()));
         }
     }

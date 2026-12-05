@@ -98,7 +98,7 @@ public class Qwen4ExpLogitsLayer extends PackedQ8_0LogitsLayer {
                 hc,
                 config.rmsNormEps(),
                 ws.wrapQwen4TokenInfo,
-                Qwen4ExpTasks.LOCAL);
+                Qwen4ExpTasks.NORM_LOCAL);
         Qwen4ExpTasks.matVec(
                 logits,
                 "head_down",
@@ -156,7 +156,8 @@ public class Qwen4ExpLogitsLayer extends PackedQ8_0LogitsLayer {
         super.updateGridScheduler(scheduler);
         Qwen4ExpHyperparameters hp = ((Qwen4ExpState) state).hyperparameters;
         int hc = hp.hcCount();
-        scheduler.addWorkerGrid("logits.head_norm", Qwen4ExpTasks.groups(hc));
+        scheduler.addWorkerGrid(
+                "logits.head_norm", Qwen4ExpTasks.normGroups(hc, Qwen4ExpTasks.NORM_LOCAL));
         scheduler.addWorkerGrid(
                 "logits.head_down",
                 Qwen4ExpTasks.matVecGrid(hp.hcDim(config.dim()), hp.hcLowRank()));

@@ -37,6 +37,20 @@ final class Qwen4ExpTasks {
     /** Lanes of a reduction workgroup. */
     static final int LOCAL = 256;
 
+    /**
+     * Lanes of a single-token {@code groupedRmsNorm} workgroup. A group is one {@code dim}-wide
+     * stream and a token has only {@code hc} of them, so a decode step's norm is {@code hc}
+     * workgroups, and at {@link #LOCAL} lanes each lane walked eight elements of each pass. A
+     * chunk's norm has thousands of groups and keeps {@link #LOCAL}: 1024 lanes measured twice as
+     * slow there.
+     */
+    static final int NORM_LOCAL = 1024;
+
+    /** The {@code groupedRmsNorm} workgroup width of a frame one token or a chunk wide. */
+    static int normLocal(boolean batch) {
+        return batch ? LOCAL : NORM_LOCAL;
+    }
+
     /** Lanes of an elementwise workgroup. */
     static final int ELEMENTWISE = 128;
 
@@ -199,7 +213,6 @@ final class Qwen4ExpTasks {
                         + "; it is not converted to get one");
     }
 
-    /** {@code groups} workgroups of {@link #LOCAL} lanes. */
     /** Rows per workgroup of the single-token {@link #matVec} kernels, a warp each. */
     static final int WARP_ROWS = Gemma4Kernels.WARP_ROWS_PER_GROUP;
 
@@ -210,8 +223,14 @@ final class Qwen4ExpTasks {
                 : groups(d);
     }
 
+    /** {@code groups} workgroups of {@link #LOCAL} lanes. */
     static WorkerGrid groups(int groups) {
         return WorkerGridFactory.genericWorker(groups * LOCAL, LOCAL);
+    }
+
+    /** {@code groups} workgroups of {@code local} lanes, for {@code groupedRmsNorm}. */
+    static WorkerGrid normGroups(int groups, int local) {
+        return WorkerGridFactory.genericWorker(groups * local, local);
     }
 
     /** The grid of {@link #matVecBatch} over {@code rows} padded rows. */
