@@ -379,13 +379,17 @@ public final class TransformerComputeKernelsQ5_K {
             }
             int low = (qsWord & 0x0F0F0F0F) | ((qhWord & 0x01010101) << 4);
             int high = ((qsWord >>> 4) & 0x0F0F0F0F) | (((qhWord >>> 1) & 0x01010101) << 4);
-            for (int b = 0; b < 4; b++) {
-                int shift = 8 * b;
-                sum += (lowScale * ((low >>> shift) & 0xFF) - lowMinimum) * x.get(xAt + g + b);
-                sum +=
-                        (highScale * ((high >>> shift) & 0xFF) - highMinimum)
-                                * x.get(xAt + 32 + g + b);
-            }
+            // Four activations a load: xAt + g is a multiple of four.
+            Float4 lo = x.getFloat4(xAt + g);
+            Float4 hi = x.getFloat4(xAt + 32 + g);
+            sum += (lowScale * (low & 0xFF) - lowMinimum) * lo.getX();
+            sum += (highScale * (high & 0xFF) - highMinimum) * hi.getX();
+            sum += (lowScale * ((low >>> 8) & 0xFF) - lowMinimum) * lo.getY();
+            sum += (highScale * ((high >>> 8) & 0xFF) - highMinimum) * hi.getY();
+            sum += (lowScale * ((low >>> 16) & 0xFF) - lowMinimum) * lo.getZ();
+            sum += (highScale * ((high >>> 16) & 0xFF) - highMinimum) * hi.getZ();
+            sum += (lowScale * ((low >>> 24) & 0xFF) - lowMinimum) * lo.getW();
+            sum += (highScale * ((high >>> 24) & 0xFF) - highMinimum) * hi.getW();
         }
         return sum;
     }
