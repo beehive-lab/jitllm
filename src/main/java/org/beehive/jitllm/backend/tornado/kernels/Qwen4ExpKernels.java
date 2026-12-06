@@ -91,7 +91,15 @@ public final class Qwen4ExpKernels {
     // A workgroup per row for long rows; a warp per row (matVecF16Warp and the shared
     // matrixVector*Warp kernels) for short ones, where a workgroup would leave lanes idle.
 
-    /** {@code out[r] = w[r] . x}, Q8_0. */
+    /**
+     * {@code out[r] = w[r] . x}, Q8_0, a workgroup per row.
+     *
+     * <p>Four lanes share each 34-byte block, eight weights a lane, so a warp step covers eight
+     * consecutive blocks: its weight loads are one contiguous run of the row and its activation
+     * loads two {@code Float4} each, rather than a byte and a scale load per weight. The lanes'
+     * sums meet in a shuffle tree and then across the warps in shared memory. {@code localSize} is
+     * a whole number of warps.
+     */
     public static void matVecQ8_0(
             KernelContext context,
             FloatArray x,
@@ -104,14 +112,47 @@ public final class Qwen4ExpKernels {
         if (r >= d) {
             return;
         }
-        float[] sums = context.allocateFloatLocalArray(localSize);
+        float[] sums = context.allocateFloatLocalArray(32);
+        int blocks = n / 32;
+        int rowAt = r * blocks * Q8_0_BLOCK_BYTES;
+        int quarter = (context.localIdx & 3) << 3;
         float partial = 0.0f;
-        for (int k = context.localIdx; k < n; k += localSize) {
-            partial += q8_0(w, r, n, k) * x.get(k);
+        for (int b = context.localIdx >> 2; b < blocks; b += localSize >> 2) {
+            int at = rowAt + b * Q8_0_BLOCK_BYTES;
+            float scale = w.getHalfFloat(at).getFloat32();
+            // Blocks are 34 bytes, so their quants are only two-byte aligned.
+            int q = at + 2 + quarter;
+            int p0 = w.getHalfFloat(q).getHalfFloatValue();
+            int p1 = w.getHalfFloat(q + 2).getHalfFloatValue();
+            int p2 = w.getHalfFloat(q + 4).getHalfFloatValue();
+            int p3 = w.getHalfFloat(q + 6).getHalfFloatValue();
+            Float4 lo = x.getFloat4(b * 32 + quarter);
+            Float4 hi = x.getFloat4(b * 32 + quarter + 4);
+            float dot =
+                    ((p0 << 24) >> 24) * lo.getX()
+                            + ((p0 << 16) >> 24) * lo.getY()
+                            + ((p1 << 24) >> 24) * lo.getZ()
+                            + ((p1 << 16) >> 24) * lo.getW()
+                            + ((p2 << 24) >> 24) * hi.getX()
+                            + ((p2 << 16) >> 24) * hi.getY()
+                            + ((p3 << 24) >> 24) * hi.getZ()
+                            + ((p3 << 16) >> 24) * hi.getW();
+            partial += scale * dot;
         }
-        sums[context.localIdx] = partial;
-        float total = reduce(context, sums, localSize);
+        partial += context.simdShuffleDown(partial, 16);
+        partial += context.simdShuffleDown(partial, 8);
+        partial += context.simdShuffleDown(partial, 4);
+        partial += context.simdShuffleDown(partial, 2);
+        partial += context.simdShuffleDown(partial, 1);
+        if ((context.localIdx & 31) == 0) {
+            sums[context.localIdx >> 5] = partial;
+        }
+        context.localBarrier();
         if (context.localIdx == 0) {
+            float total = 0.0f;
+            for (int i = 0; i < localSize >> 5; i++) {
+                total += sums[i];
+            }
             out.set(r, total);
         }
     }
