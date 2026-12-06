@@ -450,20 +450,32 @@ public final class Qwen4ExpFrame implements Qwen35LayerFrame {
             scheduler.addWorkerGrid(prefix + "hc_init", Qwen4ExpTasks.elementwise(rows * hcDim()));
         }
         for (String p : new String[] {"attn_hc_", "ffn_hc_"}) {
+            HyperConnection w =
+                    p.equals("ffn_hc_") ? weights.hcFfn[layerIndex] : weights.hcAttn[layerIndex];
             scheduler.addWorkerGrid(
                     prefix + p + "norm",
                     Qwen4ExpTasks.normGroups(rows * hc, Qwen4ExpTasks.normLocal(batch)));
-            projectionGrid(scheduler, prefix + p + "down", hcDim(), lowRank);
+            projectionGrid(scheduler, prefix + p + "down", w.down(), hcDim(), lowRank);
             scheduler.addWorkerGrid(prefix + p + "act", Qwen4ExpTasks.elementwise(rows * lowRank));
-            projectionGrid(scheduler, prefix + p + "up", lowRank, hcDim());
+            projectionGrid(scheduler, prefix + p + "up", w.up(), lowRank, hcDim());
             scheduler.addWorkerGrid(prefix + p + "collapse", Qwen4ExpTasks.elementwise(rows * dim));
-            projectionGrid(scheduler, prefix + p + "inject", hcDim(), hc);
+            projectionGrid(scheduler, prefix + p + "inject", w.inject(), hcDim(), hc);
             scheduler.addWorkerGrid(
                     prefix + p + "combine", Qwen4ExpTasks.elementwise(rows * hcDim()));
         }
         if (pleAt(layerIndex)) {
-            projectionGrid(scheduler, prefix + "ple_key", hp.pleEmbeddingDim(), hcDim());
-            projectionGrid(scheduler, prefix + "ple_value", hp.pleEmbeddingDim(), dim);
+            projectionGrid(
+                    scheduler,
+                    prefix + "ple_key",
+                    weights.ple.key(),
+                    hp.pleEmbeddingDim(),
+                    hcDim());
+            projectionGrid(
+                    scheduler,
+                    prefix + "ple_value",
+                    weights.ple.value(),
+                    hp.pleEmbeddingDim(),
+                    dim);
             scheduler.addWorkerGrid(
                     prefix + "ple_norm_key",
                     Qwen4ExpTasks.normGroups(rows * hc, Qwen4ExpTasks.normLocal(batch)));
@@ -479,13 +491,12 @@ public final class Qwen4ExpFrame implements Qwen35LayerFrame {
     }
 
     /** Registers a projection's grid, unless the layer graph's projector scheduled it. */
-    private void projectionGrid(GridScheduler scheduler, String name, int n, int d) {
+    private void projectionGrid(
+            GridScheduler scheduler, String name, TornadoTensor w, int n, int d) {
         if (projector == null) {
-            scheduler.addWorkerGrid(name, projection(n, d));
+            scheduler.addWorkerGrid(
+                    name,
+                    batch ? Qwen4ExpTasks.batchRows(d, rows) : Qwen4ExpTasks.matVecGrid(w, n, d));
         }
-    }
-
-    private uk.ac.manchester.tornado.api.WorkerGrid projection(int n, int d) {
-        return batch ? Qwen4ExpTasks.batchRows(d, rows) : Qwen4ExpTasks.matVecGrid(n, d);
     }
 }

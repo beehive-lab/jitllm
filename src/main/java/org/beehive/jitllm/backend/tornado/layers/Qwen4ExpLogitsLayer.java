@@ -52,6 +52,9 @@ public class Qwen4ExpLogitsLayer extends PackedQ8_0LogitsLayer {
         super(state, weights, config, lastTaskGraphID, schedulerType);
     }
 
+    /** The head's hyper-connection weights, whose types pick its projections' grids. */
+    private Qwen4ExpTornadoWeights.HyperConnection head;
+
     private boolean deviceSample() {
         return state.executionPolicy().samplingResidency()
                 == ExecutionPolicy.SamplingResidency.DEVICE;
@@ -63,6 +66,7 @@ public class Qwen4ExpLogitsLayer extends PackedQ8_0LogitsLayer {
         Qwen4ExpHyperparameters hp = ((Qwen4ExpState) state).hyperparameters;
         Qwen4ExpTornadoWeights.HyperConnection head =
                 ((Qwen4ExpTornadoWeights) tornadoWeights).hcHead;
+        this.head = head;
         int dim = config.dim();
         int hc = hp.hcCount();
         int hcDim = hp.hcDim(dim);
@@ -156,14 +160,16 @@ public class Qwen4ExpLogitsLayer extends PackedQ8_0LogitsLayer {
         super.updateGridScheduler(scheduler);
         Qwen4ExpHyperparameters hp = ((Qwen4ExpState) state).hyperparameters;
         int hc = hp.hcCount();
+        Qwen4ExpTornadoWeights.HyperConnection head = this.head;
         scheduler.addWorkerGrid(
                 "logits.head_norm", Qwen4ExpTasks.normGroups(hc, Qwen4ExpTasks.NORM_LOCAL));
         scheduler.addWorkerGrid(
                 "logits.head_down",
-                Qwen4ExpTasks.matVecGrid(hp.hcDim(config.dim()), hp.hcLowRank()));
+                Qwen4ExpTasks.matVecGrid(head.down(), hp.hcDim(config.dim()), hp.hcLowRank()));
         scheduler.addWorkerGrid("logits.head_act", Qwen4ExpTasks.elementwise(hp.hcLowRank()));
         scheduler.addWorkerGrid(
-                "logits.head_up", Qwen4ExpTasks.matVecGrid(hp.hcLowRank(), hp.hcDim(config.dim())));
+                "logits.head_up",
+                Qwen4ExpTasks.matVecGrid(head.up(), hp.hcLowRank(), hp.hcDim(config.dim())));
         scheduler.addWorkerGrid("logits.head_collapse", Qwen4ExpTasks.elementwise(config.dim()));
         if (deviceSample()) {
             scheduler.addWorkerGrid(

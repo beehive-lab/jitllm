@@ -22,6 +22,7 @@ import org.beehive.jitllm.backend.tornado.kernels.Qwen4ExpKernels;
 import org.beehive.jitllm.backend.tornado.kernels.TransformerComputeKernelsQ6_K;
 import org.beehive.jitllm.backend.tornado.scheduling.WorkerGridFactory;
 import org.beehive.jitllm.backend.tornado.tensor.TornadoTensor;
+import org.beehive.jitllm.runtime.tensor.DataType;
 import uk.ac.manchester.tornado.api.KernelContext;
 import uk.ac.manchester.tornado.api.TaskGraph;
 import uk.ac.manchester.tornado.api.WorkerGrid;
@@ -101,7 +102,17 @@ final class Qwen4ExpTasks {
                 }
             }
             case Q6_K -> {
-                if (warp) {
+                if (shortRows(w, n)) {
+                    graph.task(
+                            name,
+                            TransformerComputeKernelsQ6_K::matrixVectorQ6_KWarpShortRows,
+                            context,
+                            x,
+                            out,
+                            w.asByteArray(),
+                            n,
+                            d);
+                } else if (warp) {
                     graph.task(
                             name,
                             TransformerComputeKernelsQ6_K::matrixVectorQ6_KWarp,
@@ -216,8 +227,21 @@ final class Qwen4ExpTasks {
     /** Rows per workgroup of the single-token {@link #matVec} kernels, a warp each. */
     static final int WARP_ROWS = Gemma4Kernels.WARP_ROWS_PER_GROUP;
 
-    /** The grid of a single-token {@link #matVec}: {@code d} rows of {@code n}. */
-    static WorkerGrid matVecGrid(int n, int d) {
+    /**
+     * Whether {@link #matVec} runs {@code w} through {@code matrixVectorQ6_KWarpShortRows}: Q6_K
+     * rows of fewer than 32 warp units (a power of two), which several rows share a warp.
+     */
+    static boolean shortRows(TornadoTensor w, int n) {
+        int units = n / 32;
+        return w.dataType() == DataType.Q6_K && units < 32 && Integer.bitCount(units) == 1;
+    }
+
+    /** The grid of a single-token {@link #matVec} of {@code w}: {@code d} rows of {@code n}. */
+    static WorkerGrid matVecGrid(TornadoTensor w, int n, int d) {
+        if (shortRows(w, n)) {
+            int rowsPerGroup = WARP_ROWS * (32 / (n / 32));
+            return groups((d + rowsPerGroup - 1) / rowsPerGroup);
+        }
         return n <= WARP_ROW_MAX
                 ? WorkerGridFactory.genericWorker((d + WARP_ROWS - 1) / WARP_ROWS * LOCAL, LOCAL)
                 : groups(d);
