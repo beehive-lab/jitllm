@@ -820,6 +820,13 @@ public final class Qwen4ExpKernels {
             int expertHidden,
             int used) {
         int lane = context.localIdx & 31;
+        // The sixteen IQ4_XS values as floats, one copy per bank: lane l reads entry q at
+        // 32 * q + l, so a warp's lookups never conflict.
+        float[] table = context.allocateFloatLocalArray(512);
+        int t = context.localIdx;
+        table[t] = TransformerComputeKernelsIQ4_XS.kvalue(t >> 5);
+        table[t + 256] = TransformerComputeKernelsIQ4_XS.kvalue((t + 256) >> 5);
+        context.localBarrier();
         int row = context.groupIdx * EXPERT_WARP_ROWS + (context.localIdx >> 5);
         if (row >= used * expertHidden) {
             return;
@@ -841,10 +848,10 @@ public final class Qwen4ExpKernels {
             int qAt = blockAt + 8 + sub * 16 + quarter;
             g +=
                     TransformerComputeKernelsIQ4_XS.groupScale(gate, blockAt, sub)
-                            * iq4XsWordDot(gate.getInt(qAt), lo, hi);
+                            * iq4XsWordDot(table, lane, gate.getInt(qAt), lo, hi);
             u +=
                     TransformerComputeKernelsIQ4_XS.groupScale(up, blockAt, sub)
-                            * iq4XsWordDot(up.getInt(qAt), lo, hi);
+                            * iq4XsWordDot(table, lane, up.getInt(qAt), lo, hi);
         }
         g += context.simdShuffleDown(g, 16);
         g += context.simdShuffleDown(g, 8);
@@ -863,17 +870,18 @@ public final class Qwen4ExpKernels {
 
     /**
      * Four packed IQ4_XS bytes dotted with the activations they weight: the low nibbles with {@code
-     * lo}, the high nibbles with {@code hi}.
+     * lo}, the high nibbles with {@code hi}, each value read from lane {@code lane}'s copy of the
+     * table.
      */
-    private static float iq4XsWordDot(int word, Float4 lo, Float4 hi) {
-        return TransformerComputeKernelsIQ4_XS.kvalue(word & 0xF) * lo.getX()
-                + TransformerComputeKernelsIQ4_XS.kvalue((word >>> 8) & 0xF) * lo.getY()
-                + TransformerComputeKernelsIQ4_XS.kvalue((word >>> 16) & 0xF) * lo.getZ()
-                + TransformerComputeKernelsIQ4_XS.kvalue((word >>> 24) & 0xF) * lo.getW()
-                + TransformerComputeKernelsIQ4_XS.kvalue((word >>> 4) & 0xF) * hi.getX()
-                + TransformerComputeKernelsIQ4_XS.kvalue((word >>> 12) & 0xF) * hi.getY()
-                + TransformerComputeKernelsIQ4_XS.kvalue((word >>> 20) & 0xF) * hi.getZ()
-                + TransformerComputeKernelsIQ4_XS.kvalue((word >>> 28) & 0xF) * hi.getW();
+    private static float iq4XsWordDot(float[] table, int lane, int word, Float4 lo, Float4 hi) {
+        return table[((word & 0xF) << 5) + lane] * lo.getX()
+                + table[(((word >>> 8) & 0xF) << 5) + lane] * lo.getY()
+                + table[(((word >>> 16) & 0xF) << 5) + lane] * lo.getZ()
+                + table[(((word >>> 24) & 0xF) << 5) + lane] * lo.getW()
+                + table[(((word >>> 4) & 0xF) << 5) + lane] * hi.getX()
+                + table[(((word >>> 12) & 0xF) << 5) + lane] * hi.getY()
+                + table[(((word >>> 20) & 0xF) << 5) + lane] * hi.getZ()
+                + table[(((word >>> 28) & 0xF) << 5) + lane] * hi.getW();
     }
 
     /**
