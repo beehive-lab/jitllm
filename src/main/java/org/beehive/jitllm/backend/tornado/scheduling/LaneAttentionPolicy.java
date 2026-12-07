@@ -235,8 +235,11 @@ public final class LaneAttentionPolicy {
     public static ScaledKernel scaledKernel(int headSize) {
         return switch (headSize) {
             case 64 ->
-                    TransformerPagedKvKernels
-                            ::processHeadsFlashAttentionSplitKVFP16PagedLaneHead64Scaled;
+                    QUAD_64
+                            ? TransformerPagedKvKernels
+                                    ::processHeadsFlashAttentionSplitKVFP16PagedQuadHead64Scaled
+                            : TransformerPagedKvKernels
+                                    ::processHeadsFlashAttentionSplitKVFP16PagedLaneHead64Scaled;
             case 128 ->
                     TransformerPagedKvKernels
                             ::processHeadsFlashAttentionSplitKVFP16PagedLaneHead128Scaled;
