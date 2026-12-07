@@ -35,8 +35,9 @@ import uk.ac.manchester.tornado.api.types.matrix.MatrixFragmentB;
  * plain rows, {@code [g][t][d]} for key/value head {@code g}. {@link #flashHead128} gives a
  * work-group 64 query rows of one head and one share of their keys: per 64-key block, four
  * fragment groups of 32 lanes each compute their 16 rows' scores {@code Q K^T} on fragments, turn
- * them into probabilities on the fragments themselves (running maximum and sum per row, combined
- * across the 16 lanes that hold a row's columns by shuffles), and add {@code P V} to their output
+ * them into probabilities on the fragments themselves (a running maximum per row, combined across
+ * the 16 lanes that hold a row's columns by shuffles, and a running sum per lane, combined once at
+ * the end), and add {@code P V} to their output
  * fragments after rescaling them; the probabilities pass through local memory only to become the
  * A operand of {@code P V}.
  * Each share writes its unnormalised output, maximum and sum; {@link #combine} merges the shares.
@@ -309,7 +310,7 @@ public final class FragmentAttentionKernels {
                 s2 = ctx.fragmentMultiplyAccumulate(q7, k12x3, s2);
                 s3 = ctx.fragmentMultiplyAccumulate(q7, k13x3, s3);
                 // Softmax on the score fragments: a lane holds one key column of several rows, and
-                // the 16 lanes holding one row's columns combine their maxima and sums by shuffles.
+                // the 16 lanes holding one row's columns combine their maxima by shuffles; each keeps its own sum.
                 for (int e = 0; e < ctx.fragmentElements(); e++) {
                     int r = ctx.fragmentRowOf(e);
                     int c = ctx.fragmentColOf(e);
@@ -331,10 +332,6 @@ public final class FragmentAttentionKernels {
                     float p2 = c + 32 <= limit ? TornadoMath.exp(v2 - newMax) : 0.0f;
                     float p3 = c + 48 <= limit ? TornadoMath.exp(v3 - newMax) : 0.0f;
                     float sum = (p0 + p1) + (p2 + p3);
-                    sum += ctx.simdShuffle(sum, lane ^ 1);
-                    sum += ctx.simdShuffle(sum, lane ^ 2);
-                    sum += ctx.simdShuffle(sum, lane ^ 4);
-                    sum += ctx.simdShuffle(sum, lane ^ 8);
                     mRow = ctx.fragmentSet(mRow, e, newMax);
                     lRow = ctx.fragmentSet(lRow, e, ctx.fragmentGet(lRow, e) * a + sum);
                     int pRow = (gRow + r) * P_LD;
@@ -385,10 +382,16 @@ public final class FragmentAttentionKernels {
             ctx.fragmentStore(o7, partialO, oRow, qCol + 112, qDim);
             // The lanes holding column 0 write their rows' maximum and sum.
             for (int e = 0; e < ctx.fragmentElements(); e++) {
+                // Each lane summed only its own columns: the 16 lanes of a row add theirs here.
+                float rowSum = ctx.fragmentGet(lRow, e);
+                rowSum += ctx.simdShuffle(rowSum, lane ^ 1);
+                rowSum += ctx.simdShuffle(rowSum, lane ^ 2);
+                rowSum += ctx.simdShuffle(rowSum, lane ^ 4);
+                rowSum += ctx.simdShuffle(rowSum, lane ^ 8);
                 if (ctx.fragmentColOf(e) == 0) {
                     int ml = ((share * rows + qRow + ctx.fragmentRowOf(e)) * heads + h) * 2;
                     partialML.set(ml, ctx.fragmentGet(mRow, e));
-                    partialML.set(ml + 1, ctx.fragmentGet(lRow, e));
+                    partialML.set(ml + 1, rowSum);
                 }
             }
         }
@@ -550,7 +553,7 @@ public final class FragmentAttentionKernels {
                 s2 = ctx.fragmentMultiplyAccumulate(q7, k12x3, s2);
                 s3 = ctx.fragmentMultiplyAccumulate(q7, k13x3, s3);
                 // Softmax on the score fragments: a lane holds one key column of several rows, and
-                // the 16 lanes holding one row's columns combine their maxima and sums by shuffles.
+                // the 16 lanes holding one row's columns combine their maxima by shuffles; each keeps its own sum.
                 for (int e = 0; e < ctx.fragmentElements(); e++) {
                     int r = ctx.fragmentRowOf(e);
                     int c = ctx.fragmentColOf(e);
@@ -572,10 +575,6 @@ public final class FragmentAttentionKernels {
                     float p2 = c + 32 <= limit ? TornadoMath.exp(v2 - newMax) : 0.0f;
                     float p3 = c + 48 <= limit ? TornadoMath.exp(v3 - newMax) : 0.0f;
                     float sum = (p0 + p1) + (p2 + p3);
-                    sum += ctx.simdShuffle(sum, lane ^ 1);
-                    sum += ctx.simdShuffle(sum, lane ^ 2);
-                    sum += ctx.simdShuffle(sum, lane ^ 4);
-                    sum += ctx.simdShuffle(sum, lane ^ 8);
                     mRow = ctx.fragmentSet(mRow, e, newMax);
                     lRow = ctx.fragmentSet(lRow, e, ctx.fragmentGet(lRow, e) * a + sum);
                     int pRow = (gRow + r) * P_LD;
@@ -626,10 +625,16 @@ public final class FragmentAttentionKernels {
             ctx.fragmentStore(o7, partialO, oRow, qCol + 112, qDim);
             // The lanes holding column 0 write their rows' maximum and sum.
             for (int e = 0; e < ctx.fragmentElements(); e++) {
+                // Each lane summed only its own columns: the 16 lanes of a row add theirs here.
+                float rowSum = ctx.fragmentGet(lRow, e);
+                rowSum += ctx.simdShuffle(rowSum, lane ^ 1);
+                rowSum += ctx.simdShuffle(rowSum, lane ^ 2);
+                rowSum += ctx.simdShuffle(rowSum, lane ^ 4);
+                rowSum += ctx.simdShuffle(rowSum, lane ^ 8);
                 if (ctx.fragmentColOf(e) == 0) {
                     int ml = ((share * rows + qRow + ctx.fragmentRowOf(e)) * heads + h) * 2;
                     partialML.set(ml, ctx.fragmentGet(mRow, e));
-                    partialML.set(ml + 1, ctx.fragmentGet(lRow, e));
+                    partialML.set(ml + 1, rowSum);
                 }
             }
         }
@@ -886,10 +891,6 @@ public final class FragmentAttentionKernels {
                     float p2 = c + 32 <= limit ? TornadoMath.exp(v2 - newMax) : 0.0f;
                     float p3 = c + 48 <= limit ? TornadoMath.exp(v3 - newMax) : 0.0f;
                     float sum = (p0 + p1) + (p2 + p3);
-                    sum += ctx.simdShuffle(sum, lane ^ 1);
-                    sum += ctx.simdShuffle(sum, lane ^ 2);
-                    sum += ctx.simdShuffle(sum, lane ^ 4);
-                    sum += ctx.simdShuffle(sum, lane ^ 8);
                     mRow = ctx.fragmentSet(mRow, e, newMax);
                     lRow = ctx.fragmentSet(lRow, e, ctx.fragmentGet(lRow, e) * a + sum);
                     int pRow = (gRow + r) * P_LD;
@@ -971,10 +972,16 @@ public final class FragmentAttentionKernels {
             ctx.fragmentStore(o14, partialO, oRow, qCol + 224, qDim);
             ctx.fragmentStore(o15, partialO, oRow, qCol + 240, qDim);
             for (int e = 0; e < ctx.fragmentElements(); e++) {
+                // Each lane summed only its own columns: the 16 lanes of a row add theirs here.
+                float rowSum = ctx.fragmentGet(lRow, e);
+                rowSum += ctx.simdShuffle(rowSum, lane ^ 1);
+                rowSum += ctx.simdShuffle(rowSum, lane ^ 2);
+                rowSum += ctx.simdShuffle(rowSum, lane ^ 4);
+                rowSum += ctx.simdShuffle(rowSum, lane ^ 8);
                 if (ctx.fragmentColOf(e) == 0) {
                     int ml = ((share * rows + qRow + ctx.fragmentRowOf(e)) * heads + h) * 2;
                     partialML.set(ml, ctx.fragmentGet(mRow, e));
-                    partialML.set(ml + 1, ctx.fragmentGet(lRow, e));
+                    partialML.set(ml + 1, rowSum);
                 }
             }
         }
@@ -1123,7 +1130,7 @@ public final class FragmentAttentionKernels {
                 s2 = ctx.fragmentMultiplyAccumulate(q3, k12x1, s2);
                 s3 = ctx.fragmentMultiplyAccumulate(q3, k13x1, s3);
                 // Softmax on the score fragments: a lane holds one key column of several rows, and
-                // the 16 lanes holding one row's columns combine their maxima and sums by shuffles.
+                // the 16 lanes holding one row's columns combine their maxima by shuffles; each keeps its own sum.
                 for (int e = 0; e < ctx.fragmentElements(); e++) {
                     int r = ctx.fragmentRowOf(e);
                     int c = ctx.fragmentColOf(e);
@@ -1145,10 +1152,6 @@ public final class FragmentAttentionKernels {
                     float p2 = c + 32 <= limit ? TornadoMath.exp(v2 - newMax) : 0.0f;
                     float p3 = c + 48 <= limit ? TornadoMath.exp(v3 - newMax) : 0.0f;
                     float sum = (p0 + p1) + (p2 + p3);
-                    sum += ctx.simdShuffle(sum, lane ^ 1);
-                    sum += ctx.simdShuffle(sum, lane ^ 2);
-                    sum += ctx.simdShuffle(sum, lane ^ 4);
-                    sum += ctx.simdShuffle(sum, lane ^ 8);
                     mRow = ctx.fragmentSet(mRow, e, newMax);
                     lRow = ctx.fragmentSet(lRow, e, ctx.fragmentGet(lRow, e) * a + sum);
                     int pRow = (gRow + r) * P_LD;
@@ -1183,10 +1186,16 @@ public final class FragmentAttentionKernels {
             ctx.fragmentStore(o3, partialO, oRow, qCol + 48, qDim);
             // The lanes holding column 0 write their rows' maximum and sum.
             for (int e = 0; e < ctx.fragmentElements(); e++) {
+                // Each lane summed only its own columns: the 16 lanes of a row add theirs here.
+                float rowSum = ctx.fragmentGet(lRow, e);
+                rowSum += ctx.simdShuffle(rowSum, lane ^ 1);
+                rowSum += ctx.simdShuffle(rowSum, lane ^ 2);
+                rowSum += ctx.simdShuffle(rowSum, lane ^ 4);
+                rowSum += ctx.simdShuffle(rowSum, lane ^ 8);
                 if (ctx.fragmentColOf(e) == 0) {
                     int ml = ((share * rows + qRow + ctx.fragmentRowOf(e)) * heads + h) * 2;
                     partialML.set(ml, ctx.fragmentGet(mRow, e));
-                    partialML.set(ml + 1, ctx.fragmentGet(lRow, e));
+                    partialML.set(ml + 1, rowSum);
                 }
             }
         }
@@ -1315,7 +1324,7 @@ public final class FragmentAttentionKernels {
                 s2 = ctx.fragmentMultiplyAccumulate(q5, k12x2, s2);
                 s3 = ctx.fragmentMultiplyAccumulate(q5, k13x2, s3);
                 // Softmax on the score fragments: a lane holds one key column of several rows, and
-                // the 16 lanes holding one row's columns combine their maxima and sums by shuffles.
+                // the 16 lanes holding one row's columns combine their maxima by shuffles; each keeps its own sum.
                 for (int e = 0; e < ctx.fragmentElements(); e++) {
                     int r = ctx.fragmentRowOf(e);
                     int c = ctx.fragmentColOf(e);
@@ -1337,10 +1346,6 @@ public final class FragmentAttentionKernels {
                     float p2 = c + 32 <= limit ? TornadoMath.exp(v2 - newMax) : 0.0f;
                     float p3 = c + 48 <= limit ? TornadoMath.exp(v3 - newMax) : 0.0f;
                     float sum = (p0 + p1) + (p2 + p3);
-                    sum += ctx.simdShuffle(sum, lane ^ 1);
-                    sum += ctx.simdShuffle(sum, lane ^ 2);
-                    sum += ctx.simdShuffle(sum, lane ^ 4);
-                    sum += ctx.simdShuffle(sum, lane ^ 8);
                     mRow = ctx.fragmentSet(mRow, e, newMax);
                     lRow = ctx.fragmentSet(lRow, e, ctx.fragmentGet(lRow, e) * a + sum);
                     int pRow = (gRow + r) * P_LD;
@@ -1383,10 +1388,16 @@ public final class FragmentAttentionKernels {
             ctx.fragmentStore(o5, partialO, oRow, qCol + 80, qDim);
             // The lanes holding column 0 write their rows' maximum and sum.
             for (int e = 0; e < ctx.fragmentElements(); e++) {
+                // Each lane summed only its own columns: the 16 lanes of a row add theirs here.
+                float rowSum = ctx.fragmentGet(lRow, e);
+                rowSum += ctx.simdShuffle(rowSum, lane ^ 1);
+                rowSum += ctx.simdShuffle(rowSum, lane ^ 2);
+                rowSum += ctx.simdShuffle(rowSum, lane ^ 4);
+                rowSum += ctx.simdShuffle(rowSum, lane ^ 8);
                 if (ctx.fragmentColOf(e) == 0) {
                     int ml = ((share * rows + qRow + ctx.fragmentRowOf(e)) * heads + h) * 2;
                     partialML.set(ml, ctx.fragmentGet(mRow, e));
-                    partialML.set(ml + 1, ctx.fragmentGet(lRow, e));
+                    partialML.set(ml + 1, rowSum);
                 }
             }
         }
