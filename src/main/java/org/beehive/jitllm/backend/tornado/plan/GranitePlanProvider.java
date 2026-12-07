@@ -21,6 +21,9 @@ import java.util.Optional;
 import java.util.Set;
 import org.beehive.jitllm.backend.tornado.Fp16KeyValueSupport;
 import org.beehive.jitllm.backend.tornado.Fp16KeyValueSupport.Combination;
+import org.beehive.jitllm.backend.tornado.TensorCoreSupport;
+import org.beehive.jitllm.backend.tornado.layers.type.fp16.prefill.LlamaFP16LayersBatchPrefillMMA;
+import org.beehive.jitllm.backend.tornado.layers.type.q8_0.prefill.LlamaQ8_0LayersBatchPrefillMMA;
 import org.beehive.jitllm.backend.tornado.lowering.TornadoSupportSets;
 import org.beehive.jitllm.backend.tornado.memory.BatchPrefillWorkspace;
 import org.beehive.jitllm.backend.tornado.ops.nativelib.apple.MlxPrefill;
@@ -110,7 +113,11 @@ public final class GranitePlanProvider implements TornadoPlanProvider {
                 : Set.of();
     }
 
-    /** On Metal under native libraries, what the MLX prefill allocates ({@code MlxPrefill}). */
+    /**
+     * On Metal under native libraries, what the MLX prefill allocates ({@code MlxPrefill});
+     * elsewhere what Llama's tensor-core prefill layers allocate, which Granite's extend with its
+     * scalings in place.
+     */
     @Override
     public Optional<BatchPrefillWorkspace> batchPrefillWorkspace(
             DataType weights,
@@ -119,9 +126,25 @@ public final class GranitePlanProvider implements TornadoPlanProvider {
             ExecutionPolicy policy,
             boolean fp16Cache) {
         // MLX only for the types Metal's native libraries take here (nativeLibraryWeights).
-        return nativeLibraryWeights(BackendId.METAL).contains(weights)
-                ? MlxPrefill.resolve(policy, weights, config)
-                        .map(mlx -> MlxPrefill.workspace(weights, config, batchSize, false, false))
-                : Optional.empty();
+        if (nativeLibraryWeights(BackendId.METAL).contains(weights)) {
+            var mlx =
+                    MlxPrefill.resolve(policy, weights, config)
+                            .map(m -> MlxPrefill.workspace(weights, config, batchSize, false, false));
+            if (mlx.isPresent()) {
+                return mlx;
+            }
+        }
+        if (!TensorCoreSupport.isTensorCoreCapableBackend()) {
+            return Optional.empty();
+        }
+        if (weights == DataType.F16) {
+            return Optional.of(
+                    LlamaFP16LayersBatchPrefillMMA.workspace(config, batchSize, policy, fp16Cache));
+        }
+        if (weights == DataType.Q8_0) {
+            return Optional.of(
+                    LlamaQ8_0LayersBatchPrefillMMA.workspace(config, batchSize, policy, fp16Cache));
+        }
+        return Optional.empty();
     }
 }
