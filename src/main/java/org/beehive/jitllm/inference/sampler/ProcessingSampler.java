@@ -33,8 +33,17 @@ import org.beehive.jitllm.inference.Logits;
  *   <li>top-k;
  *   <li>temperature and softmax over the survivors;
  *   <li>min-p, relative to the most probable survivor;
- *   <li>top-p over what is left, then one categorical draw.
+ *   <li>top-p over what is left, measured against the mass that survived min-p, then one
+ *       categorical draw.
  * </ol>
+ *
+ * <p><b>Cost.</b> Nothing walks or sorts the whole vocabulary per token beyond the copy and the
+ * softmax: the presence and frequency penalties visit the distinct tokens generated so far, and
+ * top-p sorts only the candidates that can still reach the nucleus (see {@link #nucleus}).
+ *
+ * <p><b>Vocabulary.</b> The sampler is sized once, to the model's vocabulary. A logits row longer
+ * than that (a padded device row) is read up to the vocabulary, as {@link ToppSampler} does, and a
+ * shorter one is refused, because the penalty history is indexed by token id.
  *
  * <p>The scores are copied rather than edited in place: a host view's tensor is the model's own
  * logits buffer, and a penalty written into it would be visible to anything that reads it after
@@ -51,13 +60,19 @@ public final class ProcessingSampler implements Sampler {
 
     private final SamplingParams params;
     private final RandomGenerator rng;
+    private final int vocabularySize;
 
-    private float[] scores;
-    private long[] order;
-    private int[] candidates;
+    private final float[] scores;
+    private final long[] order;
+    private final int[] candidates;
 
-    /** How often each token was returned; sized lazily to the vocabulary. */
-    private int[] counts;
+    /** How often each token was returned. */
+    private final int[] counts;
+
+    /** The distinct tokens returned so far, in first-seen order: the nonzero entries of counts. */
+    private int[] seen = new int[64];
+
+    private int seenSize;
 
     /** The last {@link SamplingParams#REPEAT_WINDOW} returned tokens, as a ring. */
     private final int[] recent = new int[SamplingParams.REPEAT_WINDOW];
@@ -66,20 +81,40 @@ public final class ProcessingSampler implements Sampler {
     private int recentNext;
 
     /** Per-token stamp so the repeat penalty hits a token once however often it recurs. */
-    private int[] penalizedAt;
+    private final int[] penalizedAt;
 
     private int step;
 
-    public ProcessingSampler(SamplingParams params) {
+    /**
+     * @param vocabularySize the model's vocabulary; rows are read up to it
+     */
+    public ProcessingSampler(int vocabularySize, SamplingParams params) {
+        if (vocabularySize < 1) {
+            throw new IllegalArgumentException(
+                    "vocabularySize must be positive: " + vocabularySize);
+        }
         this.params = params;
         this.rng = RandomGeneratorFactory.getDefault().create(params.seed());
+        this.vocabularySize = vocabularySize;
+        this.scores = new float[vocabularySize];
+        this.order = new long[vocabularySize];
+        this.candidates = new int[vocabularySize];
+        this.counts = new int[vocabularySize];
+        this.penalizedAt = new int[vocabularySize];
+        Arrays.fill(penalizedAt, -1);
     }
 
     @Override
     public int sampleToken(Logits logits) {
         Logits host = logits.toHost();
-        int n = host.size();
-        ensureCapacity(n);
+        if (host.size() < vocabularySize) {
+            throw new IllegalStateException(
+                    "a logits row of "
+                            + host.size()
+                            + " scores is shorter than the vocabulary of "
+                            + vocabularySize);
+        }
+        int n = vocabularySize;
         for (int i = 0; i < n; i++) {
             scores[i] = host.get(i);
         }
@@ -97,17 +132,6 @@ public final class ProcessingSampler implements Sampler {
             out[i] = recent[(start + i) % recent.length];
         }
         return out;
-    }
-
-    private void ensureCapacity(int n) {
-        if (scores == null || scores.length != n) {
-            scores = new float[n];
-            order = new long[n];
-            candidates = new int[n];
-            counts = new int[n];
-            penalizedAt = new int[n];
-            Arrays.fill(penalizedAt, -1);
-        }
     }
 
     private void applyPenalties(float[] s) {
@@ -128,13 +152,11 @@ public final class ProcessingSampler implements Sampler {
         float presence = params.presencePenalty();
         float frequency = params.frequencyPenalty();
         if (presence != 0f || frequency != 0f) {
-            // Visit only tokens that occurred: the ring holds the recent ones, but the counts
-            // cover the whole generation, so walk the counts when the generation is longer.
-            for (int token = 0; token < counts.length; token++) {
-                int c = counts[token];
-                if (c > 0) {
-                    s[token] -= c * frequency + presence;
-                }
+            // Visit only tokens that occurred: the counts cover the whole generation, and the
+            // distinct ids are kept as they first appear.
+            for (int j = 0; j < seenSize; j++) {
+                int token = seen[j];
+                s[token] -= counts[token] * frequency + presence;
             }
         }
     }
@@ -143,7 +165,12 @@ public final class ProcessingSampler implements Sampler {
         recent[recentNext] = token;
         recentNext = (recentNext + 1) % recent.length;
         recentSize = Math.min(recentSize + 1, recent.length);
-        counts[token]++;
+        if (counts[token]++ == 0) {
+            if (seenSize == seen.length) {
+                seen = Arrays.copyOf(seen, seen.length * 2);
+            }
+            seen[seenSize++] = token;
+        }
         step++;
     }
 
@@ -209,24 +236,20 @@ public final class ProcessingSampler implements Sampler {
             m = kept;
         }
 
-        // 4. top-p over the survivors, most probable first, then one draw.
-        float topP = params.topP();
-        if (topP > 0f && topP < 1f) {
-            m = sortDescending(s, m);
-            float cumulative = 0f;
-            int cut = m;
-            for (int j = 0; j < m; j++) {
-                cumulative += s[candidates[j]];
-                if (cumulative > topP) {
-                    cut = j + 1;
-                    break;
-                }
-            }
-            m = cut;
-        }
+        // 4. top-p over the survivors, then one draw. The nucleus is measured against the mass
+        // that survived min-p, as if the survivors were renormalized: against the full mass, a
+        // min-p that removed more than 1 - topP would leave top-p nothing to do.
         float total = 0f;
         for (int j = 0; j < m; j++) {
             total += s[candidates[j]];
+        }
+        float topP = params.topP();
+        if (topP > 0f && topP < 1f && m > 1) {
+            m = nucleus(s, m, topP * total, (1f - topP) * total / (m - 1));
+            total = 0f;
+            for (int j = 0; j < m; j++) {
+                total += s[candidates[j]];
+            }
         }
         float r = rng.nextFloat(1f) * total;
         float cdf = 0f;
@@ -254,16 +277,37 @@ public final class ProcessingSampler implements Sampler {
         return k;
     }
 
-    /** Orders the first {@code m} candidates by probability, highest first; returns {@code m}. */
-    private int sortDescending(float[] s, int m) {
+    /**
+     * Keeps the smallest set of the first {@code m} candidates, most probable first, whose mass
+     * exceeds {@code target}, and returns its size.
+     *
+     * <p>Only candidates at or above {@code cutoff} are sorted. With {@code cutoff = (total -
+     * target) / (m - 1)}, every candidate below it together holds less than {@code total - target}
+     * (there are at most {@code m - 1} of them), so those at or above it hold more than {@code
+     * target} and the nucleus is complete before any excluded one would be reached. A peaked
+     * distribution leaves a handful to sort instead of the whole vocabulary.
+     */
+    private int nucleus(float[] s, int m, float target, float cutoff) {
+        int kept = 0;
         for (int j = 0; j < m; j++) {
-            order[j] = sortKey(s[candidates[j]], candidates[j]);
+            float p = s[candidates[j]];
+            if (p >= cutoff) {
+                order[kept++] = sortKey(p, candidates[j]);
+            }
         }
-        Arrays.sort(order, 0, m);
-        for (int j = 0; j < m; j++) {
-            candidates[j] = (int) (order[m - 1 - j] & 0xFFFFFFFFL) ^ 0xFFFFFFFF;
+        Arrays.sort(order, 0, kept);
+        float cumulative = 0f;
+        int cut = kept;
+        for (int j = 0; j < kept; j++) {
+            int token = (int) (order[kept - 1 - j] & 0xFFFFFFFFL) ^ 0xFFFFFFFF;
+            candidates[j] = token;
+            cumulative += s[token];
+            if (cumulative > target) {
+                cut = j + 1;
+                break;
+            }
         }
-        return m;
+        return cut;
     }
 
     /**

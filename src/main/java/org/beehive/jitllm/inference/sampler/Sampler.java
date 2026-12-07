@@ -134,7 +134,7 @@ public interface Sampler {
             return selectSampler(
                     vocabularySize, params.temperature(), params.topP(), params.seed());
         }
-        return new ProcessingSampler(params);
+        return new ProcessingSampler(vocabularySize, params);
     }
 
     static Sampler createSampler(Model model, Options options) {

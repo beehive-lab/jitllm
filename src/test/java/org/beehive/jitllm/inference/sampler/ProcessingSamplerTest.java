@@ -102,7 +102,7 @@ public class ProcessingSamplerTest {
 
     @Test
     public void repeatPenaltyChangesTheGreedyPick() {
-        ProcessingSampler sampler = new ProcessingSampler(params(0f, 1f, 0, 0f, 1.5f, 0f, 0f));
+        ProcessingSampler sampler = new ProcessingSampler(2, params(0f, 1f, 0, 0f, 1.5f, 0f, 0f));
         assertEquals(0, sampler.sampleToken(logits(2.0f, 1.9f)));
         // 2.0 / 1.5 = 1.33 < 1.9
         assertEquals(1, sampler.sampleToken(logits(2.0f, 1.9f)));
@@ -110,7 +110,7 @@ public class ProcessingSamplerTest {
 
     @Test
     public void repeatPenaltyMultipliesNegativeScores() {
-        ProcessingSampler sampler = new ProcessingSampler(params(0f, 1f, 0, 0f, 2f, 0f, 0f));
+        ProcessingSampler sampler = new ProcessingSampler(2, params(0f, 1f, 0, 0f, 2f, 0f, 0f));
         assertEquals(0, sampler.sampleToken(logits(-1.0f, -1.5f)));
         // -1.0 * 2 = -2.0 < -1.5: pushed down, not up
         assertEquals(1, sampler.sampleToken(logits(-1.0f, -1.5f)));
@@ -118,7 +118,7 @@ public class ProcessingSamplerTest {
 
     @Test
     public void frequencyPenaltyCountsEveryOccurrence() {
-        ProcessingSampler sampler = new ProcessingSampler(params(0f, 1f, 0, 0f, 1f, 0f, 0.6f));
+        ProcessingSampler sampler = new ProcessingSampler(2, params(0f, 1f, 0, 0f, 1f, 0f, 0.6f));
         int[] picks = new int[4];
         for (int i = 0; i < picks.length; i++) {
             picks[i] = sampler.sampleToken(logits(1.0f, 0.5f));
@@ -129,7 +129,7 @@ public class ProcessingSamplerTest {
 
     @Test
     public void presencePenaltyIsOncePerToken() {
-        ProcessingSampler sampler = new ProcessingSampler(params(0f, 1f, 0, 0f, 1f, 0.3f, 0f));
+        ProcessingSampler sampler = new ProcessingSampler(2, params(0f, 1f, 0, 0f, 1f, 0.3f, 0f));
         assertEquals(0, sampler.sampleToken(logits(1.0f, 0.8f)));
         assertEquals(1, sampler.sampleToken(logits(1.0f, 0.8f))); // 0.7 < 0.8
         // both seen once: 0.7 vs 0.5
@@ -140,7 +140,7 @@ public class ProcessingSamplerTest {
     @Test
     public void penaltiesNeverWriteIntoTheCallersScores() {
         float[] scores = {2.0f, 1.9f};
-        ProcessingSampler sampler = new ProcessingSampler(params(0f, 1f, 0, 0f, 1.5f, 1f, 1f));
+        ProcessingSampler sampler = new ProcessingSampler(2, params(0f, 1f, 0, 0f, 1.5f, 1f, 1f));
         sampler.sampleToken(logits(scores));
         sampler.sampleToken(logits(scores));
         assertArrayEquals(new float[] {2.0f, 1.9f}, scores, 0f);
@@ -148,7 +148,7 @@ public class ProcessingSamplerTest {
 
     @Test
     public void topKOfOneIsGreedyAndTiesKeepTheLowerId() {
-        ProcessingSampler sampler = new ProcessingSampler(params(1.5f, 1f, 1, 0f, 1f, 0f, 0f));
+        ProcessingSampler sampler = new ProcessingSampler(4, params(1.5f, 1f, 1, 0f, 1f, 0f, 0f));
         for (int i = 0; i < 200; i++) {
             assertEquals(1, sampler.sampleToken(logits(0f, 3f, 3f, 1f)));
         }
@@ -156,7 +156,7 @@ public class ProcessingSamplerTest {
 
     @Test
     public void topKExcludesEverythingBelowTheCut() {
-        ProcessingSampler sampler = new ProcessingSampler(params(5f, 1f, 2, 0f, 1f, 0f, 0f));
+        ProcessingSampler sampler = new ProcessingSampler(4, params(5f, 1f, 2, 0f, 1f, 0f, 0f));
         for (int i = 0; i < 2000; i++) {
             int t = sampler.sampleToken(logits(1f, 0.9f, 0.8f, 2f));
             assertTrue("token " + t, t == 3 || t == 0);
@@ -165,7 +165,7 @@ public class ProcessingSamplerTest {
 
     @Test
     public void minPDropsUnlikelyTokens() {
-        ProcessingSampler sampler = new ProcessingSampler(params(1f, 1f, 0, 0.5f, 1f, 0f, 0f));
+        ProcessingSampler sampler = new ProcessingSampler(3, params(1f, 1f, 0, 0.5f, 1f, 0f, 0f));
         for (int i = 0; i < 2000; i++) {
             assertNotEquals(1, sampler.sampleToken(logits(0f, -10f, 0.1f)));
         }
@@ -173,7 +173,7 @@ public class ProcessingSamplerTest {
 
     @Test
     public void excludedScoresAreNeverDrawn() {
-        ProcessingSampler sampler = new ProcessingSampler(params(1f, 1f, 3, 0f, 1f, 0f, 0f));
+        ProcessingSampler sampler = new ProcessingSampler(4, params(1f, 1f, 3, 0f, 1f, 0f, 0f));
         for (int i = 0; i < 2000; i++) {
             assertNotEquals(0, sampler.sampleToken(logits(Float.NEGATIVE_INFINITY, 0f, 0f, -1f)));
         }
@@ -182,7 +182,7 @@ public class ProcessingSamplerTest {
     @Test
     public void theDistributionMatchesTheSoftmax() {
         float[] probabilities = {0.5f, 0.3f, 0.2f};
-        ProcessingSampler sampler = new ProcessingSampler(params(1f, 1f, 3, 0f, 1f, 0f, 0f));
+        ProcessingSampler sampler = new ProcessingSampler(3, params(1f, 1f, 3, 0f, 1f, 0f, 0f));
         int[] hits = new int[3];
         int draws = 40_000;
         for (int i = 0; i < draws; i++) {
@@ -201,7 +201,7 @@ public class ProcessingSamplerTest {
     @Test
     public void topPKeepsTheSmallestSetOverTheThreshold() {
         // 0.5, 0.3, 0.2: top-p 0.6 keeps the first two only.
-        ProcessingSampler sampler = new ProcessingSampler(params(1f, 0.6f, 3, 0f, 1f, 0f, 0f));
+        ProcessingSampler sampler = new ProcessingSampler(3, params(1f, 0.6f, 3, 0f, 1f, 0f, 0f));
         for (int i = 0; i < 2000; i++) {
             assertNotEquals(
                     2,
@@ -216,8 +216,8 @@ public class ProcessingSamplerTest {
     @Test
     public void theSameSeedDrawsTheSameSequence() {
         SamplingParams p = params(0.9f, 0.95f, 40, 0.05f, 1.1f, 0.2f, 0.1f);
-        ProcessingSampler a = new ProcessingSampler(p);
-        ProcessingSampler b = new ProcessingSampler(p);
+        ProcessingSampler a = new ProcessingSampler(64, p);
+        ProcessingSampler b = new ProcessingSampler(64, p);
         for (int i = 0; i < 100; i++) {
             float[] s = new float[64];
             for (int j = 0; j < s.length; j++) {
@@ -229,7 +229,9 @@ public class ProcessingSamplerTest {
 
     @Test
     public void theRepeatWindowKeepsTheMostRecentTokens() {
-        ProcessingSampler sampler = new ProcessingSampler(params(0f, 1f, 0, 0f, 1.01f, 0f, 0f));
+        ProcessingSampler sampler =
+                new ProcessingSampler(
+                        SamplingParams.REPEAT_WINDOW + 10, params(0f, 1f, 0, 0f, 1.01f, 0f, 0f));
         float[] s = new float[SamplingParams.REPEAT_WINDOW + 10];
         for (int i = 0; i < s.length; i++) {
             // strictly decreasing and spread out enough that the penalty never reorders them
@@ -246,5 +248,88 @@ public class ProcessingSamplerTest {
         assertEquals(SamplingParams.REPEAT_WINDOW, recent.length);
         assertEquals(10, recent[0]);
         assertEquals(s.length - 1, recent[recent.length - 1]);
+    }
+
+    @Test
+    public void topPIsMeasuredAgainstWhatMinPLeft() {
+        // 0.88, 0.04 and eight tokens of 0.01: min-p 0.03 drops the eight (8% of the mass).
+        // Against the full mass the survivors reach only 0.92, never over top-p 0.95, so both
+        // would be kept and token 1 drawn about 4% of the time. Against the surviving 0.92 the
+        // nucleus is 0.95 * 0.92 = 0.874, which token 0 alone exceeds.
+        float[] row = new float[10];
+        row[0] = (float) Math.log(0.88);
+        row[1] = (float) Math.log(0.04);
+        for (int i = 2; i < row.length; i++) {
+            row[i] = (float) Math.log(0.01);
+        }
+        ProcessingSampler sampler =
+                new ProcessingSampler(row.length, params(1f, 0.95f, 0, 0.03f, 1f, 0f, 0f));
+        for (int i = 0; i < 2000; i++) {
+            assertEquals(0, sampler.sampleToken(logits(row.clone())));
+        }
+    }
+
+    @Test
+    public void topPOnALargeVocabularyMatchesTheFullSort() {
+        // A peaked row over a vocabulary the size of Qwen's: the cutoff before sorting must not
+        // change which tokens the nucleus holds, so the draws match a reference nucleus.
+        int vocabulary = 152_000;
+        float[] row = new float[vocabulary];
+        for (int i = 0; i < vocabulary; i++) {
+            row[i] = (float) (-0.0001 * i);
+        }
+        row[7] = 12f;
+        row[99_000] = 11.5f;
+        row[3] = 11f;
+        float topP = 0.9f;
+        // Reference: softmax, full sort, smallest set over topP.
+        double max = 12;
+        double sum = 0;
+        double[] p = new double[vocabulary];
+        for (int i = 0; i < vocabulary; i++) {
+            p[i] = Math.exp(row[i] - max);
+            sum += p[i];
+        }
+        Integer[] byProbability = new Integer[vocabulary];
+        for (int i = 0; i < vocabulary; i++) {
+            byProbability[i] = i;
+        }
+        java.util.Arrays.sort(byProbability, (a, b) -> Double.compare(p[b], p[a]));
+        java.util.Set<Integer> reference = new java.util.HashSet<>();
+        double cumulative = 0;
+        for (int i : byProbability) {
+            reference.add(i);
+            cumulative += p[i] / sum;
+            if (cumulative > topP) {
+                break;
+            }
+        }
+        ProcessingSampler sampler =
+                new ProcessingSampler(vocabulary, params(1f, topP, 0, 0f, 1f, 0f, 0f));
+        java.util.Set<Integer> drawn = new java.util.HashSet<>();
+        for (int i = 0; i < 300; i++) {
+            int t = sampler.sampleToken(logits(row.clone()));
+            assertTrue(
+                    "token " + t + " is outside the nucleus " + reference, reference.contains(t));
+            drawn.add(t);
+        }
+        assertTrue("draws span the nucleus: " + drawn, drawn.size() > 1);
+    }
+
+    @Test
+    public void aPaddedRowIsReadUpToTheVocabulary() {
+        ProcessingSampler sampler = new ProcessingSampler(2, params(0f, 1f, 0, 0f, 1f, 0f, 0.6f));
+        // The padding (index 2) scores highest but is not a token.
+        assertEquals(0, sampler.sampleToken(logits(1.0f, 0.5f, 9f)));
+        assertEquals(1, sampler.sampleToken(logits(1.0f, 0.5f)));
+        assertEquals(
+                "the counts survive a row of another length",
+                0,
+                sampler.sampleToken(logits(1.0f, 0.5f, 9f, 9f)));
+    }
+
+    @Test(expected = IllegalStateException.class)
+    public void aRowShorterThanTheVocabularyIsRefused() {
+        new ProcessingSampler(4, params(0f, 1f, 0, 0f, 1.5f, 0f, 0f)).sampleToken(logits(1f, 2f));
     }
 }
