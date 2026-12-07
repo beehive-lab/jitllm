@@ -18,30 +18,45 @@
 package org.beehive.jitllm.runtime.diagnostics;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
+import java.util.Map;
 import jdk.jfr.Recording;
 import jdk.jfr.consumer.RecordedEvent;
 import jdk.jfr.consumer.RecordingFile;
 import org.junit.After;
+import org.junit.Before;
 import org.junit.Test;
 
 /** Each cliff rule, and that a cliff is reported once, to stderr and as a JFR event. */
 public class PerformanceCliffsTest {
 
+    /** A GPU plan with nothing explicitly declined, on a JVM with its JIT and the Vector API. */
     private static PerformanceCliffs.Facts gpu(
             String backend, int prefill, boolean graphs, String kv, boolean fp32Asked) {
         return new PerformanceCliffs.Facts(
-                true, backend, prefill, graphs, kv, fp32Asked, List.of(), true, false);
+                true, backend, prefill, false, graphs, kv, fp32Asked, false, true, false);
     }
 
+    private static PerformanceCliffs.Facts host(boolean jitDisabled, boolean vector, boolean ni) {
+        return new PerformanceCliffs.Facts(
+                false, "CPU", 1, false, false, "FP32", false, jitDisabled, vector, ni);
+    }
+
+    /**
+     * Process-global: a cliff an earlier test in the same fork reported would suppress the ones
+     * these tests assert on, so it is cleared before each test as well as after.
+     */
+    @Before
     @After
     public void forget() {
         PerformanceCliffs.resetForTests();
         System.clearProperty(PerformanceCliffs.PROPERTY);
+        System.clearProperty(PerformanceCliffs.PREFILL_DECODE_PROPERTY);
     }
 
     @Test
@@ -57,13 +72,19 @@ public class PerformanceCliffsTest {
     public void eachGpuRuleFires() {
         assertEquals(
                 List.of(PerformanceCliff.BATCH_PREFILL_OFF),
-                PerformanceCliffs.detect(gpu("CUDA", 1, true, "FP16", false)));
+                PerformanceCliffs.detect(
+                        new PerformanceCliffs.Facts(
+                                true, "CUDA", 1, true, true, "FP16", false, false, true, false)));
         assertEquals(
                 List.of(PerformanceCliff.CUDA_GRAPHS_OFF),
                 PerformanceCliffs.detect(gpu("CUDA (PTX)", 512, false, "FP16", false)));
         assertEquals(
                 List.of(PerformanceCliff.FP32_KV_FORCED),
                 PerformanceCliffs.detect(gpu("CUDA", 512, true, "FP32", true)));
+        assertEquals(
+                "FP32 forced is a cliff on any GPU backend, not only CUDA",
+                List.of(PerformanceCliff.FP32_KV_FORCED),
+                PerformanceCliffs.detect(gpu("OpenCL", 512, false, "FP32", true)));
         assertEquals(
                 "FP32 because the device needs it is not a cliff",
                 List.of(),
@@ -72,60 +93,88 @@ public class PerformanceCliffsTest {
                 List.of(PerformanceCliff.NATIVE_IMAGE_METAL),
                 PerformanceCliffs.detect(
                         new PerformanceCliffs.Facts(
-                                true, "Metal", 512, false, "FP16", false, List.of(), false, true)));
+                                true, "Metal", 512, false, false, "FP16", false, false, false,
+                                true)));
     }
 
     @Test
-    public void hostAndJvmRules() {
+    public void aSingleTokenPrefillTheDeviceDefaultChoseIsNotACliff() {
+        assertEquals(
+                "a family without a batched prefill, or one predicted not to fit, runs single-token"
+                        + " with no flag the caller could drop",
+                List.of(),
+                PerformanceCliffs.detect(gpu("CUDA", 1, true, "FP16", false)));
+    }
+
+    @Test
+    public void factsReadTheDeclinedPrefillAndTheModelsStorage() {
+        org.beehive.jitllm.runtime.backend.ExecutionInfo info =
+                new org.beehive.jitllm.runtime.backend.ExecutionInfo(
+                        "CUDA",
+                        "device",
+                        "driver",
+                        "single-token",
+                        1,
+                        "FP32",
+                        "mma",
+                        "attn",
+                        true,
+                        false);
+        PerformanceCliffs.Facts defaults =
+                PerformanceCliffs.factsOf(
+                        info, true, org.beehive.jitllm.runtime.policy.StorageOptions.fp16());
+        assertFalse(defaults.batchPrefillDeclined());
+        assertFalse(defaults.fp32KvRequested());
+
+        System.setProperty(PerformanceCliffs.PREFILL_DECODE_PROPERTY, "false");
+        PerformanceCliffs.Facts declined =
+                PerformanceCliffs.factsOf(
+                        info, true, org.beehive.jitllm.runtime.policy.StorageOptions.fp32());
+        assertTrue(declined.batchPrefillDeclined());
+        assertTrue("FP32 through StorageOptions, no property", declined.fp32KvRequested());
+        assertEquals(
+                List.of(PerformanceCliff.BATCH_PREFILL_OFF, PerformanceCliff.FP32_KV_FORCED),
+                PerformanceCliffs.detect(declined));
+    }
+
+    @Test
+    public void hostRules() {
         assertEquals(
                 List.of(PerformanceCliff.VECTOR_API_MISSING),
-                PerformanceCliffs.detect(
-                        new PerformanceCliffs.Facts(
-                                false, "CPU", 1, false, "FP32", false, List.of(), false, false)));
+                PerformanceCliffs.detect(host(false, false, false)));
         assertEquals(
                 List.of(PerformanceCliff.NATIVE_IMAGE_CPU),
-                PerformanceCliffs.detect(
-                        new PerformanceCliffs.Facts(
-                                false, "CPU", 1, false, "FP32", false, List.of(), false, true)));
+                PerformanceCliffs.detect(host(false, false, true)));
         assertEquals(
                 List.of(PerformanceCliff.JIT_DISABLED),
-                PerformanceCliffs.detect(
-                        new PerformanceCliffs.Facts(
-                                false,
-                                "CPU",
-                                1,
-                                false,
-                                "FP32",
-                                false,
-                                List.of("-Xint"),
-                                true,
-                                false)));
-        assertEquals(
-                List.of(PerformanceCliff.JIT_DISABLED, PerformanceCliff.BATCH_PREFILL_OFF),
-                PerformanceCliffs.detect(
-                        new PerformanceCliffs.Facts(
-                                true,
-                                "CUDA",
-                                1,
-                                true,
-                                "FP16",
-                                false,
-                                List.of("-XX:TieredStopAtLevel=1"),
-                                true,
-                                false)));
-        assertEquals(
-                List.of(),
-                PerformanceCliffs.detect(
-                        new PerformanceCliffs.Facts(
-                                false,
-                                "CPU",
-                                1,
-                                false,
-                                "FP32",
-                                false,
-                                List.of("-XX:TieredStopAtLevel=4"),
-                                true,
-                                false)));
+                PerformanceCliffs.detect(host(true, true, false)));
+        assertEquals(List.of(), PerformanceCliffs.detect(host(false, true, false)));
+    }
+
+    /** Effective flag values, as -XX:+PrintFlagsFinal and the HotSpot bean report them. */
+    private static java.util.function.Function<String, String> flags(
+            String useCompiler, String tiered, String stopAt) {
+        Map<String, String> values =
+                Map.of(
+                        "UseCompiler", useCompiler,
+                        "TieredCompilation", tiered,
+                        "TieredStopAtLevel", stopAt);
+        return values::get;
+    }
+
+    @Test
+    public void theJitRuleReadsEffectiveFlags() {
+        assertFalse("defaults", PerformanceCliffs.jitDisabled(flags("true", "true", "4")));
+        assertTrue("-Xint", PerformanceCliffs.jitDisabled(flags("false", "false", "4")));
+        assertTrue("-XX:-UseCompiler", PerformanceCliffs.jitDisabled(flags("false", "true", "4")));
+        assertTrue(
+                "-XX:TieredStopAtLevel=1",
+                PerformanceCliffs.jitDisabled(flags("true", "true", "1")));
+        assertFalse(
+                "-XX:-TieredCompilation -XX:TieredStopAtLevel=1 runs C2 only",
+                PerformanceCliffs.jitDisabled(flags("true", "false", "1")));
+        assertFalse(
+                "no flags to read (a native image)", PerformanceCliffs.jitDisabled(name -> null));
     }
 
     @Test

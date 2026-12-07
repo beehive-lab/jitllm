@@ -47,9 +47,10 @@ public enum PerformanceCliff {
             "drop --no-cuda-graphs / -Djitllm.cudaGraphs=false"),
     FP32_KV_FORCED(
             "GPUL-PERF-006",
-            "the key/value cache is forced to FP32 on a device that runs it in FP16: twice the"
+            "the key/value cache is forced to FP32 where the GPU runs it in FP16: twice the"
                     + " memory and attention bandwidth",
-            "drop --fp32-kv-cache / -Djitllm.kvcache.fp32=true"),
+            "drop --fp32-kv-cache / -Djitllm.kvcache.fp32=true, or load with"
+                    + " StorageOptions.fp16()"),
     NATIVE_IMAGE_METAL(
             "GPUL-PERF-007",
             "a native image on Metal decodes several times slower than the JVM on the same Mac",

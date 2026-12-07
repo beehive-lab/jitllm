@@ -35,10 +35,17 @@ public final class JitllmEvents {
 
     private JitllmEvents() {}
 
+    /**
+     * The finish reason of a {@link Generation} whose call threw, and the outcome of a failed load.
+     */
+    public static final String ERROR = "ERROR";
+
     @Name("jitllm.ModelLoad")
     @Label("Model Load")
     @Category({"jitllm"})
-    @Description("A model file loaded into a LocalModel; the event's duration is the load.")
+    @Description(
+            "One LocalModels.load call, from its start, including the memory preflight, to"
+                    + " the model it returns or the exception it throws.")
     public static final class ModelLoad extends Event {
         @Label("File")
         public String file;
@@ -58,6 +65,10 @@ public final class JitllmEvents {
         @Label("File Size")
         @DataAmount
         public long fileBytes;
+
+        @Label("Failure")
+        @Description("What the load threw, or null if it returned a model.")
+        public String failure;
     }
 
     @Name("jitllm.Generation")
@@ -89,7 +100,12 @@ public final class JitllmEvents {
         public double decodeTokensPerSecond;
 
         @Label("Finish Reason")
+        @Description("The result's finish reason, or ERROR if the call threw.")
         public String finishReason;
+
+        @Label("Failure")
+        @Description("What the call threw, or null if it returned.")
+        public String failure;
     }
 
     @Name("jitllm.PerformanceCliff")

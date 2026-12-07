@@ -207,16 +207,18 @@ line; `ChatTemplateConformanceTest` holds it to the Jinja2 renders under
 
 ## Diagnostics
 
-**Performance cliffs.** When a session first prepares its plan, configurations that run correctly but
+**Performance cliffs.** When a session first generates, configurations that run correctly but
 much slower than they could are logged once per process as warnings (stderr by default), each with a code and the fix:
 `GPUL-PERF-001` JIT compiler disabled, `002` CPU path without the Vector API, `003` native image on
-the CPU path, `004` batched prefill off on a GPU, `005` CUDA graphs off on CUDA, `006` FP32 key/value
-cache forced where FP16 runs, `007` native image on Metal. `-Djitllm.performanceWarnings=false`
+the CPU path, `004` batched prefill turned off on a GPU (only when turned off explicitly, not when the device default chose a single-token prefill), `005` CUDA graphs off on CUDA, `006` FP32 key/value
+cache forced (by property or `StorageOptions`) on a GPU, `007` native image on Metal. `-Djitllm.performanceWarnings=false`
 silences the warning; the JFR event below is still written. Warnings go through `System.Logger`, so they follow
 the application's logging configuration.
 
 **Flight Recorder events** (free unless a recording is on, e.g. `-XX:StartFlightRecording` or
 `jcmd <pid> JFR.start`): `jitllm.ModelLoad` (file, architecture, weights, GPU, context length, file
-size; duration = load), `jitllm.Generation` (prompt and generated tokens, prefill and decode time,
-decode tokens/s, finish reason; duration = the `generate` call) and `jitllm.PerformanceCliff`
+size; duration = the whole `LocalModels.load` call, memory preflight included), `jitllm.Generation`
+(prompt and generated tokens, prefill and decode time, decode tokens/s, finish reason; duration = the
+`generate` call). Both are committed when the call throws too, with a `failure` field and, for a
+generation, finish reason `ERROR` and `jitllm.PerformanceCliff`
 (code, problem, remedy). `jfr print --events jitllm.Generation recording.jfr` lists them.
