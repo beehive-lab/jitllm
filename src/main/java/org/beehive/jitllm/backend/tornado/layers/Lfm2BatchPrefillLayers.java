@@ -23,6 +23,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.stream.IntStream;
 import org.beehive.jitllm.backend.tornado.TensorCoreSupport;
+import org.beehive.jitllm.backend.tornado.kernels.FragmentExpertKernels;
 import org.beehive.jitllm.backend.tornado.kernels.GroupedExpertMmaKernels;
 import org.beehive.jitllm.backend.tornado.kernels.GroupedExpertSimdgroupKernels;
 import org.beehive.jitllm.backend.tornado.kernels.Lfm2BatchKernels;
@@ -109,6 +110,9 @@ public class Lfm2BatchPrefillLayers implements BatchPrefillTransformerLayerTaskG
      */
     private final boolean mmaExperts;
 
+    /** Whether the Q8_0 expert GEMMs run on matrix fragments ({@link FragmentExpertKernels}). */
+    private final boolean fragmentExperts;
+
     /**
      * Whether the router runs in tiles ({@link Lfm2BatchKernels#routerBatchTiled}): CUDA and Metal.
      */
@@ -123,6 +127,12 @@ public class Lfm2BatchPrefillLayers implements BatchPrefillTransformerLayerTaskG
      * runs them.
      */
     private final IntArray denseTiles;
+
+    /**
+     * The chunk as 64-row tiles of expert 0, for the attention and convolution projections on
+     * matrix fragments ({@link #fragmentDense}); null when they stay on the tiled GEMMs.
+     */
+    private final IntArray fragmentTiles;
 
     /**
      * Whether attention runs on tensor cores ({@link
@@ -164,6 +174,7 @@ public class Lfm2BatchPrefillLayers implements BatchPrefillTransformerLayerTaskG
                         && TensorCoreSupport.isTensorCoreCapableBackend()
                         && config.expertHiddenDim() % 256 == 0
                         && config.dim() % 256 == 0;
+        this.fragmentExperts = mmaExperts && PrefillFragments.enabled();
         this.tiledRouter =
                 Lfm2Layers.shuffle32()
                         && batchSize % Lfm2BatchKernels.ROUTER_TILE_ROWS == 0
@@ -195,6 +206,10 @@ public class Lfm2BatchPrefillLayers implements BatchPrefillTransformerLayerTaskG
                     TornadoWorkspaces.floats(Math.toIntExact(halves / 32));
         }
         this.denseTiles = mmaExperts && denseMmaShape() ? denseTiles(batchSize) : null;
+        this.fragmentTiles =
+                fragmentExperts && batchSize % Qwen35MoeBatchKernels.TILE_ROWS == 0
+                        ? denseTiles(batchSize)
+                        : null;
         this.flash =
                 flashAttention(cublas, state.usesFp16KeyValueCache(), config)
                         && batchSize % TensorCoreAttentionKernels.FLASH_ROWS == 0;
@@ -651,7 +666,9 @@ public class Lfm2BatchPrefillLayers implements BatchPrefillTransformerLayerTaskG
             TornadoTensor w,
             int n,
             int d) {
-        if (cublasForm(w)) {
+        if (fragmentDense(w, n, d)) {
+            fragmentProjection(layer, name, x, out, w, n, d, false);
+        } else if (cublasForm(w)) {
             cublasProjection(layer, name, x, out, w, n, d, false);
         } else if (!simdgroup && w.dataType() == DataType.Q8_0 && !projections.prepacked(w)) {
             layer.task(
@@ -679,11 +696,64 @@ public class Lfm2BatchPrefillLayers implements BatchPrefillTransformerLayerTaskG
             int n,
             int d,
             boolean residual) {
-        if (cublasForm(w)) {
+        if (fragmentDense(w, n, d)) {
+            fragmentProjection(layer, name, x, out, w, n, d, residual);
+        } else if (cublasForm(w)) {
             cublasProjection(layer, name, x, out, w, n, d, residual);
         } else {
             projections.projection(layer, name, x, out, w, n, d, residual);
         }
+    }
+
+    /**
+     * Whether projection {@code w}, {@code n} inputs (the model's width) to {@code d} outputs, runs
+     * on matrix fragments ({@link FragmentExpertKernels#groupedQ8} over {@link #fragmentTiles}): a
+     * Q8_0 weight in its GGUF layout and whole 128-output blocks.
+     */
+    private boolean fragmentDense(TornadoTensor w, int n, int d) {
+        return fragmentTiles != null
+                && !cublasForm(w)
+                && n == config.dim()
+                && mmaWeight(w)
+                && w.dataType() == DataType.Q8_0
+                && d % 128 == 0;
+    }
+
+    /**
+     * {@code out (+)= w . x} on matrix fragments: {@code x} to FP16 rows in {@code
+     * wrapMoeHalvesBatch}, then the grouped GEMM over the chunk's tiles of expert 0.
+     */
+    private void fragmentProjection(
+            TaskGraph layer,
+            String name,
+            FloatArray x,
+            FloatArray out,
+            TornadoTensor w,
+            int n,
+            int d,
+            boolean residual) {
+        var ws = state.workspace;
+        layer.task(
+                name + "_x16",
+                Lfm2BatchKernels::halvesWithBlockSums,
+                context,
+                x,
+                ws.wrapMoeHalvesBatch,
+                ws.wrapMoeBlockSums,
+                batchSize * n / 32);
+        layer.task(
+                name,
+                FragmentExpertKernels::groupedQ8,
+                context,
+                ws.wrapMoeHalvesBatch,
+                out,
+                w.asByteArray(),
+                fragmentTiles,
+                ws.wrapMoeSortedToken,
+                0,
+                n,
+                d,
+                residual ? 1 : 0);
     }
 
     /**
@@ -808,6 +878,22 @@ public class Lfm2BatchPrefillLayers implements BatchPrefillTransformerLayerTaskG
     private void denseGemm(
             TaskGraph layer, String name, TornadoTensor w, FloatArray out, int n, int d) {
         var ws = state.workspace;
+        if (fragmentQ8(w.dataType(), d)) {
+            layer.task(
+                    name,
+                    FragmentExpertKernels::groupedQ8,
+                    context,
+                    ws.wrapMoeHalvesBatch,
+                    out,
+                    w.asByteArray(),
+                    denseTiles,
+                    ws.wrapMoeSortedToken,
+                    0,
+                    n,
+                    d,
+                    0);
+            return;
+        }
         layer.task(
                 name,
                 switch (w.dataType()) {
@@ -1062,6 +1148,22 @@ public class Lfm2BatchPrefillLayers implements BatchPrefillTransformerLayerTaskG
             int n,
             int d) {
         var ws = state.workspace;
+        if (fragmentQ8(w.dataType(), d)) {
+            layer.task(
+                    name,
+                    FragmentExpertKernels::groupedQ8,
+                    context,
+                    ws.wrapMoeHalvesBatch,
+                    out,
+                    w.asByteArray(),
+                    ws.wrapMoeTiles,
+                    ws.wrapMoeSortedToken,
+                    gather,
+                    n,
+                    d,
+                    0);
+            return;
+        }
         if (mmaExperts) {
             layer.task(
                     name,
@@ -1235,6 +1337,10 @@ public class Lfm2BatchPrefillLayers implements BatchPrefillTransformerLayerTaskG
             scratch = java.util.Arrays.copyOf(scratch, scratch.length + 1);
             scratch[scratch.length - 1] = denseTiles;
         }
+        if (fragmentTiles != null) {
+            scratch = java.util.Arrays.copyOf(scratch, scratch.length + 1);
+            scratch[scratch.length - 1] = fragmentTiles;
+        }
         if (mmaExperts) {
             boolean shared = ws.wrapMoeHalvesBatch == ws.contiguousF16WeightsScratch;
             scratch = java.util.Arrays.copyOf(scratch, scratch.length + (shared ? 1 : 2));
@@ -1269,7 +1375,20 @@ public class Lfm2BatchPrefillLayers implements BatchPrefillTransformerLayerTaskG
                 && TransformerBatchPrefillSimdgroupKernels.halfTiles((d + 63) / 64, maxTiles * 64);
     }
 
+    /**
+     * Whether a grouped expert GEMM over a {@code type} tensor to {@code d} outputs runs on matrix
+     * fragments: Q8_0 and whole 128-output blocks.
+     */
+    private boolean fragmentQ8(DataType type, int d) {
+        return fragmentExperts && type == DataType.Q8_0 && d % 128 == 0;
+    }
+
     private WorkerGrid groupedWorker(DataType type, int d, int maxTiles) {
+        if (fragmentQ8(type, d)) {
+            int threads = FragmentExpertKernels.LOCAL;
+            return WorkerGridFactory.genericWorker(
+                    FragmentExpertKernels.workgroups(maxTiles, d) * threads, threads);
+        }
         if (mmaExperts) {
             int threads = GroupedExpertMmaKernels.THREADS;
             int workgroups = GroupedExpertMmaKernels.splitWorkgroups(maxTiles, d);
@@ -1526,7 +1645,15 @@ public class Lfm2BatchPrefillLayers implements BatchPrefillTransformerLayerTaskG
 
     /** The grid of projection {@code task}, none for a cuBLAS GEMM (its decode task has one). */
     private void projectionGrid(GridScheduler scheduler, String task, TornadoTensor w, int rows) {
-        if (!cublasForm(w)) {
+        if (fragmentDense(w, config.dim(), rows)) {
+            int threads = FragmentExpertKernels.LOCAL;
+            int tiles = batchSize / Qwen35MoeBatchKernels.TILE_ROWS;
+            scheduler.addWorkerGrid(
+                    task,
+                    WorkerGridFactory.genericWorker(
+                            FragmentExpertKernels.workgroups(tiles, rows) * threads, threads));
+            scheduler.addWorkerGrid(task + "_x16", halvesWorker(batchSize * config.dim() / 32));
+        } else if (!cublasForm(w)) {
             scheduler.addWorkerGrid(task, projections.worker(w, rows));
         }
     }
