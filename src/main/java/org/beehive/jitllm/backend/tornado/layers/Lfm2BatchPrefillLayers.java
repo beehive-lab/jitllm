@@ -135,6 +135,13 @@ public class Lfm2BatchPrefillLayers implements BatchPrefillTransformerLayerTaskG
     private final IntArray fragmentTiles;
 
     /**
+     * Attention on matrix fragments ({@link TensorCoreBatchAttention}) into FP16 rows in {@code
+     * wrapMoeHalvesBatch}, which the output projection reads as they are; null when attention stays
+     * on the JIT kernels.
+     */
+    private final TensorCoreBatchAttention fragmentAttention;
+
+    /**
      * Whether attention runs on tensor cores ({@link
      * TensorCoreAttentionKernels#flashAttentionHead64}): see {@link #flashAttention}. Null keys and
      * values otherwise.
@@ -209,6 +216,29 @@ public class Lfm2BatchPrefillLayers implements BatchPrefillTransformerLayerTaskG
         this.fragmentTiles =
                 fragmentExperts && batchSize % Qwen35MoeBatchKernels.TILE_ROWS == 0
                         ? denseTiles(batchSize)
+                        : null;
+        int headSize = config.headSize();
+        this.fragmentAttention =
+                fragmentTiles != null
+                                && state.usesFp16KeyValueCache()
+                                && (headSize == 64 || headSize == 96 || headSize == 128)
+                                && TensorCoreBatchAttention.applies(true, batchSize, headSize)
+                                && !"false"
+                                        .equalsIgnoreCase(
+                                                System.getProperty(
+                                                        "jitllm.prefill.fragmentAttention"))
+                        ? new TensorCoreBatchAttention(
+                                state,
+                                config.dim(),
+                                config.kvDim(),
+                                headSize,
+                                config.numberOfHeads(),
+                                config.kvMul(),
+                                batchSize,
+                                config.contextLength(),
+                                state.workspace.wrapQBatch,
+                                config.dim(),
+                                state.workspace.wrapMoeHalvesBatch)
                         : null;
         this.flash =
                 flashAttention(cublas, state.usesFp16KeyValueCache(), config)
@@ -465,6 +495,24 @@ public class Lfm2BatchPrefillLayers implements BatchPrefillTransformerLayerTaskG
                     kvLayer,
                     state.kvBlockCfg,
                     state.kvBlockStride);
+            TornadoTensor wo = require(weights.woLayered, layerIndex, "attn_output");
+            if (fragmentAttentionLayer(wo)) {
+                fragmentAttention.appendTasks(layer, context, kvLayer);
+                layer.task(
+                        "attn_output_proj",
+                        FragmentExpertKernels::groupedQ8,
+                        context,
+                        ws.wrapMoeHalvesBatch,
+                        ws.wrapXBatch,
+                        wo.asByteArray(),
+                        fragmentTiles,
+                        ws.wrapMoeSortedToken,
+                        0,
+                        dim,
+                        dim,
+                        1);
+                return;
+            }
             if (flashLayer(layerIndex)) {
                 flashAttentionTasks(layer, kvLayer);
                 cublasGemm(
@@ -594,6 +642,14 @@ public class Lfm2BatchPrefillLayers implements BatchPrefillTransformerLayerTaskG
         return simdgroup
                 && config.headSize() == 64
                 && BatchPrefillGemmPolicy.simdgroupAttention(config.headSize());
+    }
+
+    /**
+     * Whether an attention layer with output projection {@code wo} runs {@link #fragmentAttention}
+     * and its output projection on matrix fragments.
+     */
+    private boolean fragmentAttentionLayer(TornadoTensor wo) {
+        return fragmentAttention != null && fragmentDense(wo, config.dim(), config.dim());
     }
 
     /** Whether layer {@code layerIndex} runs {@link #flashAttentionTasks}. */
@@ -1341,6 +1397,12 @@ public class Lfm2BatchPrefillLayers implements BatchPrefillTransformerLayerTaskG
             scratch = java.util.Arrays.copyOf(scratch, scratch.length + 1);
             scratch[scratch.length - 1] = fragmentTiles;
         }
+        if (fragmentAttention != null) {
+            Object[] attention = fragmentAttention.buffers();
+            int at = scratch.length;
+            scratch = java.util.Arrays.copyOf(scratch, at + attention.length);
+            System.arraycopy(attention, 0, scratch, at, attention.length);
+        }
         if (mmaExperts) {
             boolean shared = ws.wrapMoeHalvesBatch == ws.contiguousF16WeightsScratch;
             scratch = java.util.Arrays.copyOf(scratch, scratch.length + (shared ? 1 : 2));
@@ -1518,7 +1580,9 @@ public class Lfm2BatchPrefillLayers implements BatchPrefillTransformerLayerTaskG
                 scheduler.addWorkerGrid(prefix + "attn_qk_norm", qkNorm);
                 scheduler.addWorkerGrid(prefix + "attn_rope", rope);
                 scheduler.addWorkerGrid(prefix + "attn_kv_append", kvAppend);
-                if (flashLayer(layer)) {
+                if (fragmentAttentionLayer(weights.woLayered[layer])) {
+                    fragmentAttention.addGrids(scheduler, GraphNames.batchPrefillLayer(layer));
+                } else if (flashLayer(layer)) {
                     scheduler.addWorkerGrid(prefix + "attn_q16", flashQueries);
                     scheduler.addWorkerGrid(prefix + "attn_gather", flashGather);
                     scheduler.addWorkerGrid(prefix + "attention", flashGrid);
