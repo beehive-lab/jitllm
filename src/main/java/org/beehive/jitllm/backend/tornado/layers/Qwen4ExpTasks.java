@@ -81,7 +81,7 @@ final class Qwen4ExpTasks {
                 if (warp) {
                     graph.task(
                             name,
-                            Gemma4Kernels::matrixVectorQ8_0Warp,
+                            Qwen4ExpKernels::matVecQ8_0WarpQuarter,
                             context,
                             x,
                             out,

@@ -2293,7 +2293,7 @@ public class Qwen35FFNLayers
                 scheduler.addWorkerGrid(prefix + "ffn_frame_quantize", frameQuantize);
             }
             if (feedForward != null) {
-                feedForward.addWorkerGrids(scheduler, prefix);
+                feedForward.addWorkerGrids(scheduler, prefix, layer);
             } else {
                 scheduler.addWorkerGrid(
                         prefix + "ffn_gate_up",

@@ -18,6 +18,7 @@
 package org.beehive.jitllm.backend.tornado.layers.type.q8_0;
 
 import org.beehive.jitllm.backend.tornado.kernels.Gemma4Kernels;
+import org.beehive.jitllm.backend.tornado.kernels.Qwen4ExpKernels;
 import org.beehive.jitllm.backend.tornado.kernels.TransformerComputeKernels;
 import org.beehive.jitllm.backend.tornado.kernels.TransformerComputeKernelsLayered;
 import org.beehive.jitllm.backend.tornado.kernels.TransformerComputeKernelsQ4_0;
@@ -224,6 +225,15 @@ public class LogitsQ8_0Layer extends AbstractLogitsTaskGraph {
         return false;
     }
 
+    /**
+     * Whether a Q8_0 output projection read in floating point runs one warp per row with four lanes
+     * to a block ({@code Qwen4ExpKernels.matVecQ8_0WarpQuarter}), eight blocks a warp step.
+     * Example: Qwen4's 248320-row output on CUDA.
+     */
+    protected boolean quarterQ8_0Vocabulary() {
+        return false;
+    }
+
     /** Whether {@link #addVocabularyProjection} took a warp kernel; read by the grid. */
     private boolean warpVocabularyTaken;
 
@@ -292,7 +302,18 @@ public class LogitsQ8_0Layer extends AbstractLogitsTaskGraph {
         }
         switch (w.dataType()) {
             case Q8_0 -> {
-                if (warpQ8_0Vocabulary()) {
+                if (quarterQ8_0Vocabulary()) {
+                    warpVocabularyTaken = true;
+                    logits.task(
+                            "vocab_proj",
+                            Qwen4ExpKernels::matVecQ8_0WarpQuarter,
+                            context,
+                            state.workspace.wrapX,
+                            state.workspace.wrapLogits,
+                            w.asByteArray(),
+                            config.dim(),
+                            config.vocabularySize());
+                } else if (warpQ8_0Vocabulary()) {
                     warpVocabularyTaken = true;
                     logits.task(
                             "vocab_proj",

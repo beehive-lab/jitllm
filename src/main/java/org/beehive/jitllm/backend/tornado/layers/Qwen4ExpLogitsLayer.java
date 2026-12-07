@@ -55,6 +55,20 @@ public class Qwen4ExpLogitsLayer extends PackedQ8_0LogitsLayer {
     /** The head's hyper-connection weights, whose types pick its projections' grids. */
     private Qwen4ExpTornadoWeights.HyperConnection head;
 
+    /**
+     * A Q8_0 output projection runs {@code Qwen4ExpKernels.matVecQ8_0WarpQuarter} on the FP32
+     * activation, not the packed kernel's workgroup per row: 248320 rows of eight warp steps each.
+     */
+    @Override
+    protected boolean familyProjectsQ8_0Packed() {
+        return false;
+    }
+
+    @Override
+    protected boolean quarterQ8_0Vocabulary() {
+        return true;
+    }
+
     private boolean deviceSample() {
         return state.executionPolicy().samplingResidency()
                 == ExecutionPolicy.SamplingResidency.DEVICE;

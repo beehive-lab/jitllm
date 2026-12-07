@@ -21,6 +21,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.function.UnaryOperator;
 import org.beehive.jitllm.backend.tornado.kernels.Qwen4ExpKernels;
+import org.beehive.jitllm.runtime.tensor.DataType;
 import org.beehive.jitllm.backend.tornado.tensor.TornadoTensor;
 import org.beehive.jitllm.backend.tornado.workspace.TornadoWorkspace;
 import org.beehive.jitllm.inference.weights.tornado.Qwen4ExpTornadoWeights;
@@ -276,15 +277,32 @@ public final class Qwen4ExpFrame implements Qwen35LayerFrame {
         HyperConnection w = feedForward ? weights.hcFfn[layerIndex] : weights.hcAttn[layerIndex];
         String p = feedForward ? "ffn_hc_" : "attn_hc_";
         groupedNorm(layer, tn.apply(p + "norm"), context, residual, w.norm(), normed);
-        project(
-                layer,
-                tn.apply(p + "down"),
-                context,
-                w.down(),
-                normed,
-                low,
-                hcDim(),
-                hp.hcLowRank());
+        boolean pair = pairedDownInject(w);
+        if (pair) {
+            layer.task(
+                    tn.apply(p + "down_inject"),
+                    Qwen4ExpKernels::matVecQ8_0Pair,
+                    context,
+                    normed,
+                    low,
+                    w.down().asByteArray(),
+                    hp.hcLowRank(),
+                    inject,
+                    w.inject().asByteArray(),
+                    hc(),
+                    hcDim(),
+                    Qwen4ExpTasks.LOCAL);
+        } else {
+            project(
+                    layer,
+                    tn.apply(p + "down"),
+                    context,
+                    w.down(),
+                    normed,
+                    low,
+                    hcDim(),
+                    hp.hcLowRank());
+        }
         layer.task(
                 tn.apply(p + "act"),
                 Qwen4ExpKernels::lowActivate,
@@ -305,7 +323,30 @@ public final class Qwen4ExpFrame implements Qwen35LayerFrame {
                 dim,
                 hc(),
                 info);
-        project(layer, tn.apply(p + "inject"), context, w.inject(), normed, inject, hcDim(), hc());
+        if (!pair) {
+            project(
+                    layer,
+                    tn.apply(p + "inject"),
+                    context,
+                    w.inject(),
+                    normed,
+                    inject,
+                    hcDim(),
+                    hc());
+        }
+    }
+
+    /**
+     * Whether a single-token frame computes the down and inject projections in one dispatch
+     * ({@code Qwen4ExpKernels.matVecQ8_0Pair}): both read the normed residual, and the inject's
+     * {@code hc} rows alone leave the device nearly empty. Q8_0 rows longer than a warp's.
+     */
+    private boolean pairedDownInject(HyperConnection w) {
+        return !batch
+                && projector == null
+                && w.down().dataType() == DataType.Q8_0
+                && w.inject().dataType() == DataType.Q8_0
+                && hcDim() > Qwen4ExpTasks.WARP_ROW_MAX;
     }
 
     private void appendPle(TaskGraph layer, KernelContext context, UnaryOperator<String> tn) {
@@ -455,11 +496,16 @@ public final class Qwen4ExpFrame implements Qwen35LayerFrame {
             scheduler.addWorkerGrid(
                     prefix + p + "norm",
                     Qwen4ExpTasks.normGroups(rows * hc, Qwen4ExpTasks.normLocal(batch)));
-            projectionGrid(scheduler, prefix + p + "down", w.down(), hcDim(), lowRank);
+            if (pairedDownInject(w)) {
+                scheduler.addWorkerGrid(
+                        prefix + p + "down_inject", Qwen4ExpTasks.groups(lowRank + hc));
+            } else {
+                projectionGrid(scheduler, prefix + p + "down", w.down(), hcDim(), lowRank);
+                projectionGrid(scheduler, prefix + p + "inject", w.inject(), hcDim(), hc);
+            }
             scheduler.addWorkerGrid(prefix + p + "act", Qwen4ExpTasks.elementwise(rows * lowRank));
             projectionGrid(scheduler, prefix + p + "up", w.up(), lowRank, hcDim());
             scheduler.addWorkerGrid(prefix + p + "collapse", Qwen4ExpTasks.elementwise(rows * dim));
-            projectionGrid(scheduler, prefix + p + "inject", w.inject(), hcDim(), hc);
             scheduler.addWorkerGrid(
                     prefix + p + "combine", Qwen4ExpTasks.elementwise(rows * hcDim()));
         }
