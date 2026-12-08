@@ -39,7 +39,7 @@ Serve it behind an **OpenAI-compatible API**, embed it in **LangChain4j** or **Q
 
 - 🚀 **High performance.** Prompt processing on par with llama.cpp, from 1B models on a laptop GPU to 70B models split across several: tensor-core and SIMD-group kernels, CUDA graphs, and weights kept in their quantized form on the device.
 - 🟦 **Pure Java, all the way down.** Transformer kernels are written in Java and accelerated by TornadoVM — no CUDA C, no hand-written JNI. Debug and build with the toolchain you already have.
-- 🌍 **Write once, run on any GPU.** NVIDIA (CUDA), Intel & AMD (OpenCL), Apple Silicon (Metal). Backend is auto-detected from your TornadoVM SDK — switch with a flag, not a rebuild.
+- 🌍 **Write once, run on any GPU.** NVIDIA (CUDA), Intel & AMD (OpenCL), Apple Silicon (Metal). Backend is auto-detected (Metal on macOS, CUDA where NVIDIA's driver and CUDA toolkit are installed, otherwise OpenCL) — switch with a flag, not a rebuild.
 - 🔌 **Drop-in for the Java AI stack.** Official [LangChain4j](https://docs.langchain4j.dev/integrations/language-models/jitllm) model provider and [Quarkus LangChain4j](https://docs.quarkiverse.io/quarkus-langchain4j/dev/jitllm-chat-model.html) inference engine.
 - ⚡ **Built to serve.** OpenAI-compatible HTTP server (`jitllm serve`) with streaming, batched prefill on tensor cores (CUDA) and SIMD-group matrices (Metal), CUDA graphs, and models split across several GPUs.
 - 🧩 **Vendor libraries where they pay off.** cuBLAS and cuDNN on NVIDIA and MLX on Apple silicon run as TornadoVM library tasks inside the same execution plan, and NCCL moves data between GPUs; without them jitllm uses its own kernels.
@@ -96,17 +96,19 @@ java --enable-native-access=ALL-UNNAMED --add-modules jdk.incubator.vector -cp "
 On JDK 21 use the `-jdk21` versions and add `--enable-preview`. Add `tornado-cublas` and
 `tornado-cudnn` (NVIDIA) or `tornado-mlx` (Apple silicon) for the native-library prefill.
 
-### 3. TornadoVM SDK
+### 3. Source build
 
-The SDK adds the `tornado` tools and is what the `jitllm` launcher and a source build use.
+The `jitllm` launcher, from a clone. `./mvnw package` fetches TornadoVM from Maven Central too; no
+TornadoVM SDK and no `TORNADOVM_HOME`. Needs JDK 21 or newer.
 
 ```bash
-sdk install tornadovm               # SDKMAN!; or download from tornadovm.org
-tornado --devices                   # your GPU should be listed
-export TORNADOVM_HOME=~/.sdkman/candidates/tornadovm/current
+git clone https://github.com/beehive-lab/jitllm.git && cd jitllm
+./mvnw clean package -DskipTests
+./jitllm run --gpu -m model.gguf --prompt "Explain GPU acceleration in one sentence."
 ```
 
-Then run `jitllm` from a [source build](#building-from-source).
+[Building from source](#building-from-source) has the details, and when a TornadoVM SDK is still the
+way to go.
 
 ## Architecture
 
@@ -179,10 +181,12 @@ Per-backend support and multi-GPU splits: [models-and-backends.md](docs/architec
 ./jitllm bench -m model.gguf --gpu --pp 512 --tg 128            # llama-bench-style pp/tg table
 ```
 
-The backend (CUDA, OpenCL, HIP or Metal) comes from the SDK in `TORNADOVM_HOME`; `--cuda`, `--opencl`,
-`--hip` or `--metal` picks one from an SDK built with several. On HIP (AMD GPUs) TornadoVM compiles
-kernels with hipRTC, so `ROCM_PATH` must name a ROCm 7 install, and the KV cache is FP32
-(`--fp32-kv-cache`), as on OpenCL on a non-NVIDIA GPU. `-v` prints the run configuration, memory plan and
+The backend is picked for the machine: Metal on macOS, CUDA where NVIDIA's driver library (`libcuda`) and
+the CUDA toolkit's NVRTC (which compiles TornadoVM's CUDA kernels) are installed, otherwise OpenCL; `-v`
+says which and why. `--cuda`, `--opencl` or `--metal` picks one explicitly. HIP (AMD GPUs) needs a
+TornadoVM SDK built with it (`--hip --tornadovm-sdk`, see [Building from source](#building-from-source)):
+TornadoVM compiles its kernels with hipRTC, so `ROCM_PATH` must name a ROCm 7 install, and the KV cache
+is FP32 (`--fp32-kv-cache`), as on OpenCL on a non-NVIDIA GPU. `-v` prints the run configuration, memory plan and
 startup timings. `./jitllm COMMAND --help` lists every option.
 
 <p align="center"><img src="docs/inter-output.gif" alt="jitllm chat on an RTX 5090, with nvtop showing GPU use" width="800"></p>
@@ -238,7 +242,9 @@ try (LocalModel model = LocalModels.load(path, ModelOptions.defaults())) {
 ```
 
 TornadoVM is not bundled. Either add `tornado-runtime` and a `tornado-drivers-*` jar from Maven Central
-([Quickstart](#2-maven-central-only)), or start the JVM with `@$TORNADOVM_HOME/tornado-argfile --add-modules jdk.incubator.vector`.
+([Quickstart](#2-maven-central-only)), or start the JVM with a TornadoVM argument file and
+`--add-modules jdk.incubator.vector`: `@target/tornadovm/metal.argfile` (or `cuda`, `opencl`) from a
+[source build](#building-from-source), or an SDK's `@$TORNADOVM_HOME/tornado-argfile`.
 The API, options, conversations and tool calls are in [api.md](docs/architecture/api.md).
 
 ### LangChain4j and Quarkus
@@ -273,16 +279,21 @@ Supported families, `--split-transport nccl|host` and how the pipeline works:
 
 ## Building from source
 
-Needs JDK 21 or 22+ and a TornadoVM SDK (8.1+) of the same JDK line in `TORNADOVM_HOME`.
+Needs JDK 21 or 22+ and your GPU's driver; TornadoVM comes from Maven Central, on the JDK line of the JDK
+running Maven.
 
 ```bash
 git clone https://github.com/beehive-lab/jitllm.git && cd jitllm
-export TORNADOVM_HOME=~/.sdkman/candidates/tornadovm/current
 ./mvnw clean package -DskipTests
 ./jitllm run --gpu -m model.gguf --prompt "Hello"
 ```
 
-IDE setup, building against TornadoVM `develop`, GraalVM native image and releases:
+The build stages TornadoVM in `target/tornadovm`, with a JVM argument file per backend, and the
+launchers run it from there. To build and run against a TornadoVM SDK instead (a TornadoVM `develop`
+build, or HIP, which has no driver on Maven Central), point `TORNADOVM_HOME` at it and build with
+`./mvnw clean package -Dtornadovm.sdk`; the launchers then use the SDK (or pass `--tornadovm-sdk`).
+
+IDEs, building against TornadoVM `develop`, GraalVM native image and releases:
 [development.md](docs/architecture/development.md) and [native-image.md](docs/native-image.md).
 
 ## Documentation

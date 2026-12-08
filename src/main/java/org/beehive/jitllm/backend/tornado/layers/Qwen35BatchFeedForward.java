@@ -46,4 +46,12 @@ public interface Qwen35BatchFeedForward {
 
     /** Grids of one layer's feed-forward tasks, whose qualified names start with {@code prefix}. */
     void addWorkerGrids(GridScheduler scheduler, String prefix);
+
+    /**
+     * What the family puts around each block in place of the {@code qwen35} norms and residual
+     * adds, or {@code null} for those.
+     */
+    default Qwen35LayerFrame frame() {
+        return null;
+    }
 }

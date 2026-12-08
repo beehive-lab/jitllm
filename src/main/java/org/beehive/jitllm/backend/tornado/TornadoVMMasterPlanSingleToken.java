@@ -137,6 +137,25 @@ public class TornadoVMMasterPlanSingleToken implements TornadoVMMasterPlan {
                 roles);
     }
 
+    /** Graphs whose task graph already holds this plan's grid scheduler, by graph index. */
+    private final java.util.BitSet gridBound = new java.util.BitSet();
+
+    /**
+     * Graph {@code graphIndex} selected, with this plan's grid scheduler. The scheduler is bound to
+     * a task graph on its first selection only: the task graph keeps it, and {@code withGraph}
+     * re-applies the plan's own, this one, the only scheduler this plan sets. Binding it again on
+     * every execution re-checks every grid name against the graph's tasks, a quarter of a
+     * millisecond a token across the decode graphs.
+     */
+    private TornadoExecutionPlan boundGraph(int graphIndex) {
+        TornadoExecutionPlan plan = executionPlan.withGraph(graphIndex);
+        if (gridBound.get(graphIndex)) {
+            return plan;
+        }
+        gridBound.set(graphIndex);
+        return plan.withGridScheduler(tornadoVMForwardPlan.getGridScheduler());
+    }
+
     @Override
     public TornadoExecutionPlan createExecutionPlan() {
         DataType weightType = model.weights().dataType();
@@ -149,10 +168,7 @@ public class TornadoVMMasterPlanSingleToken implements TornadoVMMasterPlan {
     // @formatter:off
     @Override
     public FloatArray tornadoVMForwardDecode(int position) {
-        var preGraph =
-                executionPlan
-                        .withGraph(taskGraphLayout.activationIdx())
-                        .withGridScheduler(tornadoVMForwardPlan.getGridScheduler());
+        var preGraph = boundGraph(taskGraphLayout.activationIdx());
         if (CUDA_GRAPHS) {
             preGraph.withCUDAGraph();
         }
@@ -164,18 +180,11 @@ public class TornadoVMMasterPlanSingleToken implements TornadoVMMasterPlan {
 
         // By graph, not by layer: a family may hold several layers in one graph.
         for (int layer = 0; layer < taskGraphLayout.N(); layer++) {
-            metrics.report(
-                    executionPlan
-                            .withGraph(taskGraphLayout.layerIdx(layer))
-                            .withGridScheduler(tornadoVMForwardPlan.getGridScheduler())
-                            .execute());
+            metrics.report(boundGraph(taskGraphLayout.layerIdx(layer)).execute());
         }
         state.workspace.tempLogits.clear();
         // Not wrapLogits: the logits graph uploads it once and overwrites all of it every token.
-        var logitsGraph =
-                executionPlan
-                        .withGraph(taskGraphLayout.logitsIdx())
-                        .withGridScheduler(tornadoVMForwardPlan.getGridScheduler());
+        var logitsGraph = boundGraph(taskGraphLayout.logitsIdx());
         if (CUDA_GRAPHS) {
             logitsGraph.withCUDAGraph();
         }
@@ -197,26 +206,14 @@ public class TornadoVMMasterPlanSingleToken implements TornadoVMMasterPlan {
         state.workspace.wrapX.clear();
         state.resetPositionHolder();
 
-        metrics.report(
-                executionPlan
-                        .withGraph(taskGraphLayout.activationIdx())
-                        .withGridScheduler(tornadoVMForwardPlan.getGridScheduler())
-                        .execute());
+        metrics.report(boundGraph(taskGraphLayout.activationIdx()).execute());
 
         // By graph, not by layer: a family may hold several layers in one graph.
         for (int layer = 0; layer < taskGraphLayout.N(); layer++) {
-            metrics.report(
-                    executionPlan
-                            .withGraph(taskGraphLayout.layerIdx(layer))
-                            .withGridScheduler(tornadoVMForwardPlan.getGridScheduler())
-                            .execute());
+            metrics.report(boundGraph(taskGraphLayout.layerIdx(layer)).execute());
         }
 
-        metrics.report(
-                executionPlan
-                        .withGraph(taskGraphLayout.logitsIdx())
-                        .withGridScheduler(tornadoVMForwardPlan.getGridScheduler())
-                        .execute());
+        metrics.report(boundGraph(taskGraphLayout.logitsIdx()).execute());
     }
 
     // @formatter:on

@@ -48,6 +48,7 @@ public class DataTypeTest {
                         DataType.Q5_K,
                         DataType.Q6_K,
                         DataType.IQ4_XS,
+                        DataType.IQ4_NL,
                         DataType.MXFP4),
                 EnumSet.allOf(DataType.class));
     }

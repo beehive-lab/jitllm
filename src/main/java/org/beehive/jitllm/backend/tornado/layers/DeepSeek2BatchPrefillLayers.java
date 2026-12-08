@@ -634,7 +634,9 @@ public class DeepSeek2BatchPrefillLayers implements BatchPrefillTransformerLayer
                 ws.wrapMoeLogitsBatch,
                 ws.batchStartPosHolder,
                 dim,
-                experts);
+                experts,
+                1,
+                0);
         WorkerGrid router =
                 new WorkerGrid2D(
                         batch / Qwen35MoeBatchKernels.ROUTER_TILE * 256,

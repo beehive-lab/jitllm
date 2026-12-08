@@ -22,7 +22,7 @@ Java paths below are relative to `src/main/java/org/beehive/jitllm/`. Locate rel
 | Native dispatch/fallback | `backend/tornado/NativeLibrarySupport.java`, `backend/tornado/ops/nativelib/{nvidia,apple}` |
 | Multi-GPU stage/stream handoff | `backend/tornado/pipeline/PipelineTransport.java` and selected transport |
 
-Discover TornadoVM source checkout separately from `TORNADOVM_HOME` (installed SDK). Follow the selected compiler/runtime/library-provider symbols, not every backend. Record dependency builds/diffs with the experiment.
+Discover the TornadoVM source checkout separately from the TornadoVM that ran: the jars a default build stages from Maven Central (`target/tornadovm/tornadovm.properties` names the version; `./jitllm -v` says which one ran), or the SDK at `TORNADOVM_HOME` for a `-Dtornadovm.sdk` build. Follow the selected compiler/runtime/library-provider symbols, not every backend. Record dependency builds/diffs with the experiment.
 
 ## Capture and reconcile
 

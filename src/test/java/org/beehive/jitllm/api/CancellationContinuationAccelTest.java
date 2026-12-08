@@ -27,6 +27,7 @@ import java.util.ArrayList;
 import java.util.List;
 import org.beehive.jitllm.golden.GoldenFixture;
 import org.beehive.jitllm.golden.GoldenFixture.Fixture;
+import org.beehive.jitllm.golden.TupleInfo;
 import org.beehive.jitllm.runtime.policy.ExecutionPolicy;
 import org.beehive.jitllm.runtime.policy.ExecutionPolicy.PhaseStrategy;
 import org.beehive.jitllm.runtime.policy.StorageOptions;
@@ -65,7 +66,9 @@ public class CancellationContinuationAccelTest {
         Path path = GoldenFixture.locate(fixture);
         assumeTrue("environment absent: " + GoldenFixture.absentMessage(fixture), path != null);
         if (gpu) {
-            assumeTrue("GPU cases need TORNADOVM_HOME", System.getenv("TORNADOVM_HOME") != null);
+            assumeTrue(
+                    "GPU cases need TornadoVM on the module path (-Paccel-tests)",
+                    TupleInfo.tornadoVmStarted());
         }
         String previous = System.getProperty("use.tornadovm");
         System.setProperty("use.tornadovm", Boolean.toString(gpu));

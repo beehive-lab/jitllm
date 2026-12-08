@@ -242,6 +242,21 @@ public final class TransformerComputeKernelsQ5_K {
         return (sc << 8) | m;
     }
 
+    /**
+     * {@link #scaleAndMin} of sub-block {@code subBlock} from the twelve scale bytes held as three
+     * little-endian words: byte {@code i} is byte {@code i & 3} of word {@code i >> 2}.
+     */
+    private static int scaleAndMinFromWords(int s0, int s1, int s2, int subBlock) {
+        int shift = (subBlock & 3) << 3;
+        int low = subBlock < 4 ? 1 : 0;
+        int a = ((low == 1 ? s0 : s1) >>> shift) & 0xFF;
+        int b = ((low == 1 ? s1 : s2) >>> shift) & 0xFF;
+        int c = (s0 >>> shift) & 0xFF;
+        int sc = low * (a & 63) + (1 - low) * ((b & 0xF) | ((c >> 6) << 4));
+        int m = low * (b & 63) + (1 - low) * (((b >> 4) & 0xF) | ((a >> 6) << 4));
+        return (sc << 8) | m;
+    }
+
     /** One row's dot product against {@code x}, reduced across a 32-lane subgroup. */
     private static float rowDotSimd32(
             KernelContext context, FloatArray x, ByteArray w, int n, int rowId) {
@@ -328,14 +343,21 @@ public final class TransformerComputeKernelsQ5_K {
      *
      * <p>The fifth bits are brought down by shifts decided by the run index, constant amounts, as
      * {@link #decode} brings its own down: a variable shift of a loaded value is what TornadoVM's
-     * CUDA backend cannot lower.
+     * CUDA backend cannot lower. The weight bytes and the twelve scale bytes are read as whole
+     * words, not byte by byte: the matrix-vector kernels are bound by the number of load
+     * instructions, not by bytes.
      */
     private static float dot8(
             ByteArray w, int blockByteOffset, int pairIndex, int posInRun, FloatArray x, int xAt) {
         float d = w.getHalfFloat(blockByteOffset).getFloat32();
         float dmin = w.getHalfFloat(blockByteOffset + 2).getFloat32();
-        int lowPacked = scaleAndMin(w, blockByteOffset + SCALES_OFFSET, pairIndex * 2);
-        int highPacked = scaleAndMin(w, blockByteOffset + SCALES_OFFSET, pairIndex * 2 + 1);
+        // The twelve scale bytes as three words, byte i of word i / 4: sub-blocks 2 * pairIndex
+        // and 2 * pairIndex + 1 decoded from them as scaleAndMin decodes them from the bytes.
+        int s0 = w.getInt(blockByteOffset + SCALES_OFFSET);
+        int s1 = w.getInt(blockByteOffset + SCALES_OFFSET + 4);
+        int s2 = w.getInt(blockByteOffset + SCALES_OFFSET + 8);
+        int lowPacked = scaleAndMinFromWords(s0, s1, s2, pairIndex * 2);
+        int highPacked = scaleAndMinFromWords(s0, s1, s2, pairIndex * 2 + 1);
         float lowScale = d * (lowPacked >> 8);
         float lowMinimum = dmin * (lowPacked & 0xFF);
         float highScale = d * (highPacked >> 8);
@@ -345,14 +367,10 @@ public final class TransformerComputeKernelsQ5_K {
         int qhAt = blockByteOffset + QH_OFFSET + posInRun;
         float sum = 0.0f;
         for (int g = 0; g < 8; g += 4) {
-            // Four bytes at a time, as words of two two-byte loads: the block is 176 bytes and
-            // both offsets add multiples of eight, so every address is even.
-            int qsWord =
-                    (w.getHalfFloat(qsAt + g).getHalfFloatValue() & 0xFFFF)
-                            | ((w.getHalfFloat(qsAt + g + 2).getHalfFloatValue() & 0xFFFF) << 16);
-            int qhWord =
-                    (w.getHalfFloat(qhAt + g).getHalfFloatValue() & 0xFFFF)
-                            | ((w.getHalfFloat(qhAt + g + 2).getHalfFloatValue() & 0xFFFF) << 16);
+            // Four bytes at a time, as one word: the block is 176 bytes and both offsets add
+            // multiples of four.
+            int qsWord = w.getInt(qsAt + g);
+            int qhWord = w.getInt(qhAt + g);
             if (pairIndex >= 2) {
                 qhWord = qhWord >>> 4;
             }
@@ -361,13 +379,17 @@ public final class TransformerComputeKernelsQ5_K {
             }
             int low = (qsWord & 0x0F0F0F0F) | ((qhWord & 0x01010101) << 4);
             int high = ((qsWord >>> 4) & 0x0F0F0F0F) | (((qhWord >>> 1) & 0x01010101) << 4);
-            for (int b = 0; b < 4; b++) {
-                int shift = 8 * b;
-                sum += (lowScale * ((low >>> shift) & 0xFF) - lowMinimum) * x.get(xAt + g + b);
-                sum +=
-                        (highScale * ((high >>> shift) & 0xFF) - highMinimum)
-                                * x.get(xAt + 32 + g + b);
-            }
+            // Four activations a load: xAt + g is a multiple of four.
+            Float4 lo = x.getFloat4(xAt + g);
+            Float4 hi = x.getFloat4(xAt + 32 + g);
+            sum += (lowScale * (low & 0xFF) - lowMinimum) * lo.getX();
+            sum += (highScale * (high & 0xFF) - highMinimum) * hi.getX();
+            sum += (lowScale * ((low >>> 8) & 0xFF) - lowMinimum) * lo.getY();
+            sum += (highScale * ((high >>> 8) & 0xFF) - highMinimum) * hi.getY();
+            sum += (lowScale * ((low >>> 16) & 0xFF) - lowMinimum) * lo.getZ();
+            sum += (highScale * ((high >>> 16) & 0xFF) - highMinimum) * hi.getZ();
+            sum += (lowScale * ((low >>> 24) & 0xFF) - lowMinimum) * lo.getW();
+            sum += (highScale * ((high >>> 24) & 0xFF) - highMinimum) * hi.getW();
         }
         return sum;
     }
@@ -436,6 +458,52 @@ public final class TransformerComputeKernelsQ5_K {
         }
         float sum = rowDotShared(context, localWorkGroupSize, x, w, n, rowId);
         if (context.localIdx == 0) {
+            output.set(rowId, sum);
+        }
+    }
+
+    // @formatter:off
+    /**
+     * {@code output[row] = w[row]·x}, one warp per row and {@code
+     * Gemma4Kernels.WARP_ROWS_PER_GROUP} rows per workgroup. Lane {@code l} takes the 16-weight
+     * units {@code l, l + 32, ...} of its row — eight positions of one 32-byte nibble run, both its
+     * sub-blocks — through {@link #dot8}, so neighbouring lanes read neighbouring bytes of a block;
+     * a shuffle tree sums the lanes. The generic kernel gives every row a workgroup and a
+     * shared-memory tree. Same products; the sum is reassociated across lanes. Example:
+     * Qwen4-35B-A3B's delta-net qkv and gate projections, 8192 and 4096 rows over {@code n = 2048}:
+     * four units a lane. Worker: {@code ceil(d / 8) * 256} lanes, local 256.
+     */
+    // @formatter:on
+    public static void matrixVectorQ5_KWarp(
+            KernelContext context, FloatArray x, FloatArray output, ByteArray w, int n, int d) {
+        int warp = context.localIdx >> 5;
+        int lane = context.localIdx & 31;
+        int rowId = context.groupIdx * Gemma4Kernels.WARP_ROWS_PER_GROUP + warp;
+        if (rowId >= d) {
+            return;
+        }
+        int blocks = n / QK_K;
+        int rowByteOffset = rowId * blocks * BLOCK_BYTES;
+        float sum = 0.0f;
+        for (int unit = lane; unit < blocks * 16; unit += 32) {
+            int block = unit >> 4;
+            int pair = (unit >> 2) & 3;
+            int pos = (unit & 3) * 8;
+            sum +=
+                    dot8(
+                            w,
+                            rowByteOffset + block * BLOCK_BYTES,
+                            pair,
+                            pos,
+                            x,
+                            block * QK_K + pair * 64 + pos);
+        }
+        sum += context.simdShuffleDown(sum, 16);
+        sum += context.simdShuffleDown(sum, 8);
+        sum += context.simdShuffleDown(sum, 4);
+        sum += context.simdShuffleDown(sum, 2);
+        sum += context.simdShuffleDown(sum, 1);
+        if (lane == 0) {
             output.set(rowId, sum);
         }
     }

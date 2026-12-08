@@ -74,6 +74,7 @@ public final class LongIndexedTensor {
                                     << 16);
             case Q8_0 -> q8_0ValueAt(elementIndex);
             case Q5_K -> q5_KValueAt(elementIndex);
+            case IQ4_NL -> iq4_NLValueAt(elementIndex);
             default ->
                     throw new UnsupportedOperationException(
                             "LongIndexedTensor does not read "
@@ -81,6 +82,29 @@ public final class LongIndexedTensor {
                                     + "; it is only used for embedding"
                                     + " tables, which are never stored in the format-decoded types");
         };
+    }
+
+    /** ggml's {@code kvalues_iq4nl}. */
+    private static final byte[] IQ4_NL_VALUES = {
+        -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
+    };
+
+    /**
+     * IQ4_NL: blocks of 32 values -- an FP16 scale, then 16 bytes holding values 0..15 in the low
+     * nibbles and 16..31 in the high ones, each an index into ggml's non-linear table.
+     *
+     * <p>The arithmetic is {@code IQ4_NLFloatTensor}'s, widened to long indexing. Qwen4's {@code
+     * per_layer_token_embd} is 20 billion elements stored this way.
+     */
+    private float iq4_NLValueAt(long elementIndex) {
+        final int block = 32;
+        final int blockBytes = 18; // 2 d + 16 qs
+        long blockOffset = (elementIndex / block) * blockBytes;
+        int within = (int) (elementIndex % block);
+        float d = Float.float16ToFloat(data.get(ValueLayout.JAVA_SHORT_UNALIGNED, blockOffset));
+        int half = within / 16;
+        int packed = data.get(ValueLayout.JAVA_BYTE, blockOffset + 2 + within - half * 16) & 0xFF;
+        return d * IQ4_NL_VALUES[(packed >>> (half * 4)) & 0xF];
     }
 
     /**
