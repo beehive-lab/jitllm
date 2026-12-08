@@ -312,15 +312,6 @@ public final class FragmentExpertKernels {
         }
     }
 
-    /** The four bytes of {@code w} (read as ints) from byte {@code b}, the first lowest. */
-    private static int bytes4(IntArray w, int b, int last) {
-        int i = b >> 2;
-        int shift = (b & 3) << 3;
-        int lo = w.get(i);
-        int hi = w.get(TornadoMath.min(i + 1, last));
-        return shift == 0 ? lo : (lo >>> shift) | (hi << (32 - shift));
-    }
-
     /** Byte {@code b} of {@code w} (read as ints). */
     private static int byteAt(IntArray w, int b) {
         return (w.get(b >> 2) >>> ((b & 3) << 3)) & 0xFF;
@@ -328,13 +319,13 @@ public final class FragmentExpertKernels {
 
     /**
      * Four MXFP4 codes into {@code tile} from {@code dst}: the nibbles at bit {@code shift} of the
-     * bytes of {@code word}, as twice their E2M1 values, which halves hold exactly.
+     * bytes of {@code word}, through {@code lut}, twice their E2M1 values as halves.
      */
-    private static void putFp4(HalfFloat[] tile, int dst, int word, int shift) {
-        tile[dst] = new HalfFloat(GptOssKernels.fp4((word >>> shift) & 15));
-        tile[dst + 1] = new HalfFloat(GptOssKernels.fp4((word >>> (8 + shift)) & 15));
-        tile[dst + 2] = new HalfFloat(GptOssKernels.fp4((word >>> (16 + shift)) & 15));
-        tile[dst + 3] = new HalfFloat(GptOssKernels.fp4((word >>> (24 + shift)) & 15));
+    private static void putFp4(HalfFloat[] tile, int dst, HalfFloat[] lut, int word, int shift) {
+        tile[dst] = lut[(word >>> shift) & 15];
+        tile[dst + 1] = lut[(word >>> (8 + shift)) & 15];
+        tile[dst + 2] = lut[(word >>> (16 + shift)) & 15];
+        tile[dst + 3] = lut[(word >>> (24 + shift)) & 15];
     }
 
     // @formatter:off
@@ -373,6 +364,12 @@ public final class FragmentExpertKernels {
             HalfFloat[] aTile = ctx.allocateHalfFloatLocalArray(2 * A_STAGE);
             HalfFloat[] bTile = ctx.allocateHalfFloatLocalArray(2 * B_STAGE);
             float[] colScale = ctx.allocateFloatLocalArray(2 * TILE_COLS);
+            // Twice the E2M1 value of each nibble, which halves hold exactly.
+            HalfFloat[] lut = ctx.allocateHalfFloatLocalArray(16);
+            if (tid < 16) {
+                lut[tid] = new HalfFloat(GptOssKernels.fp4(tid));
+            }
+            ctx.localBarrier();
             int r0 = tid >> 2;
             int r1 = r0 + 64;
             int chunk = (tid & 3) << 3;
@@ -395,16 +392,26 @@ public final class FragmentExpertKernels {
             put4(aTile, s0 + 4, input16.getHalf4(gA + 4));
             int o0 = blk0 * 17;
             int o1 = blk1 * 17;
-            int x0 = bytes4(w, o0 + codeByte, last);
-            int x1 = bytes4(w, o0 + codeByte + 4, last);
-            int y0 = bytes4(w, o1 + codeByte, last);
-            int y1 = bytes4(w, o1 + codeByte + 4, last);
+            int i0 = (o0 + codeByte) >> 2;
+            int i1 = (o1 + codeByte) >> 2;
+            int f0 = ((o0 + codeByte) & 3) << 3;
+            int f1 = ((o1 + codeByte) & 3) << 3;
+            int u0 = w.get(i0);
+            int u1 = w.get(i0 + 1);
+            int u2 = w.get(TornadoMath.min(i0 + 2, last));
+            int v0 = w.get(i1);
+            int v1 = w.get(i1 + 1);
+            int v2 = w.get(TornadoMath.min(i1 + 2, last));
+            int x0 = GptOssKernels.funnel(u0, u1, f0);
+            int x1 = GptOssKernels.funnel(u1, u2, f0);
+            int y0 = GptOssKernels.funnel(v0, v1, f1);
+            int y1 = GptOssKernels.funnel(v1, v2, f1);
             float sc0 = GptOssKernels.e8m0Half(byteAt(w, o0));
             float sc1 = GptOssKernels.e8m0Half(byteAt(w, o1));
-            putFp4(bTile, s0, x0, shift);
-            putFp4(bTile, s0 + 4, x1, shift);
-            putFp4(bTile, s1, y0, shift);
-            putFp4(bTile, s1 + 4, y1, shift);
+            putFp4(bTile, s0, lut, x0, shift);
+            putFp4(bTile, s0 + 4, lut, x1, shift);
+            putFp4(bTile, s1, lut, y0, shift);
+            putFp4(bTile, s1 + 4, lut, y1, shift);
             if ((tid & 3) == 0) {
                 colScale[r0] = sc0;
                 colScale[r1] = sc1;
@@ -427,10 +434,20 @@ public final class FragmentExpertKernels {
                 Half4 pa1 = input16.getHalf4(gA + kOff + 4);
                 o0 = (blk0 + nextStep) * 17;
                 o1 = (blk1 + nextStep) * 17;
-                x0 = bytes4(w, o0 + codeByte, last);
-                x1 = bytes4(w, o0 + codeByte + 4, last);
-                y0 = bytes4(w, o1 + codeByte, last);
-                y1 = bytes4(w, o1 + codeByte + 4, last);
+                i0 = (o0 + codeByte) >> 2;
+                i1 = (o1 + codeByte) >> 2;
+                f0 = ((o0 + codeByte) & 3) << 3;
+                f1 = ((o1 + codeByte) & 3) << 3;
+                u0 = w.get(i0);
+                u1 = w.get(i0 + 1);
+                u2 = w.get(TornadoMath.min(i0 + 2, last));
+                v0 = w.get(i1);
+                v1 = w.get(i1 + 1);
+                v2 = w.get(TornadoMath.min(i1 + 2, last));
+                x0 = GptOssKernels.funnel(u0, u1, f0);
+                x1 = GptOssKernels.funnel(u1, u2, f0);
+                y0 = GptOssKernels.funnel(v0, v1, f1);
+                y1 = GptOssKernels.funnel(v1, v2, f1);
                 sc0 = GptOssKernels.e8m0Half(byteAt(w, o0));
                 sc1 = GptOssKernels.e8m0Half(byteAt(w, o1));
                 ctx.schedulingBarrier();
@@ -464,10 +481,10 @@ public final class FragmentExpertKernels {
                 int nextB = (1 - stage) * B_STAGE;
                 put4(aTile, nextA + s0, pa0);
                 put4(aTile, nextA + s0 + 4, pa1);
-                putFp4(bTile, nextB + s0, x0, shift);
-                putFp4(bTile, nextB + s0 + 4, x1, shift);
-                putFp4(bTile, nextB + s1, y0, shift);
-                putFp4(bTile, nextB + s1 + 4, y1, shift);
+                putFp4(bTile, nextB + s0, lut, x0, shift);
+                putFp4(bTile, nextB + s0 + 4, lut, x1, shift);
+                putFp4(bTile, nextB + s1, lut, y0, shift);
+                putFp4(bTile, nextB + s1 + 4, lut, y1, shift);
                 if ((tid & 3) == 0) {
                     colScale[(1 - stage) * TILE_COLS + r0] = sc0;
                     colScale[(1 - stage) * TILE_COLS + r1] = sc1;
