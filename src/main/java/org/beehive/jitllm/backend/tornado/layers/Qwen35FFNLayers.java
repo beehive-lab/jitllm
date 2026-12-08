@@ -636,7 +636,21 @@ public class Qwen35FFNLayers
                 }
             }
             case Q5_K -> {
-                if (packedQ5_K) {
+                if (simdgroupQ5_K() && (residual || !warpQ5_K())) {
+                    // Four rows per SIMD group, float activation, as the Q4_K kernel. Where the
+                    // warp-per-row kernel applies (CUDA, no residual) that one runs instead.
+                    simdgroupQ5_KTasks.add(layer + "." + task);
+                    graph.task(
+                            tn(task),
+                            TransformerComputeKernelsQ5_K::matrixVectorQ5_KSimdgroup,
+                            context,
+                            x,
+                            out,
+                            w.asByteArray(),
+                            n,
+                            d,
+                            residual ? 1 : 0);
+                } else if (packedQ5_K) {
                     // The packed-integer path for ssm_out, whose activation the delta-net branch
                     // has just quantized. Weights stay Q5_K; the activation is what changed
                     // representation.
@@ -2635,6 +2649,18 @@ public class Qwen35FFNLayers
                 && SchedulerDetectionService.isSubgroupShuffle32Supported();
     }
 
+    /** The decode tasks on {@code matrixVectorQ5_KSimdgroup}. */
+    private final java.util.Set<String> simdgroupQ5_KTasks = new java.util.HashSet<>();
+
+    /**
+     * Whether Q5_K projections run the SIMD-group kernel: where a 32-lane shuffle is verified,
+     * unless {@code -Djitllm.q5k.simdgroup=false}.
+     */
+    private static boolean simdgroupQ5_K() {
+        return SchedulerDetectionService.isSubgroupShuffle32Supported()
+                && !"false".equalsIgnoreCase(System.getProperty("jitllm.q5k.simdgroup"));
+    }
+
     /** The decode tasks on {@code matrixVectorIQ4_XSSimdgroup}. */
     private final java.util.Set<String> simdgroupIQ4_XSTasks = new java.util.HashSet<>();
 
@@ -2655,6 +2681,12 @@ public class Qwen35FFNLayers
             int rowsPerGroup = Gemma4Kernels.WARP_ROWS_PER_GROUP;
             return WorkerGridFactory.genericWorker(
                     (rows + rowsPerGroup - 1) / rowsPerGroup * 256, 256);
+        }
+        if (simdgroupQ5_KTasks.contains(layer + "." + task)) {
+            int rowsPerGroup = TransformerComputeKernelsQ5_K.SIMDGROUP_GROUP_ROWS;
+            int threads = 32 * TransformerComputeKernelsQ5_K.SIMDGROUPS;
+            return WorkerGridFactory.genericWorker(
+                    (rows + rowsPerGroup - 1) / rowsPerGroup * threads, threads);
         }
         if (simdgroupIQ4_XSTasks.contains(layer + "." + task)) {
             int rowsPerGroup = TransformerComputeKernelsIQ4_XS.SIMDGROUP_GROUP_ROWS;
