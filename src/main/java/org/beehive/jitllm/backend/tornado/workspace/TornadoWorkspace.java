@@ -410,6 +410,39 @@ public final class TornadoWorkspace {
     public FloatArray tempQcur;
     public FloatArray tempKcur;
 
+    // qwen4exp. The hyper-connection residual is hc streams of dim; a chunk holds one per row.
+    // The PLE history is the session's own, carried across tokens and chunks like wrapConvState.
+    public FloatArray wrapHcResidual;
+    public FloatArray wrapHcNormed;
+    public FloatArray wrapHcLow;
+    public FloatArray wrapHcGate;
+    public FloatArray wrapHcInject;
+    public FloatArray wrapPleEmbedding;
+    public FloatArray wrapPleKey;
+    public FloatArray wrapPleValue;
+    public FloatArray wrapPleQuery;
+    public FloatArray wrapPleGated;
+    public FloatArray wrapPleNormalized;
+    public FloatArray wrapPleHistory;
+    public FloatArray wrapQwen4SharedHidden;
+    public IntArray wrapQwen4SharedSlot;
+    public FloatArray wrapQwen4SharedWeight;
+
+    /** {@code [position, 1]}: the single-token twin of {@link #batchStartPosHolder}. */
+    public IntArray wrapQwen4TokenInfo;
+
+    public FloatArray wrapHcResidualBatch;
+    public FloatArray wrapHcNormedBatch;
+    public FloatArray wrapHcLowBatch;
+    public FloatArray wrapHcGateBatch;
+    public FloatArray wrapHcInjectBatch;
+    public FloatArray wrapPleEmbeddingBatch;
+    public FloatArray wrapPleKeyBatch;
+    public FloatArray wrapPleValueBatch;
+    public FloatArray wrapPleQueryBatch;
+    public FloatArray wrapPleGatedBatch;
+    public FloatArray wrapPleNormalizedBatch;
+
     /** One slot: the token an on-device sampler wrote, read by the loop. */
     public IntArray sampledToken = new IntArray(1);
 

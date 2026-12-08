@@ -141,7 +141,8 @@ public class Qwen35DeltaRuleWarpNumericsAccelTest {
     }
 
     private static WorkerGrid warpGrid() {
-        WorkerGrid g = new WorkerGrid1D(VALUE_HEADS * STATE_DIM * 32);
+        WorkerGrid g =
+                new WorkerGrid1D(Qwen35BatchKernels.deltaWarpThreads(VALUE_HEADS, STATE_DIM));
         g.setLocalWork(Qwen35BatchKernels.DELTA_WARP_LOCAL, 1, 1);
         return g;
     }

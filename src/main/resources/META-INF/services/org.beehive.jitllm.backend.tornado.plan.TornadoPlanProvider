@@ -13,3 +13,4 @@ org.beehive.jitllm.backend.tornado.plan.Qwen35MoePlanProvider
 org.beehive.jitllm.backend.tornado.plan.DeepSeek2PlanProvider
 org.beehive.jitllm.backend.tornado.plan.Lfm2PlanProvider
 org.beehive.jitllm.backend.tornado.plan.GptOssPlanProvider
+org.beehive.jitllm.backend.tornado.plan.Qwen4ExpPlanProvider

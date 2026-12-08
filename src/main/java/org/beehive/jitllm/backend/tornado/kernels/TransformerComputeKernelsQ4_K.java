@@ -2940,6 +2940,13 @@ public final class TransformerComputeKernelsQ4_K {
         int iq = (lane & 7) >> 2;
         int ir = lane & 3;
         int shift = 16 * iq;
+        // Rows of fewer than four blocks leave lane groups without a block; those take other rows
+        // of the four instead: group ix takes block ix % spread on, rows ix / spread on, every
+        // (4 / spread)-th.
+        int spread = blocks >= 4 ? 4 : (blocks >= 2 ? 2 : 1);
+        int firstBlock = ix % spread;
+        int firstRow = ix / spread;
+        int rowStep = 4 / spread;
         float sum0 = 0.0f;
         float sum1 = 0.0f;
         float sum2 = 0.0f;
@@ -2953,7 +2960,7 @@ public final class TransformerComputeKernelsQ4_K {
             float p1 = 0.0f;
             float p2 = 0.0f;
             float p3 = 0.0f;
-            for (int ib = ix; ib < blocks; ib += 4) {
+            for (int ib = firstBlock; ib < blocks; ib += spread) {
                 int xb = xo + ib * QK_K + 64 * iq + 8 * ir;
                 Float4 xa0 = x.getFloat4(xb + 0);
                 Float4 xa1 = x.getFloat4(xb + 4);
@@ -3031,7 +3038,7 @@ public final class TransformerComputeKernelsQ4_K {
                 float yd5 = xd1.getY() * S1;
                 float yd6 = xd1.getZ() * S2;
                 float yd7 = xd1.getW() * S3;
-                for (int r = 0; r < SIMDGROUP_ROWS; r++) {
+                for (int r = firstRow; r < SIMDGROUP_ROWS; r += rowStep) {
                     if (row0 + r < d) {
                         float part =
                                 blockDot(

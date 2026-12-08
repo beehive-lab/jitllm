@@ -167,9 +167,14 @@ public final class ModelLoader {
         long global = 0;
         int perLayerTensors = 0;
         int globalTensors = 0;
+        java.util.function.Predicate<String> hostOnly =
+                Qwen4ExpModelLoader.hostOnlyTensors(gguf.getMetadata());
         for (GGUF.GGUFTensorInfo info : gguf.getTensorInfos().values()) {
             if (info.name().equals("rope_freqs.weight")) {
                 continue; // not materialized — every loader skips it
+            }
+            if (hostOnly.test(info.name())) {
+                continue; // read on the host, never uploaded
             }
             long elements = 1L;
             for (int d : info.dimensions()) {
@@ -233,6 +238,7 @@ public final class ModelLoader {
             case Q5_K -> new Q5_KFloatTensor(size, data);
             case Q6_K -> new Q6_KFloatTensor(size, data);
             case IQ4_XS -> new IQ4_XSFloatTensor(size, data);
+            case IQ4_NL -> new IQ4_NLFloatTensor(size, data);
             case MXFP4 -> new MXFP4FloatTensor(size, data);
             case F16 -> new FP16FloatTensor(size, data);
             case BF16 -> new BF16FloatTensor(size, data);
@@ -355,7 +361,8 @@ public final class ModelLoader {
      * <p>An entry loaded for the device is prefixed with TornadoVM's array header; how wide that is
      * is the backend's knowledge, so the slice comes from there.
      */
-    private static FloatTensor rawTensorData(GGMLTensorEntry entry) {
+    /** A device-loaded entry's data as a host tensor, its array header skipped. */
+    static FloatTensor rawTensorData(GGMLTensorEntry entry) {
         GGMLTensorEntry dataEntry =
                 new GGMLTensorEntry(
                         entry.mappedFile(),
