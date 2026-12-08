@@ -302,8 +302,7 @@ public abstract class AbstractModelLoader<M extends Model, C extends Configurati
         }
 
         // the part of a split model that holds it, or this file
-        FileChannel channel =
-                info.shard() == null ? gguf.getFileChannel() : info.shard().channel();
+        FileChannel channel = info.shard() == null ? gguf.getFileChannel() : info.shard().channel();
         long byteOffset =
                 (info.shard() == null
                                 ? gguf.getTensorDataOffset()
