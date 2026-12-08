@@ -300,13 +300,11 @@ sets `deviceSample` to `false`.
 
 ### Build
 
-You need a TornadoVM SDK with the **CUDA backend**, version **8.0 or newer**, at
-`TORNADOVM_HOME` (its JDK line must match the JDK you build with; see the README), and an NVIDIA
-GPU with tensor cores. Then:
+You need an NVIDIA GPU with tensor cores and its driver; the build fetches TornadoVM from Maven
+Central, and the launcher picks its CUDA backend where the NVIDIA driver is installed (see the
+README). Then:
 
 ```bash
-export TORNADOVM_HOME=/path/to/tornadovm-sdk
-export PATH="$TORNADOVM_HOME/bin:$PATH"
 ./mvnw clean package -DskipTests
 ```
 

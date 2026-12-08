@@ -37,40 +37,61 @@
     <properties>
         <!-- CI-friendly version: resolved by flatten-maven-plugin at build time -->
         <revision>3.1.0</revision>
-        <!-- Development builds compile against the TornadoVM SDK that TORNADOVM_HOME points at:
-                 its jars, as the named modules the runtime loads them as, so the build and the
-                 jitllm launchers see the same TornadoVM. There is no version to keep in step here,
-                 and nothing is resolved from a Maven repository: a released SDK (SDKMAN) and a
-                 local develop build work alike.
+        <!-- Where TornadoVM comes from. Two sources, chosen with one switch:
 
-                 The SDK must carry the APIs this branch uses: TornadoVM 7.3.0 adds the
+                 Maven Central (the default, profile tornadovm-central): TornadoVM
+                 ${tornadovm.release.version} on the JDK line of the JDK running Maven, resolved as
+                 provided dependencies. No TornadoVM SDK and no TORNADOVM_HOME: since 8.x the
+                 drivers reach the GPU through the vendor's own library (libOpenCL, libcuda,
+                 Metal) with the foreign-function API, so the published jars are all that is
+                 needed. The build stages them, with one JVM argument file per backend, in
+                 target/tornadovm for the launchers and the accelerator tests.
+
+                 A TornadoVM SDK (-Dtornadovm.sdk, profile tornadovm-sdk): compiles against the
+                 SDK that TORNADOVM_HOME points at, as the named modules the runtime loads them
+                 as, and the launchers start it from the SDK's own tornado-argfile. For a TornadoVM
+                 develop build whose APIs are not released yet, and for HIP, which has no driver
+                 on Maven Central. (A develop build installed into ~/.m2 with `mvn install` works
+                 without the SDK too: -Dtornadovm.version=<its artifact version>, e.g.
+                 8.2.1-jdk22plus-dev; -P release refuses one.)
+
+                 Either way TornadoVM must carry the APIs this branch uses: TornadoVM 7.3.0 adds the
                  half-precision SIMD-group matrix types and loads (Matrix8x8Half,
                  simdgroupMatrixLoad over HalfFloatArray) to what 7.0.0 brought (BFloat16Array,
                  KernelContext.allocateHalf2LocalArray, signed int-to-float conversion, private
                  array zero-init, FP16 header selection, HalfFloat(short) bit reinterpretation,
                  in-kernel reads of MMA accumulator elements, byte-offset int8 fragment loads), and
                  TornadoVM 8.1.0 adds TaskGraph.consumeFromUnifiedMemory, with which a plan reads the
-                 weights in place on Apple silicon; an older SDK fails at compile time. Its JDK line
-                 must also match the JDK running Maven: a -jdk21 SDK for JDK 21, a -jdk22plus SDK for
-                 JDK 22 and newer, or javac rejects its class files.
-
-                 The release profile (-P release) does not use the SDK: it depends on the published
-                 TornadoVM release below, from Maven Central, so the published POM names real
-                 coordinates. The ide profile does the same with the SDK's own jars, for IDEs that
-                 take their class path from Maven dependencies. -->
+                 weights in place on Apple silicon; an older one fails at compile time. Its JDK line
+                 must also match the JDK running Maven: -jdk21 for JDK 21, -jdk22plus for JDK 22 and
+                 newer, or javac rejects its class files. Maven Central coordinates follow the JDK
+                 profiles below; an SDK is checked by the enforcer rule require-tornadovm-sdk. -->
         <tornadovm.sdk.modules>${env.TORNADOVM_HOME}/share/java/tornado</tornadovm.sdk.modules>
-        <!-- javac's and the test JVM's module path and root modules; a leading comma because
-                 they extend jdk.incubator.vector, and empty in the profiles that put TornadoVM on
-                 the class path instead. -->
-        <tornadovm.module.path>${tornadovm.sdk.modules}</tornadovm.module.path>
-        <tornadovm.add.modules>,tornado.api,tornado.runtime,tornado.cublas,tornado.cudnn,tornado.mlx</tornadovm.add.modules>
-        <!-- The test JVM resolves those modules eagerly, so it also needs what tornado.runtime
-                 requires at run time: the Graal the SDK vendors as tornado.graal. -->
-        <tornadovm.test.module.path>${tornadovm.module.path}${path.separator}${env.TORNADOVM_HOME}/share/java/graalJars</tornadovm.test.module.path>
-        <tornadovm.sdk.check.skip>false</tornadovm.sdk.check.skip>
+        <!-- javac's and the test JVM's module path and root modules: empty here, where TornadoVM
+                 is on the class path as dependencies; the tornadovm-sdk profile sets them to the
+                 SDK's modules (with a leading comma, as they extend jdk.incubator.vector). -->
+        <tornadovm.module.path>${project.build.directory}/no-tornadovm-sdk</tornadovm.module.path>
+        <tornadovm.add.modules/>
+        <tornadovm.test.module.path>${tornadovm.module.path}</tornadovm.test.module.path>
+        <tornadovm.sdk.check.skip>true</tornadovm.sdk.check.skip>
         <!-- The tornado.jdk.floor a matching SDK records in etc/tornado.jdk; set by the JDK profiles. -->
         <tornadovm.sdk.jdk.floor>22</tornadovm.sdk.jdk.floor>
-        <!-- The published TornadoVM release that -P release builds against (see prepare-release.yml). -->
+        <!-- ",tornado.nccl" under -P nccl, appended to the module lists that name TornadoVM's
+                 library bindings. -->
+        <tornadovm.nccl.module/>
+        <!-- Where the tornadovm-central profile stages TornadoVM for running: common/ (runtime,
+                 compiler, API), one directory per backend with its driver and libraries, and one
+                 <backend>.argfile each - the counterpart of an SDK's tornado-argfile. -->
+        <tornadovm.runtime.dir>${project.build.directory}/tornadovm</tornadovm.runtime.dir>
+        <!-- The JDK 21 line of TornadoVM is compiled with preview features (FFM was a preview API
+                 before JDK 22), so its argument files enable them; set by the jdk21 profile. -->
+        <tornadovm.preview.flag/>
+        <!-- The backend -P accel-tests runs on: metal on macOS (profile macos), cuda elsewhere.
+                 -Daccel.backend=opencl overrides it. Used only with TornadoVM from Maven Central;
+                 with an SDK the tests start from the SDK's tornado-argfile. -->
+        <accel.backend>cuda</accel.backend>
+        <!-- The TornadoVM release: the dependencies of every build except -Dtornadovm.sdk, and of
+                 every release (see prepare-release.yml and bump-tornadovm-version.yml). -->
         <graalvm.sdk.version>25.0.2</graalvm.sdk.version>
         <tornadovm.release.version>8.2.0</tornadovm.release.version>
         <archunit.version>1.4.2</archunit.version>
@@ -111,18 +132,18 @@
             <version>${graalvm.sdk.version}</version>
             <scope>provided</scope>
         </dependency>
-        <!-- No TornadoVM dependency here: development builds compile against the SDK's modules
-             (tornadovm.module.path above). The release and ide profiles declare TornadoVM as
-             dependencies, and only ever provided or system scope: the TornadoVM SDK supplies it
-             at runtime as a named module, through the module path in
-             $TORNADOVM_HOME/tornado-argfile, together with everything it depends on (Graal
-             collections, log4j, JMH, jopt-simple, commons-math3, snmp4j, ASM). A second copy on
-             the class path is not harmless: a container with its own class loader (Quarkus's
-             RunnerClassLoader) loads the copy while tornado.graal still comes from the SDK, and
-             the first request fails with a loader constraint violation on
-             org.graalvm.collections.UnmodifiableEconomicMap (issue #176). So the published jar
-             carries this project's classes only, and the enforcer rule ban-runtime-dependencies
-             below keeps the dependency graph that way. -->
+        <!-- No TornadoVM dependency here: the tornadovm-central profile declares it, and the
+             tornadovm-sdk profile compiles against the SDK's modules instead
+             (tornadovm.module.path above). TornadoVM is only ever provided scope: whoever runs
+             jitllm supplies it at runtime as named modules on the module path (target/tornadovm's
+             argument files, or $TORNADOVM_HOME/tornado-argfile), together with everything it
+             depends on. A second copy on the class path is not harmless: a container with its
+             own class loader (Quarkus's RunnerClassLoader) loads the copy while the modules still
+             come from the module path, and the first request fails with a loader constraint
+             violation (issue #176, on org.graalvm.collections.UnmodifiableEconomicMap while
+             TornadoVM vendored Graal). So the published jar carries this project's classes only,
+             and the enforcer rule ban-runtime-dependencies below keeps the dependency graph that
+             way. -->
     </dependencies>
 
     <build>
@@ -137,11 +158,11 @@
                 <artifactId>maven-compiler-plugin</artifactId>
                 <version>3.11.0</version>
                 <configuration>
-                    <!-- The SDK's modules: tornado.api, tornado.runtime and the vendor-library
-                             bindings the batched prefill path compiles against (tornado.cublas for
-                             the four projections, tornado.cudnn for the first chunk's fused
-                             attention). The profiles that put TornadoVM on the class path instead
-                             empty both properties. -->
+                    <!-- With -Dtornadovm.sdk, the SDK's modules: tornado.api, tornado.runtime and
+                             the vendor-library bindings the batched prefill path compiles against
+                             (tornado.cublas for the four projections, tornado.cudnn for the first
+                             chunk's fused attention, tornado.mlx on Apple silicon). Otherwise both
+                             properties are empty and the same artifacts are on the class path. -->
                     <compilerArgs>
                         <arg>--module-path=${tornadovm.module.path}</arg>
                         <arg>--add-modules=jdk.incubator.vector${tornadovm.add.modules}</arg>
@@ -150,7 +171,7 @@
             </plugin>
 
             <!-- Class A gates only by default: `mvn test` must never need a model file or an
-                     accelerator; it needs the TornadoVM SDK's jars only, as the compiler does.
+                     accelerator; it needs TornadoVM's jars only, as the compiler does.
                      The Class B tests are named *AccelTest and run under -Paccel-tests. See
                      verification-gates.md -->
             <plugin>
@@ -161,12 +182,23 @@
                     <excludes>
                         <exclude>**/*AccelTest.java</exclude>
                     </excludes>
-                    <!-- Class A tests reference TornadoVM API types, loaded from the same SDK
-                             modules the compiler used, and this project's foreign-memory tensors,
-                             which are preview class files on JDK 21. No accelerator or model is
-                             implied — those stay exclusive to -Paccel-tests, whose argLine
+                    <!-- Class A tests reference TornadoVM API types, loaded from the same jars or
+                             SDK modules the compiler used, and this project's foreign-memory
+                             tensors, which are preview class files on JDK 21. No accelerator or
+                             model is implied — those stay exclusive to -Paccel-tests, whose argLine
                              replaces this one. -->
                     <argLine>--enable-preview --module-path=${tornadovm.test.module.path} --add-modules=jdk.incubator.vector${tornadovm.add.modules}</argLine>
+                    <!-- The drivers are dependencies only so that the build can stage them for
+                             running (tornadovm-central). On the test class path, the first test
+                             to touch the TornadoVM runtime would start every one of them, and a
+                             driver whose vendor library is absent (libcuda on a Mac, libOpenCL on
+                             a GPU-less CI runner) fails there. -->
+                    <classpathDependencyExcludes>
+                        <classpathDependencyExclude>io.github.beehive-lab:tornado-drivers-common</classpathDependencyExclude>
+                        <classpathDependencyExclude>io.github.beehive-lab:tornado-drivers-metal</classpathDependencyExclude>
+                        <classpathDependencyExclude>io.github.beehive-lab:tornado-drivers-opencl</classpathDependencyExclude>
+                        <classpathDependencyExclude>io.github.beehive-lab:tornado-drivers-cuda</classpathDependencyExclude>
+                    </classpathDependencyExcludes>
                 </configuration>
             </plugin>
 
@@ -196,10 +228,10 @@
                         </configuration>
                     </execution>
                     <!-- The library has no dependency a consumer inherits at runtime: TornadoVM and
-                             everything it needs come from the SDK (provided), the rest is test
+                             everything it needs are provided by whoever runs it, the rest is test
                              scope. A compile- or runtime-scope dependency, direct or transitive,
-                             would reach consumers' class paths next to the SDK's modules, which is
-                             issue #176 again. -->
+                             would reach consumers' class paths next to TornadoVM's modules, which
+                             is issue #176 again. -->
                     <execution>
                         <id>ban-runtime-dependencies</id>
                         <goals>
@@ -213,15 +245,15 @@
                                         <exclude>*:*:*:*:compile</exclude>
                                         <exclude>*:*:*:*:runtime</exclude>
                                     </excludes>
-                                    <message>jitllm must not have compile- or runtime-scope dependencies: the TornadoVM SDK supplies TornadoVM and its dependencies at runtime (declare them provided), and a bundled or inherited copy collides with the SDK's modules (issue #176).</message>
+                                    <message>jitllm must not have compile- or runtime-scope dependencies: TornadoVM and its dependencies are supplied at runtime as modules (declare them provided), and a bundled or inherited copy collides with them (issue #176).</message>
                                 </bannedDependencies>
                             </rules>
                             <fail>true</fail>
                         </configuration>
                     </execution>
-                    <!-- A development build compiles against $TORNADOVM_HOME. Without it, javac
-                             would report only that module tornado.api is not found. Skipped by
-                             the profiles that resolve TornadoVM as dependencies. -->
+                    <!-- -Dtornadovm.sdk compiles against $TORNADOVM_HOME. Without it, javac would
+                             report only that module tornado.api is not found. Enabled by the
+                             tornadovm-sdk profile only. -->
                     <execution>
                         <id>require-tornadovm-sdk</id>
                         <goals>
@@ -233,7 +265,7 @@
                             <rules>
                                 <requireEnvironmentVariable>
                                     <variableName>TORNADOVM_HOME</variableName>
-                                    <message>TORNADOVM_HOME is not set. jitllm compiles against the TornadoVM SDK it points at (8.1 or newer, on the JDK line of the JDK running Maven): install one (sdk install tornadovm) or prepare one (scripts/tornadovm-dev.sh setup) and export TORNADOVM_HOME.</message>
+                                    <message>TORNADOVM_HOME is not set. -Dtornadovm.sdk compiles against the TornadoVM SDK it points at (8.1 or newer, on the JDK line of the JDK running Maven): install one (sdk install tornadovm) or prepare one (scripts/tornadovm-dev.sh setup) and export TORNADOVM_HOME, or build without -Dtornadovm.sdk to use TornadoVM from Maven Central.</message>
                                 </requireEnvironmentVariable>
                                 <!-- Not requireFilesExist: it also requires the path to equal its
                                          canonical form, so it rejects any path through a symlink,
@@ -286,9 +318,9 @@
 
             <!-- The published jar is a plain library jar: this project's classes and service files,
                      nothing bundled (see the TornadoVM dependencies above). It is also what the
-                     jitllm/jitllm4j launchers run, because they start the JVM from the SDK's argfile,
-                     which already puts TornadoVM and its dependencies on the module path; so the
-                     manifest still names the CLI entry point. -->
+                     jitllm/jitllm4j launchers run, because they start the JVM from a TornadoVM
+                     argument file (target/tornadovm, or the SDK's), which already puts TornadoVM on
+                     the module path; so the manifest still names the CLI entry point. -->
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
                 <artifactId>maven-jar-plugin</artifactId>
@@ -345,13 +377,15 @@
             </build>
         </profile>
 
-        <!-- Multi-GPU pipeline split with NCCL: `mvn install -Pnccl`. Needs a TornadoVM SDK that
-             ships tornado-nccl, whose module joins the others. Without it the split still runs
-             through host memory (the host split transport). -->
+        <!-- Multi-GPU pipeline split with NCCL: `mvn install -Pnccl`. Compiles src/nccl/java against
+             tornado-nccl (from Maven Central, where tornadovm-central always stages it with the CUDA
+             driver, or with -Dtornadovm.sdk from an SDK that ships it), and its module joins the
+             others, in the CUDA argument file too. Without it the split still runs through host
+             memory (the host split transport). -->
         <profile>
             <id>nccl</id>
             <properties>
-                <tornadovm.add.modules>,tornado.api,tornado.runtime,tornado.cublas,tornado.cudnn,tornado.mlx,tornado.nccl</tornadovm.add.modules>
+                <tornadovm.nccl.module>,tornado.nccl</tornadovm.nccl.module>
             </properties>
             <build>
                 <plugins>
@@ -379,8 +413,11 @@
         </profile>
 
         <!-- ─── Class B: accelerator qualification gates ─────────────────────────
-                 Opt-in: `mvn verify -Paccel-tests`. Needs TORNADOVM_HOME, a device, and
-                 the pinned model fixtures (JITLLM_TEST_MODELS or ~/.jitllm/test-models).
+                 Opt-in: `mvn verify -Paccel-tests`. Needs a device and the pinned model
+                 fixtures (JITLLM_TEST_MODELS or ~/.jitllm/test-models). The JVM starts from
+                 target/tornadovm/${accel.backend}.argfile (metal on macOS, cuda elsewhere,
+                 -Daccel.backend=opencl to override), or with -Dtornadovm.sdk from the SDK's
+                 tornado-argfile.
                  On a machine without them the tests skip with an explicit marker — a skip
                  is recorded, never reported as a pass.
 
@@ -415,6 +452,23 @@
                                 <include>**/*AccelTest.java</include>
                             </includes>
                             <useModulePath>false</useModulePath>
+                            <!-- TornadoVM runs from the argument file's module path, which shadows any
+                                     class-path copy of its packages. Only the drivers stay off the
+                                     class path: their service files would start the backends the
+                                     argument file of another backend leaves out. The rest stays, as
+                                     on an SDK's module path, which holds every library binding
+                                     (cuBLAS, cuDNN, MLX, NCCL) whatever the backend: with
+                                     reuseForks=false surefire loads each test class in Maven's own JVM
+                                     to scan it, and test classes name TornadoVM API and library
+                                     types. (With -Dtornadovm.sdk there is no TornadoVM on the class
+                                     path, and that scan fails for such classes, as it did before
+                                     builds took TornadoVM from Maven Central.) -->
+                            <classpathDependencyExcludes combine.self="override">
+                                <classpathDependencyExclude>io.github.beehive-lab:tornado-drivers-common</classpathDependencyExclude>
+                                <classpathDependencyExclude>io.github.beehive-lab:tornado-drivers-metal</classpathDependencyExclude>
+                                <classpathDependencyExclude>io.github.beehive-lab:tornado-drivers-opencl</classpathDependencyExclude>
+                                <classpathDependencyExclude>io.github.beehive-lab:tornado-drivers-cuda</classpathDependencyExclude>
+                            </classpathDependencyExcludes>
                             <!-- One JVM per test class. Device memory a closed session frees
                                      is returned to TornadoVM's buffer provider but not to the
                                      driver, and the provider only recycles it under budget
@@ -452,7 +506,7 @@
                                      enableAssertions=false, which would also silence assertions in
                                      this project's own code. Remove once TornadoVM's registration
                                      and its vector types agree. -->
-                            <argLine>@${env.TORNADOVM_HOME}/tornado-argfile
+                            <argLine>@${tornadovm.argfile}
                                     --add-modules jdk.incubator.vector
                                     -da:tornado.graal...
                                     -Dtornado.recover.bailout=False
@@ -469,7 +523,7 @@
         <!-- ─── JDK 21 ───────────────────────────────────────────────────────────
                  Auto-activates on JDK 21.
                  Publishes: jitllm:${revision}-jdk21
-                 Needs a -jdk21 TornadoVM SDK; -P release: tornado *:${tornadovm.release.version}-jdk21
+                 Builds against tornado *:${tornadovm.release.version}-jdk21 (or a -jdk21 SDK)
             ─────────────────────────────────────────────────────────────────────── -->
         <profile>
             <id>jdk21</id>
@@ -482,6 +536,7 @@
                 <jdk.version.suffix>-jdk21</jdk.version.suffix>
                 <tornadovm.jdk.suffix>-jdk21</tornadovm.jdk.suffix>
                 <tornadovm.sdk.jdk.floor>21</tornadovm.sdk.jdk.floor>
+                <tornadovm.preview.flag>--enable-preview</tornadovm.preview.flag>
             </properties>
             <build>
                 <plugins>
@@ -504,7 +559,7 @@
         <!-- ─── JDK 22+ ──────────────────────────────────────────────────────────
                  Auto-activates on JDK 22 and newer (CI builds it on JDK 25).
                  Publishes: jitllm:${revision}-jdk22plus, compiled with release 22
-                 Needs a -jdk22plus TornadoVM SDK; -P release: tornado *:${tornadovm.release.version}-jdk22plus
+                 Builds against tornado *:${tornadovm.release.version}-jdk22plus (or a -jdk22plus SDK)
                  Mirrors TornadoVM, which since 6.0.0 ships one jdk22plus line for JDK 22 and up.
             ─────────────────────────────────────────────────────────────────────── -->
         <profile>
@@ -527,46 +582,10 @@
             <properties>
                 <maven.javadoc.skip>false</maven.javadoc.skip>
                 <gpg.skip>false</gpg.skip>
-                <!-- A release depends on a published TornadoVM release from Maven Central, not
-                         on the SDK at TORNADOVM_HOME: TornadoVM goes on the class path as the
-                         dependencies below, so the module path and the SDK check go. -->
-                <tornadovm.module.path>${project.build.directory}/no-tornadovm-sdk</tornadovm.module.path>
-                <tornadovm.test.module.path>${tornadovm.module.path}</tornadovm.test.module.path>
-                <tornadovm.add.modules/>
-                <tornadovm.sdk.check.skip>true</tornadovm.sdk.check.skip>
             </properties>
-            <dependencies>
-                <dependency>
-                    <groupId>io.github.beehive-lab</groupId>
-                    <artifactId>tornado-api</artifactId>
-                    <version>${tornadovm.version}</version>
-                    <scope>provided</scope>
-                </dependency>
-                <dependency>
-                    <groupId>io.github.beehive-lab</groupId>
-                    <artifactId>tornado-runtime</artifactId>
-                    <version>${tornadovm.version}</version>
-                    <scope>provided</scope>
-                </dependency>
-                <dependency>
-                    <groupId>io.github.beehive-lab</groupId>
-                    <artifactId>tornado-cublas</artifactId>
-                    <version>${tornadovm.version}</version>
-                    <scope>provided</scope>
-                </dependency>
-                <dependency>
-                    <groupId>io.github.beehive-lab</groupId>
-                    <artifactId>tornado-cudnn</artifactId>
-                    <version>${tornadovm.version}</version>
-                    <scope>provided</scope>
-                </dependency>
-                <dependency>
-                    <groupId>io.github.beehive-lab</groupId>
-                    <artifactId>tornado-mlx</artifactId>
-                    <version>${tornadovm.version}</version>
-                    <scope>provided</scope>
-                </dependency>
-            </dependencies>
+            <!-- A release depends on a published TornadoVM release from Maven Central (the
+                     tornadovm-central profile's dependencies), never on an SDK, so that the
+                     published POM names real coordinates. -->
             <build>
                 <plugins>
                     <!-- Refuse a release that has no concrete published TornadoVM release, or
@@ -587,6 +606,11 @@
                                 <phase>validate</phase>
                                 <configuration>
                                     <rules>
+                                        <requireProperty>
+                                            <property>tornadovm.source</property>
+                                            <regex>central</regex>
+                                            <regexMessage>A release builds against TornadoVM from Maven Central; drop -Dtornadovm.sdk.</regexMessage>
+                                        </requireProperty>
                                         <requireProperty>
                                             <property>tornadovm.release.version</property>
                                             <regex>[0-9]+\.[0-9]+\.[0-9]+</regex>
@@ -680,64 +704,367 @@
                 </plugins>
             </build>
         </profile>
-        <!-- ─── IDE ──────────────────────────────────────────────────────────────
-                 For IDEs that take the class path from Maven dependencies (IntelliJ IDEA,
-                 VS Code, Eclipse), which do not read the javac module path the default build
-                 uses: enable the ide profile in the IDE's Maven settings and TornadoVM shows up as
-                 the SDK's own jars, so code insight sees exactly what `mvn package` compiles
-                 against. `mvn -Pide package` builds the same way.
+        <!-- ─── TornadoVM from Maven Central (default) ──────────────────────────
+                 Active unless -Dtornadovm.sdk is given. TornadoVM ${tornadovm.version} is a set of
+                 provided dependencies: the API, runtime and library bindings that javac and the
+                 unit tests see, and the drivers, which only the staging below uses.
 
-                 The SDK's jar names carry its version: tornado-api-7.1.0.jar in a released SDK,
-                 tornado-api-<base>-jdk21-dev.jar in a develop build. tornadovm.sdk.version
-                 defaults to the release this project depends on; for any other SDK, run
-                 scripts/ide-setup.sh, which reads the version off the SDK's jars and records it
-                 in .mvn/maven.config. Run it again after switching TORNADOVM_HOME.
+                 generate-resources stages it in target/tornadovm, for the jitllm/jitllm4j
+                 launchers and -Paccel-tests:
+                   common/          tornado.api, tornado.runtime, tornado.drivers.common and the
+                                    TornadoVM compiler (tc-*)
+                   metal/           tornado.drivers.metal, tornado.mlx
+                   cuda/            tornado.drivers.cuda, tornado.cublas, tornado.cudnn,
+                                    tornado.nccl (added as a module under -P nccl only, as an
+                                    SDK's module path also always holds it)
+                   opencl/          tornado.drivers.opencl
+                   <backend>.argfile  JVM options that start TornadoVM with common/ and that
+                                    backend's directory as the module path: what an SDK built for
+                                    that one backend writes as its tornado-argfile.
+                   tornadovm.properties  the version and JDK line staged.
+                 One backend per JVM, on purpose: TornadoVM starts every driver on its module
+                 path, so a driver whose vendor library is missing fails the run, and on macOS
+                 Apple's OpenCL would otherwise become the default device ahead of Metal.
+
+                 Jars are copied without their version (stripVersion) so that a version bump or a
+                 switch of JDK line overwrites them instead of leaving two of each module.
             ─────────────────────────────────────────────────────────────────────── -->
         <profile>
-            <id>ide</id>
+            <id>tornadovm-central</id>
+            <activation>
+                <property>
+                    <name>!tornadovm.sdk</name>
+                </property>
+            </activation>
             <properties>
-                <tornadovm.sdk.version>${tornadovm.release.version}</tornadovm.sdk.version>
-                <tornadovm.module.path>${project.build.directory}/no-tornadovm-sdk</tornadovm.module.path>
-                <tornadovm.test.module.path>${tornadovm.module.path}</tornadovm.test.module.path>
-                <tornadovm.add.modules/>
+                <tornadovm.source>central</tornadovm.source>
+                <tornadovm.argfile>${tornadovm.runtime.dir}/${accel.backend}.argfile</tornadovm.argfile>
             </properties>
             <dependencies>
                 <dependency>
                     <groupId>io.github.beehive-lab</groupId>
                     <artifactId>tornado-api</artifactId>
-                    <version>${tornadovm.sdk.version}</version>
-                    <scope>system</scope>
-                    <systemPath>${tornadovm.sdk.modules}/tornado-api-${tornadovm.sdk.version}.jar</systemPath>
+                    <version>${tornadovm.version}</version>
+                    <scope>provided</scope>
                 </dependency>
                 <dependency>
                     <groupId>io.github.beehive-lab</groupId>
                     <artifactId>tornado-runtime</artifactId>
-                    <version>${tornadovm.sdk.version}</version>
-                    <scope>system</scope>
-                    <systemPath>${tornadovm.sdk.modules}/tornado-runtime-${tornadovm.sdk.version}.jar</systemPath>
+                    <version>${tornadovm.version}</version>
+                    <scope>provided</scope>
                 </dependency>
                 <dependency>
                     <groupId>io.github.beehive-lab</groupId>
                     <artifactId>tornado-cublas</artifactId>
-                    <version>${tornadovm.sdk.version}</version>
-                    <scope>system</scope>
-                    <systemPath>${tornadovm.sdk.modules}/tornado-cublas-${tornadovm.sdk.version}.jar</systemPath>
+                    <version>${tornadovm.version}</version>
+                    <scope>provided</scope>
                 </dependency>
                 <dependency>
                     <groupId>io.github.beehive-lab</groupId>
                     <artifactId>tornado-cudnn</artifactId>
-                    <version>${tornadovm.sdk.version}</version>
-                    <scope>system</scope>
-                    <systemPath>${tornadovm.sdk.modules}/tornado-cudnn-${tornadovm.sdk.version}.jar</systemPath>
+                    <version>${tornadovm.version}</version>
+                    <scope>provided</scope>
                 </dependency>
                 <dependency>
                     <groupId>io.github.beehive-lab</groupId>
                     <artifactId>tornado-mlx</artifactId>
-                    <version>${tornadovm.sdk.version}</version>
-                    <scope>system</scope>
-                    <systemPath>${tornadovm.sdk.modules}/tornado-mlx-${tornadovm.sdk.version}.jar</systemPath>
+                    <version>${tornadovm.version}</version>
+                    <scope>provided</scope>
+                </dependency>
+                <!-- For -P nccl (src/nccl/java), and staged with the CUDA driver either way. -->
+                <dependency>
+                    <groupId>io.github.beehive-lab</groupId>
+                    <artifactId>tornado-nccl</artifactId>
+                    <version>${tornadovm.version}</version>
+                    <scope>provided</scope>
+                </dependency>
+                <!-- For running only: kept off the unit tests' class path (surefire above). -->
+                <dependency>
+                    <groupId>io.github.beehive-lab</groupId>
+                    <artifactId>tornado-drivers-common</artifactId>
+                    <version>${tornadovm.version}</version>
+                    <scope>provided</scope>
+                </dependency>
+                <dependency>
+                    <groupId>io.github.beehive-lab</groupId>
+                    <artifactId>tornado-drivers-metal</artifactId>
+                    <version>${tornadovm.version}</version>
+                    <scope>provided</scope>
+                </dependency>
+                <dependency>
+                    <groupId>io.github.beehive-lab</groupId>
+                    <artifactId>tornado-drivers-opencl</artifactId>
+                    <version>${tornadovm.version}</version>
+                    <scope>provided</scope>
+                </dependency>
+                <dependency>
+                    <groupId>io.github.beehive-lab</groupId>
+                    <artifactId>tornado-drivers-cuda</artifactId>
+                    <version>${tornadovm.version}</version>
+                    <scope>provided</scope>
                 </dependency>
             </dependencies>
+            <build>
+                <plugins>
+                    <!-- -P tornadovm-sdk names the SDK profile without the property that switches
+                             this one off, so both would apply: compiled against the SDK, then run
+                             from the staged Maven Central copy. The SDK profile, declared later,
+                             wins tornadovm.source, which is how this notices. -->
+                    <plugin>
+                        <groupId>org.apache.maven.plugins</groupId>
+                        <artifactId>maven-enforcer-plugin</artifactId>
+                        <executions>
+                            <execution>
+                                <id>one-tornadovm-source</id>
+                                <goals>
+                                    <goal>enforce</goal>
+                                </goals>
+                                <phase>validate</phase>
+                                <configuration>
+                                    <rules>
+                                        <requireProperty>
+                                            <property>tornadovm.source</property>
+                                            <regex>central</regex>
+                                            <regexMessage>Select the TornadoVM SDK with -Dtornadovm.sdk, not -P tornadovm-sdk: the profile alone leaves the Maven Central one active too, and the launchers would run Maven Central's TornadoVM with a jar built against the SDK.</regexMessage>
+                                        </requireProperty>
+                                    </rules>
+                                    <fail>true</fail>
+                                </configuration>
+                            </execution>
+                        </executions>
+                    </plugin>
+                    <!-- The argument files are read by the JVM, where a backslash inside quotes
+                             is an escape: write the staging path with forward slashes, which
+                             the module path accepts on Windows too. -->
+                    <plugin>
+                        <groupId>org.codehaus.mojo</groupId>
+                        <artifactId>build-helper-maven-plugin</artifactId>
+                        <version>3.6.0</version>
+                        <executions>
+                            <execution>
+                                <id>tornadovm-runtime-path</id>
+                                <goals>
+                                    <goal>regex-property</goal>
+                                </goals>
+                                <phase>initialize</phase>
+                                <configuration>
+                                    <name>tornadovm.runtime.path</name>
+                                    <value>${tornadovm.runtime.dir}</value>
+                                    <regex>\\</regex>
+                                    <replacement>/</replacement>
+                                    <failIfNoMatch>false</failIfNoMatch>
+                                </configuration>
+                            </execution>
+                            <!-- tornado.home in the argument files: ~/.tornadovm, TornadoVM's
+                                     own default when there is no SDK. -->
+                            <execution>
+                                <id>tornadovm-home-path</id>
+                                <goals>
+                                    <goal>regex-property</goal>
+                                </goals>
+                                <phase>initialize</phase>
+                                <configuration>
+                                    <name>tornadovm.home.path</name>
+                                    <value>${user.home}/.tornadovm</value>
+                                    <regex>\\</regex>
+                                    <replacement>/</replacement>
+                                    <failIfNoMatch>false</failIfNoMatch>
+                                </configuration>
+                            </execution>
+                            <!-- The X.Y.Z of the TornadoVM actually resolved, for tornadovm.properties:
+                                     tornadovm.version may be set directly, e.g. to a develop build
+                                     in ~/.m2 (8.2.1-jdk22plus-dev), and the launchers gate features
+                                     on the number. -->
+                            <execution>
+                                <id>tornadovm-number</id>
+                                <goals>
+                                    <goal>regex-property</goal>
+                                </goals>
+                                <phase>initialize</phase>
+                                <configuration>
+                                    <name>tornadovm.number</name>
+                                    <value>${tornadovm.version}</value>
+                                    <regex>^([0-9]+\.[0-9]+\.[0-9]+).*$</regex>
+                                    <replacement>$1</replacement>
+                                    <failIfNoMatch>false</failIfNoMatch>
+                                </configuration>
+                            </execution>
+                        </executions>
+                    </plugin>
+                    <plugin>
+                        <groupId>org.apache.maven.plugins</groupId>
+                        <artifactId>maven-dependency-plugin</artifactId>
+                        <version>3.8.1</version>
+                        <!-- Each execution copies the provided dependencies, TornadoVM's own included
+                                 (a third-party library a future TornadoVM release needs comes along),
+                                 except GraalVM's native-image API, the one provided dependency that is
+                                 not TornadoVM. Test-scope dependencies are not provided, so never copied.
+                                 The copy options are set per execution, never on the plugin: plugin-level
+                                 configuration also applies to dependency:* goals run from the command
+                                 line (dependency:build-classpath in scripts/regenerate-goldens.sh), and
+                                 would win over their -Dmdep.* options. -->
+                        <executions>
+                            <execution>
+                                <id>stage-tornadovm-common</id>
+                                <goals>
+                                    <goal>copy-dependencies</goal>
+                                </goals>
+                                <phase>generate-resources</phase>
+                                <configuration>
+                                    <outputDirectory>${tornadovm.runtime.dir}/common</outputDirectory>
+                                    <includeScope>provided</includeScope>
+                                    <excludeGroupIds>org.graalvm.sdk</excludeGroupIds>
+                                    <stripVersion>true</stripVersion>
+                                    <overWriteReleases>true</overWriteReleases>
+                                    <overWriteSnapshots>true</overWriteSnapshots>
+                                    <silent>true</silent>
+                                    <excludeArtifactIds>tornado-drivers-metal,tornado-mlx,tornado-drivers-cuda,tornado-cublas,tornado-cudnn,tornado-nccl,tornado-drivers-opencl</excludeArtifactIds>
+                                </configuration>
+                            </execution>
+                            <execution>
+                                <id>stage-tornadovm-metal</id>
+                                <goals>
+                                    <goal>copy-dependencies</goal>
+                                </goals>
+                                <phase>generate-resources</phase>
+                                <configuration>
+                                    <outputDirectory>${tornadovm.runtime.dir}/metal</outputDirectory>
+                                    <includeScope>provided</includeScope>
+                                    <excludeGroupIds>org.graalvm.sdk</excludeGroupIds>
+                                    <stripVersion>true</stripVersion>
+                                    <overWriteReleases>true</overWriteReleases>
+                                    <overWriteSnapshots>true</overWriteSnapshots>
+                                    <silent>true</silent>
+                                    <includeArtifactIds>tornado-drivers-metal,tornado-mlx</includeArtifactIds>
+                                </configuration>
+                            </execution>
+                            <execution>
+                                <id>stage-tornadovm-cuda</id>
+                                <goals>
+                                    <goal>copy-dependencies</goal>
+                                </goals>
+                                <phase>generate-resources</phase>
+                                <configuration>
+                                    <outputDirectory>${tornadovm.runtime.dir}/cuda</outputDirectory>
+                                    <includeScope>provided</includeScope>
+                                    <excludeGroupIds>org.graalvm.sdk</excludeGroupIds>
+                                    <stripVersion>true</stripVersion>
+                                    <overWriteReleases>true</overWriteReleases>
+                                    <overWriteSnapshots>true</overWriteSnapshots>
+                                    <silent>true</silent>
+                                    <includeArtifactIds>tornado-drivers-cuda,tornado-cublas,tornado-cudnn,tornado-nccl</includeArtifactIds>
+                                </configuration>
+                            </execution>
+                            <execution>
+                                <id>stage-tornadovm-opencl</id>
+                                <goals>
+                                    <goal>copy-dependencies</goal>
+                                </goals>
+                                <phase>generate-resources</phase>
+                                <configuration>
+                                    <outputDirectory>${tornadovm.runtime.dir}/opencl</outputDirectory>
+                                    <includeScope>provided</includeScope>
+                                    <excludeGroupIds>org.graalvm.sdk</excludeGroupIds>
+                                    <stripVersion>true</stripVersion>
+                                    <overWriteReleases>true</overWriteReleases>
+                                    <overWriteSnapshots>true</overWriteSnapshots>
+                                    <silent>true</silent>
+                                    <includeArtifactIds>tornado-drivers-opencl</includeArtifactIds>
+                                </configuration>
+                            </execution>
+                        </executions>
+                    </plugin>
+                    <plugin>
+                        <groupId>org.apache.maven.plugins</groupId>
+                        <artifactId>maven-resources-plugin</artifactId>
+                        <version>3.3.1</version>
+                        <executions>
+                            <execution>
+                                <id>stage-tornadovm-argfiles</id>
+                                <goals>
+                                    <goal>copy-resources</goal>
+                                </goals>
+                                <phase>generate-resources</phase>
+                                <configuration>
+                                    <outputDirectory>${tornadovm.runtime.dir}</outputDirectory>
+                                    <resources>
+                                        <resource>
+                                            <directory>src/main/tornadovm</directory>
+                                            <filtering>true</filtering>
+                                        </resource>
+                                    </resources>
+                                </configuration>
+                            </execution>
+                        </executions>
+                    </plugin>
+                </plugins>
+            </build>
+        </profile>
+
+        <!-- ─── TornadoVM SDK (-Dtornadovm.sdk) ─────────────────────────────────
+                 Compiles against the SDK at TORNADOVM_HOME instead of Maven Central: its modules
+                 on javac's and the unit tests' module path, checked by require-tornadovm-sdk, and
+                 -Paccel-tests starts from its tornado-argfile. It removes target/tornadovm, left
+                 by an earlier default build: the launchers start from it whenever it exists,
+                 and an SDK build must not then run on another TornadoVM.
+            ─────────────────────────────────────────────────────────────────────── -->
+        <profile>
+            <id>tornadovm-sdk</id>
+            <activation>
+                <property>
+                    <name>tornadovm.sdk</name>
+                </property>
+            </activation>
+            <properties>
+                <tornadovm.source>sdk</tornadovm.source>
+                <tornadovm.module.path>${tornadovm.sdk.modules}</tornadovm.module.path>
+                <tornadovm.add.modules>,tornado.api,tornado.runtime,tornado.cublas,tornado.cudnn,tornado.mlx${tornadovm.nccl.module}</tornadovm.add.modules>
+                <!-- The test JVM resolves the modules eagerly, so it also gets an SDK's vendored
+                         Graal, where one has it (share/java/graalJars; 8.x SDKs have none, and a
+                         missing module path entry is ignored). -->
+                <tornadovm.test.module.path>${tornadovm.module.path}${path.separator}${env.TORNADOVM_HOME}/share/java/graalJars</tornadovm.test.module.path>
+                <tornadovm.sdk.check.skip>false</tornadovm.sdk.check.skip>
+                <tornadovm.argfile>${env.TORNADOVM_HOME}/tornado-argfile</tornadovm.argfile>
+            </properties>
+            <build>
+                <plugins>
+                    <plugin>
+                        <groupId>org.apache.maven.plugins</groupId>
+                        <artifactId>maven-clean-plugin</artifactId>
+                        <version>3.4.0</version>
+                        <executions>
+                            <execution>
+                                <id>remove-staged-tornadovm</id>
+                                <goals>
+                                    <goal>clean</goal>
+                                </goals>
+                                <phase>initialize</phase>
+                                <configuration>
+                                    <excludeDefaultDirectories>true</excludeDefaultDirectories>
+                                    <filesets>
+                                        <fileset>
+                                            <directory>${tornadovm.runtime.dir}</directory>
+                                        </fileset>
+                                    </filesets>
+                                </configuration>
+                            </execution>
+                        </executions>
+                    </plugin>
+                </plugins>
+            </build>
+        </profile>
+
+        <!-- The accelerator tests' default backend on macOS. -->
+        <profile>
+            <id>macos</id>
+            <activation>
+                <os>
+                    <family>mac</family>
+                </os>
+            </activation>
+            <properties>
+                <accel.backend>metal</accel.backend>
+            </properties>
         </profile>
 
         <!-- Spotless: Code formatting and style checking (Optional)

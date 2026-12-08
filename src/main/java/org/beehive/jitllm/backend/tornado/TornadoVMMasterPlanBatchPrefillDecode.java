@@ -247,6 +247,25 @@ public class TornadoVMMasterPlanBatchPrefillDecode implements BatchPrefillDecode
                 roles);
     }
 
+    /** Graphs whose task graph already holds this plan's grid scheduler, by graph index. */
+    private final java.util.BitSet gridBound = new java.util.BitSet();
+
+    /**
+     * Graph {@code graphIndex} selected, with this plan's grid scheduler. The scheduler is bound to
+     * a task graph on its first selection only: the task graph keeps it, and {@code withGraph}
+     * re-applies the plan's own, this one, the only scheduler this plan sets. Binding it again on
+     * every execution re-checks every grid name against the graph's tasks, a quarter of a
+     * millisecond a token across the decode graphs.
+     */
+    private TornadoExecutionPlan boundGraph(int graphIndex) {
+        TornadoExecutionPlan plan = executionPlan.withGraph(graphIndex);
+        if (gridBound.get(graphIndex)) {
+            return plan;
+        }
+        gridBound.set(graphIndex);
+        return plan.withGridScheduler(batchPrefillDecodeForwardPlan.getGridScheduler());
+    }
+
     @Override
     public TornadoExecutionPlan createExecutionPlan() {
         DataType weightType = model.weights().dataType();
@@ -279,10 +298,7 @@ public class TornadoVMMasterPlanBatchPrefillDecode implements BatchPrefillDecode
         }
 
         for (int i = taskGraphLayout.firstInferenceIdx(); i <= taskGraphLayout.logitsIdx(); i++) {
-            var g =
-                    executionPlan
-                            .withGraph(i)
-                            .withGridScheduler(batchPrefillDecodeForwardPlan.getGridScheduler());
+            var g = boundGraph(i);
             if (CUDA_GRAPHS) {
                 g.withCUDAGraph();
             }
@@ -301,10 +317,7 @@ public class TornadoVMMasterPlanBatchPrefillDecode implements BatchPrefillDecode
     // @formatter:off
     @Override
     public void tornadoVMForwardBatchPrefill() {
-        var batchAct =
-                executionPlan
-                        .withGraph(taskGraphLayout.batchActivationIdx())
-                        .withGridScheduler(batchPrefillDecodeForwardPlan.getGridScheduler());
+        var batchAct = boundGraph(taskGraphLayout.batchActivationIdx());
         if (CUDA_GRAPHS) {
             batchAct.withCUDAGraph();
         }
@@ -314,10 +327,7 @@ public class TornadoVMMasterPlanBatchPrefillDecode implements BatchPrefillDecode
         // graph, and the layout is what knows how many that leaves. Identical to a loop over
         // layers whenever it builds one graph each.
         for (int g = 0; g < taskGraphLayout.batchLayerGraphs(); g++) {
-            var batchLayer =
-                    executionPlan
-                            .withGraph(taskGraphLayout.batchLayerIdx(g))
-                            .withGridScheduler(batchPrefillDecodeForwardPlan.getGridScheduler());
+            var batchLayer = boundGraph(taskGraphLayout.batchLayerIdx(g));
             if (CUDA_GRAPHS) {
                 batchLayer.withCUDAGraph();
             }
@@ -339,20 +349,14 @@ public class TornadoVMMasterPlanBatchPrefillDecode implements BatchPrefillDecode
     // @formatter:off
     @Override
     public void tornadoVMForwardBatchPrefillFallback() {
-        var batchAct =
-                executionPlan
-                        .withGraph(taskGraphLayout.batchActivationIdx())
-                        .withGridScheduler(batchPrefillDecodeForwardPlan.getGridScheduler());
+        var batchAct = boundGraph(taskGraphLayout.batchActivationIdx());
         if (CUDA_GRAPHS) {
             batchAct.withCUDAGraph();
         }
         metrics.report(batchAct.execute());
 
         for (int g = 0; g < taskGraphLayout.fallbackLayerGraphs(); g++) {
-            var layer =
-                    executionPlan
-                            .withGraph(taskGraphLayout.fallbackLayerIdx(g))
-                            .withGridScheduler(batchPrefillDecodeForwardPlan.getGridScheduler());
+            var layer = boundGraph(taskGraphLayout.fallbackLayerIdx(g));
             if (CUDA_GRAPHS) {
                 layer.withCUDAGraph();
             }
@@ -394,20 +398,14 @@ public class TornadoVMMasterPlanBatchPrefillDecode implements BatchPrefillDecode
                                 executionPlan
                                         .withGraph(taskGraphLayout.batchLayerIdx(g))
                                         .transferToDevice(arrays));
-        var batchAct =
-                executionPlan
-                        .withGraph(taskGraphLayout.batchActivationIdx())
-                        .withGridScheduler(batchPrefillDecodeForwardPlan.getGridScheduler());
+        var batchAct = boundGraph(taskGraphLayout.batchActivationIdx());
         if (CUDA_GRAPHS) {
             batchAct.withCUDAGraph();
         }
         metrics.report(batchAct.execute());
 
         for (int g = 0; g < taskGraphLayout.narrowLayerGraphs(); g++) {
-            var layer =
-                    executionPlan
-                            .withGraph(taskGraphLayout.narrowLayerIdx(g))
-                            .withGridScheduler(batchPrefillDecodeForwardPlan.getGridScheduler());
+            var layer = boundGraph(taskGraphLayout.narrowLayerIdx(g));
             if (CUDA_GRAPHS) {
                 layer.withCUDAGraph();
             }
@@ -429,10 +427,7 @@ public class TornadoVMMasterPlanBatchPrefillDecode implements BatchPrefillDecode
         state.workspace.temp.clear();
         state.workspace.tempFFN.clear();
 
-        var decodeAct =
-                executionPlan
-                        .withGraph(taskGraphLayout.decodeActivationIdx())
-                        .withGridScheduler(batchPrefillDecodeForwardPlan.getGridScheduler());
+        var decodeAct = boundGraph(taskGraphLayout.decodeActivationIdx());
         if (CUDA_GRAPHS) {
             decodeAct.withCUDAGraph();
         }
@@ -442,10 +437,7 @@ public class TornadoVMMasterPlanBatchPrefillDecode implements BatchPrefillDecode
         // and the layout is what knows how many graphs that leaves. Identical to a loop over
         // layers for every family that builds one graph each.
         for (int g = 0; g < taskGraphLayout.decodeLayerGraphs(); g++) {
-            var decodeLayer =
-                    executionPlan
-                            .withGraph(taskGraphLayout.decodeLayerGraphIdx(g))
-                            .withGridScheduler(batchPrefillDecodeForwardPlan.getGridScheduler());
+            var decodeLayer = boundGraph(taskGraphLayout.decodeLayerGraphIdx(g));
             if (CUDA_GRAPHS) {
                 decodeLayer.withCUDAGraph();
             }
@@ -455,10 +447,7 @@ public class TornadoVMMasterPlanBatchPrefillDecode implements BatchPrefillDecode
         state.workspace.tempLogits.clear();
         // Not wrapLogits: the logits graph uploads it once and overwrites all of it every token.
 
-        var logits =
-                executionPlan
-                        .withGraph(taskGraphLayout.logitsIdx())
-                        .withGridScheduler(batchPrefillDecodeForwardPlan.getGridScheduler());
+        var logits = boundGraph(taskGraphLayout.logitsIdx());
         if (CUDA_GRAPHS) {
             logits.withCUDAGraph();
         }

@@ -68,9 +68,12 @@ Pushing a tag by hand does not deploy anything: no workflow is triggered by tags
 
 When TornadoVM publishes a release, its pipeline dispatches `tornadovm-release` to this
 repository and **Bump TornadoVM version** opens a PR that moves `tornadovm.release.version`
-in `pom.xml` (the dependency of `-P release` builds) to it. Run it manually with `version`
-`X.Y.Z` to do the same for a given release. Development builds are not affected: they compile
-against the SDK at `TORNADOVM_HOME`.
+in `pom.xml` to it. Run it manually with `version` `X.Y.Z` to do the same for a given release.
+That property is what `-P release` builds depend on and what every default build resolves from
+Maven Central and runs from `target/tornadovm`, so merging the PR changes what users of
+`./mvnw package` and `./jitllm` run; CI's `build-maven-central` job runs it on every backend.
+Builds with `-Dtornadovm.sdk` (CI's develop jobs) are not affected: they compile against the SDK
+at `TORNADOVM_HOME`.
 
 ## 🔐 Required Secrets
 

@@ -609,70 +609,7 @@ public final class TransformerComputeKernelsQ6_K {
         int rowByteOffset = rowId * (n / QK_K) * BLOCK_BYTES;
         float sum = 0.0f;
         for (int unit = lane; unit < n / 32; unit += 32) {
-            int half = unit / 4;
-            int posInGroup = (unit - half * 4) * 8;
-            int blockIdx = half / 2;
-            int halfIndex = half - blockIdx * 2;
-            int blockByteOffset = rowByteOffset + blockIdx * BLOCK_BYTES;
-            float scale = w.getHalfFloat(blockByteOffset + D_OFFSET).getFloat32();
-
-            int scaleAt = blockByteOffset + SCALES_OFFSET + halfIndex * 8 + posInGroup / 16;
-            float dScale0 = scale * signedByte(w, scaleAt);
-            float dScale1 = scale * signedByte(w, scaleAt + 2);
-            float dScale2 = scale * signedByte(w, scaleAt + 4);
-            float dScale3 = scale * signedByte(w, scaleAt + 6);
-
-            int qlAt = blockByteOffset + halfIndex * 64 + posInGroup;
-            int qhAt = blockByteOffset + QH_OFFSET + halfIndex * 32 + posInGroup;
-            int xAt = blockIdx * QK_K + halfIndex * 128 + posInGroup;
-            float sum0 = 0.0f;
-            float sum1 = 0.0f;
-            float sum2 = 0.0f;
-            float sum3 = 0.0f;
-            for (int k = 0; k < 8; k += 4) {
-                int ql1Word =
-                        (w.getHalfFloat(qlAt + k).getHalfFloatValue() & 0xFFFF)
-                                | ((w.getHalfFloat(qlAt + k + 2).getHalfFloatValue() & 0xFFFF)
-                                        << 16);
-                int ql2Word =
-                        (w.getHalfFloat(qlAt + 32 + k).getHalfFloatValue() & 0xFFFF)
-                                | ((w.getHalfFloat(qlAt + 34 + k).getHalfFloatValue() & 0xFFFF)
-                                        << 16);
-                int qhWord =
-                        (w.getHalfFloat(qhAt + k).getHalfFloatValue() & 0xFFFF)
-                                | ((w.getHalfFloat(qhAt + k + 2).getHalfFloatValue() & 0xFFFF)
-                                        << 16);
-                int raw0 = (ql1Word & 0x0F0F0F0F) | ((qhWord & 0x03030303) << 4);
-                int raw1 = (ql2Word & 0x0F0F0F0F) | (((qhWord >>> 2) & 0x03030303) << 4);
-                int raw2 = ((ql1Word >>> 4) & 0x0F0F0F0F) | (((qhWord >>> 4) & 0x03030303) << 4);
-                int raw3 = ((ql2Word >>> 4) & 0x0F0F0F0F) | (((qhWord >>> 6) & 0x03030303) << 4);
-                // Four activations per load: xAt is a multiple of 8.
-                Float4 x0 = x.getFloat4(xAt + k);
-                Float4 x1 = x.getFloat4(xAt + 32 + k);
-                Float4 x2 = x.getFloat4(xAt + 64 + k);
-                Float4 x3 = x.getFloat4(xAt + 96 + k);
-                sum0 +=
-                        ((raw0 & 0xFF) - 32) * x0.getX()
-                                + (((raw0 >>> 8) & 0xFF) - 32) * x0.getY()
-                                + (((raw0 >>> 16) & 0xFF) - 32) * x0.getZ()
-                                + ((raw0 >>> 24) - 32) * x0.getW();
-                sum1 +=
-                        ((raw1 & 0xFF) - 32) * x1.getX()
-                                + (((raw1 >>> 8) & 0xFF) - 32) * x1.getY()
-                                + (((raw1 >>> 16) & 0xFF) - 32) * x1.getZ()
-                                + ((raw1 >>> 24) - 32) * x1.getW();
-                sum2 +=
-                        ((raw2 & 0xFF) - 32) * x2.getX()
-                                + (((raw2 >>> 8) & 0xFF) - 32) * x2.getY()
-                                + (((raw2 >>> 16) & 0xFF) - 32) * x2.getZ()
-                                + ((raw2 >>> 24) - 32) * x2.getW();
-                sum3 +=
-                        ((raw3 & 0xFF) - 32) * x3.getX()
-                                + (((raw3 >>> 8) & 0xFF) - 32) * x3.getY()
-                                + (((raw3 >>> 16) & 0xFF) - 32) * x3.getZ()
-                                + ((raw3 >>> 24) - 32) * x3.getW();
-            }
-            sum += dScale0 * sum0 + dScale1 * sum1 + dScale2 * sum2 + dScale3 * sum3;
+            sum += warpUnitDot(w, rowByteOffset, unit, x);
         }
         sum += context.simdShuffleDown(sum, 16);
         sum += context.simdShuffleDown(sum, 8);
@@ -680,6 +617,103 @@ public final class TransformerComputeKernelsQ6_K {
         sum += context.simdShuffleDown(sum, 2);
         sum += context.simdShuffleDown(sum, 1);
         if (lane == 0) {
+            output.set(rowId, sum);
+        }
+    }
+
+    /**
+     * One lane's unit of {@link #matrixVectorQ6_KWarp}: the 32 weights of row {@code rowByteOffset}
+     * from unit {@code unit} (eight consecutive positions of each of the four 32-weight groups of
+     * one half-block) dotted with {@code x}.
+     */
+    private static float warpUnitDot(ByteArray w, int rowByteOffset, int unit, FloatArray x) {
+        int half = unit / 4;
+        int posInGroup = (unit - half * 4) * 8;
+        int blockIdx = half / 2;
+        int halfIndex = half - blockIdx * 2;
+        int blockByteOffset = rowByteOffset + blockIdx * BLOCK_BYTES;
+        float scale = w.getHalfFloat(blockByteOffset + D_OFFSET).getFloat32();
+
+        int scaleAt = blockByteOffset + SCALES_OFFSET + halfIndex * 8 + posInGroup / 16;
+        float dScale0 = scale * signedByte(w, scaleAt);
+        float dScale1 = scale * signedByte(w, scaleAt + 2);
+        float dScale2 = scale * signedByte(w, scaleAt + 4);
+        float dScale3 = scale * signedByte(w, scaleAt + 6);
+
+        int qlAt = blockByteOffset + halfIndex * 64 + posInGroup;
+        int qhAt = blockByteOffset + QH_OFFSET + halfIndex * 32 + posInGroup;
+        int xAt = blockIdx * QK_K + halfIndex * 128 + posInGroup;
+        float sum0 = 0.0f;
+        float sum1 = 0.0f;
+        float sum2 = 0.0f;
+        float sum3 = 0.0f;
+        for (int k = 0; k < 8; k += 4) {
+            int ql1Word =
+                    (w.getHalfFloat(qlAt + k).getHalfFloatValue() & 0xFFFF)
+                            | ((w.getHalfFloat(qlAt + k + 2).getHalfFloatValue() & 0xFFFF) << 16);
+            int ql2Word =
+                    (w.getHalfFloat(qlAt + 32 + k).getHalfFloatValue() & 0xFFFF)
+                            | ((w.getHalfFloat(qlAt + 34 + k).getHalfFloatValue() & 0xFFFF) << 16);
+            int qhWord =
+                    (w.getHalfFloat(qhAt + k).getHalfFloatValue() & 0xFFFF)
+                            | ((w.getHalfFloat(qhAt + k + 2).getHalfFloatValue() & 0xFFFF) << 16);
+            int raw0 = (ql1Word & 0x0F0F0F0F) | ((qhWord & 0x03030303) << 4);
+            int raw1 = (ql2Word & 0x0F0F0F0F) | (((qhWord >>> 2) & 0x03030303) << 4);
+            int raw2 = ((ql1Word >>> 4) & 0x0F0F0F0F) | (((qhWord >>> 4) & 0x03030303) << 4);
+            int raw3 = ((ql2Word >>> 4) & 0x0F0F0F0F) | (((qhWord >>> 6) & 0x03030303) << 4);
+            // Four activations per load: xAt is a multiple of 8.
+            Float4 x0 = x.getFloat4(xAt + k);
+            Float4 x1 = x.getFloat4(xAt + 32 + k);
+            Float4 x2 = x.getFloat4(xAt + 64 + k);
+            Float4 x3 = x.getFloat4(xAt + 96 + k);
+            sum0 +=
+                    ((raw0 & 0xFF) - 32) * x0.getX()
+                            + (((raw0 >>> 8) & 0xFF) - 32) * x0.getY()
+                            + (((raw0 >>> 16) & 0xFF) - 32) * x0.getZ()
+                            + ((raw0 >>> 24) - 32) * x0.getW();
+            sum1 +=
+                    ((raw1 & 0xFF) - 32) * x1.getX()
+                            + (((raw1 >>> 8) & 0xFF) - 32) * x1.getY()
+                            + (((raw1 >>> 16) & 0xFF) - 32) * x1.getZ()
+                            + ((raw1 >>> 24) - 32) * x1.getW();
+            sum2 +=
+                    ((raw2 & 0xFF) - 32) * x2.getX()
+                            + (((raw2 >>> 8) & 0xFF) - 32) * x2.getY()
+                            + (((raw2 >>> 16) & 0xFF) - 32) * x2.getZ()
+                            + ((raw2 >>> 24) - 32) * x2.getW();
+            sum3 +=
+                    ((raw3 & 0xFF) - 32) * x3.getX()
+                            + (((raw3 >>> 8) & 0xFF) - 32) * x3.getY()
+                            + (((raw3 >>> 16) & 0xFF) - 32) * x3.getZ()
+                            + ((raw3 >>> 24) - 32) * x3.getW();
+        }
+        return dScale0 * sum0 + dScale1 * sum1 + dScale2 * sum2 + dScale3 * sum3;
+    }
+
+    // @formatter:off
+    /**
+     * {@link #matrixVectorQ6_KWarp} for rows of fewer than 32 units ({@code n < 1024}, a power of
+     * two): {@code 32 / units} rows share a warp, {@code units = n / 32} lanes each, so no lane is
+     * left without a unit. Each row's lanes are reduced by shuffles within their group. Example:
+     * the {@code qwen4exp} hyper-connection up projection, rows of one block (8 units), four rows a
+     * warp. Worker: {@code ceil(d / (WARP_ROWS_PER_GROUP * 32 / units)) * 256} lanes, local 256.
+     */
+    // @formatter:on
+    public static void matrixVectorQ6_KWarpShortRows(
+            KernelContext context, FloatArray x, FloatArray output, ByteArray w, int n, int d) {
+        int units = n / 32;
+        int warp = context.localIdx >> 5;
+        int lane = context.localIdx & 31;
+        int rowId = (context.groupIdx * WARP_ROWS_PER_GROUP + warp) * (32 / units) + lane / units;
+        int unit = lane & (units - 1);
+        float sum = 0.0f;
+        if (rowId < d) {
+            sum = warpUnitDot(w, rowId * (n / QK_K) * BLOCK_BYTES, unit, x);
+        }
+        for (int offset = units >> 1; offset > 0; offset >>= 1) {
+            sum += context.simdShuffleDown(sum, offset);
+        }
+        if (unit == 0 && rowId < d) {
             output.set(rowId, sum);
         }
     }

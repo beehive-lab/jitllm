@@ -117,6 +117,9 @@ public enum DataType {
      */
     IQ4_XS(true),
 
+    /** ggml's non-linear 4-bit format: blocks of 32, one FP16 scale each. */
+    IQ4_NL(true),
+
     /**
      * OCP microscaling FP4: 32 E2M1 values sharing one E8M0 power-of-two scale, 17 bytes per block.
      * gpt-oss ships its expert weights in it.
