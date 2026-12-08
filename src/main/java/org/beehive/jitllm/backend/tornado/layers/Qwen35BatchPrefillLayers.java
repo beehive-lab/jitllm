@@ -29,6 +29,9 @@ import org.beehive.jitllm.backend.tornado.kernels.Qwen35MMAKernels;
 import org.beehive.jitllm.backend.tornado.kernels.Qwen4ExpKernels;
 import org.beehive.jitllm.backend.tornado.kernels.FragmentAttentionKernels;
 import org.beehive.jitllm.backend.tornado.kernels.FragmentGemmKernels;
+import org.beehive.jitllm.backend.tornado.kernels.TransformerComputeKernelsIQ4_XS;
+import org.beehive.jitllm.backend.tornado.kernels.TransformerComputeKernelsQ6_K;
+import org.beehive.jitllm.backend.tornado.kernels.TransformerComputeKernelsQ4_K;
 import org.beehive.jitllm.backend.tornado.kernels.TensorCoreAttentionKernels;
 import org.beehive.jitllm.backend.tornado.kernels.TransformerBatchPrefillKernels;
 import org.beehive.jitllm.backend.tornado.kernels.TransformerBatchPrefillSimdgroupKernels;
@@ -873,6 +876,7 @@ public class Qwen35BatchPrefillLayers
                 TornadoTensor tensor = p.tensor(layer);
                 if (tensor != null
                         && (kQuantPair(tensor, null, p.outputs(), p.inputs())
+                                || kFragmentEligibleShape(tensor, p.outputs(), p.inputs())
                                 || (tensor.dataType() == DataType.Q8_0
                                         && q8FragmentShape(p.outputs(), p.inputs())))) {
                     halves = Math.max(halves, (long) p.outputs() * p.inputs());
@@ -1287,6 +1291,10 @@ public class Qwen35BatchPrefillLayers
             sharedProjection(graph, layer, task, w, xBatch, outBatch, n, d, residual);
             return;
         }
+        if (kFragmentEligible(w, xBatch, d, n)) {
+            kFragmentProjection(graph, layer, task, w, xBatch, outBatch, n, d, residual);
+            return;
+        }
         if (kQuantPair(w, xBatch, d, n)) {
             kQuantProjection(graph, layer, task, w, xBatch, outBatch, n, d, residual);
             return;
@@ -1698,6 +1706,121 @@ public class Qwen35BatchPrefillLayers
                     b,
                     0,
                     n * d);
+        }
+        graph.task(
+                task,
+                FragmentGemmKernels::gemm,
+                context,
+                a,
+                b,
+                residual ? state.workspace.wrapFFNDownBatch : outBatch,
+                batchSize,
+                d,
+                n,
+                1,
+                d,
+                0);
+        if (residual) {
+            residualPass(graph, layer, task.replace("_proj", "_residual"));
+        }
+    }
+
+    /** {@link #kFragmentEligible}'s weight and shape conditions, before the scratch is sized. */
+    private boolean kFragmentEligibleShape(TornadoTensor w, int outputs, int k) {
+        return kFragmentType(w.dataType()) && q8FragmentShape(outputs, k) && k % 256 == 0;
+    }
+
+    /** Whether {@code type} has a row-major FP16 decoder for {@link #kFragmentProjection}. */
+    private static boolean kFragmentType(DataType type) {
+        return type == DataType.Q4_K
+                || type == DataType.Q5_K
+                || type == DataType.Q6_K
+                || type == DataType.IQ4_XS;
+    }
+
+    /**
+     * Whether a K-quant or IQ4_XS projection runs on matrix fragments: the Q8_0 fragment shape, in
+     * whole 256-weight super-blocks, with the weight fitting the shared scratch.
+     */
+    private boolean kFragmentEligible(TornadoTensor w, FloatArray xBatch, int outputs, int k) {
+        return kFragmentType(w.dataType())
+                && q8FragmentShape(outputs, k)
+                && k % 256 == 0
+                && state.workspace.wrapDequantScratchFP16 != null
+                && (long) outputs * k <= state.workspace.wrapDequantScratchFP16.getSize()
+                && (xBatch == null || fp16Readable(xBatch, k));
+    }
+
+    /**
+     * {@code out (+)= w . x} for a K-quant or IQ4_XS {@code w} on matrix fragments: the weight
+     * decoded to FP16 into the shared scratch in its row-major order for every chunk, then the
+     * fragment GEMM, as {@link #q8FragmentProjection} does for Q8_0.
+     */
+    private void kFragmentProjection(
+            TaskGraph graph,
+            int layer,
+            String task,
+            TornadoTensor w,
+            FloatArray xBatch,
+            FloatArray outBatch,
+            int n,
+            int d,
+            boolean residual) {
+        String qualified = family.batchLayer(layer) + "." + task;
+        HalfFloatArray a = fp16Input(graph, layer, task, xBatch, n);
+        HalfFloatArray b = state.workspace.wrapDequantScratchFP16;
+        gemmTasks.put(qualified, d);
+        int elements = n * d;
+        switch (w.dataType()) {
+            case Q4_K -> {
+                dequantTasks.put(qualified + "_dequant", elements / 4);
+                graph.task(
+                        task + "_dequant",
+                        TransformerComputeKernelsQ4_K::dequantizeQ4_KToFP16,
+                        context,
+                        w.asByteArray(),
+                        b,
+                        0,
+                        elements);
+            }
+            case Q5_K -> {
+                dequantTasks.put(qualified + "_dequant", elements);
+                graph.task(
+                        task + "_dequant",
+                        TransformerComputeKernelsQ5_K::dequantizeQ5_KToFP16,
+                        context,
+                        w.asByteArray(),
+                        b,
+                        0,
+                        elements);
+            }
+            case Q6_K -> {
+                dequantTasks.put(qualified + "_dequant", elements / 4);
+                graph.task(
+                        task + "_dequant",
+                        TransformerComputeKernelsQ6_K::dequantizeQ6_KToFP16,
+                        context,
+                        w.asByteArray(),
+                        b,
+                        0,
+                        elements);
+            }
+            default -> {
+                // The decode-once kernel with the flag that is never set: it decodes every chunk.
+                dequantTasks.put(
+                        qualified + "_dequant",
+                        Math.min(elements, TransformerBatchPrefillKernels.DECODE_ONCE_LANES));
+                graph.task(
+                        task + "_dequant",
+                        TransformerComputeKernelsIQ4_XS::dequantizeIQ4_XSToFP16Once,
+                        context,
+                        w.asByteArray(),
+                        b,
+                        0,
+                        elements,
+                        neverDecoded,
+                        0);
+            }
         }
         graph.task(
                 task,
