@@ -129,6 +129,31 @@ public record Gemma4Configuration(
         return maxKeyValueDim();
     }
 
+    /** Each layer that owns a cache at its own width; the shared layers reuse one and add none. */
+    @Override
+    public long keyValueElementsPerPosition() {
+        long total = 0;
+        for (int l = 0; l < numberOfLayers; l++) {
+            if (hasOwnKv(l)) total += keyValueDim(l);
+        }
+        return total;
+    }
+
+    @Override
+    public int widestFeedForwardLength() {
+        return maxFeedForwardLength();
+    }
+
+    @Override
+    public int widestHeadSize() {
+        return maxHeadDim();
+    }
+
+    @Override
+    public int queryWidth() {
+        return numberOfHeads * maxHeadDim();
+    }
+
     /** Whether the model carries per-layer input embeddings (E2B does; the 31B does not). */
     public boolean hasPerLayerEmbeddings() {
         return embeddingLengthPerLayer > 0;

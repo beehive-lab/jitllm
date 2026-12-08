@@ -81,6 +81,34 @@ public interface Configuration {
         return numberOfLayers();
     }
 
+    // The four sizes below describe buffers for a memory prediction. Each default is the
+    // expression the prediction used before it asked the configuration, so a family whose layers
+    // share one shape predicts exactly what it did; a family whose layers differ (Gemma 4, whose
+    // kvDim(), hiddenDim() and headSize() refuse to answer) states its own.
+
+    /**
+     * Key (or value) elements one token adds across every layer that keeps its own cache: {@link
+     * #keyValueLayerCount()} × {@link #kvDim()} where the layers share one width.
+     */
+    default long keyValueElementsPerPosition() {
+        return (long) keyValueLayerCount() * kvDim();
+    }
+
+    /** The widest feed-forward of any layer, which a buffer every layer shares must hold. */
+    default int widestFeedForwardLength() {
+        return hiddenDim();
+    }
+
+    /** The widest attention head of any layer, which a buffer every layer shares must hold. */
+    default int widestHeadSize() {
+        return headSize();
+    }
+
+    /** The width of the widest layer's query projection. */
+    default int queryWidth() {
+        return kvDim() * numberOfHeads() / numberOfKeyValueHeads();
+    }
+
     // @formatter:off
     /**
      * How many of a layout's graph families actually <b>bind</b> the per-layer weights.
