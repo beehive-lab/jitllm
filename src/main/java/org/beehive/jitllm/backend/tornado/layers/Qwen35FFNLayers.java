@@ -714,7 +714,20 @@ public class Qwen35FFNLayers
                 }
             }
             case IQ4_XS -> {
-                if (packedIQ4_XS && residual) {
+                if (simdgroupIQ4_XS()) {
+                    // Four rows per SIMD group, float activation, as the Q4_K kernel above.
+                    simdgroupIQ4_XSTasks.add(layer + "." + task);
+                    graph.task(
+                            tn(task),
+                            TransformerComputeKernelsIQ4_XS::matrixVectorIQ4_XSSimdgroup,
+                            context,
+                            x,
+                            out,
+                            w.asByteArray(),
+                            n,
+                            d,
+                            residual ? 1 : 0);
+                } else if (packedIQ4_XS && residual) {
                     graph.task(
                             tn(task),
                             TransformerComputeKernelsIQ4_XS::matrixVectorGenericWithResidualIQ4_XSDP4A,
@@ -2622,6 +2635,18 @@ public class Qwen35FFNLayers
                 && SchedulerDetectionService.isSubgroupShuffle32Supported();
     }
 
+    /** The decode tasks on {@code matrixVectorIQ4_XSSimdgroup}. */
+    private final java.util.Set<String> simdgroupIQ4_XSTasks = new java.util.HashSet<>();
+
+    /**
+     * Whether IQ4_XS projections run the SIMD-group kernel: where a 32-lane shuffle is verified,
+     * unless {@code -Djitllm.iq4xs.simdgroup=false}.
+     */
+    private static boolean simdgroupIQ4_XS() {
+        return SchedulerDetectionService.isSubgroupShuffle32Supported()
+                && !"false".equalsIgnoreCase(System.getProperty("jitllm.iq4xs.simdgroup"));
+    }
+
     /**
      * {@link #matVecWorker}, or the prepacked kernels' grid where the task's weight is prepacked.
      */
@@ -2630,6 +2655,12 @@ public class Qwen35FFNLayers
             int rowsPerGroup = Gemma4Kernels.WARP_ROWS_PER_GROUP;
             return WorkerGridFactory.genericWorker(
                     (rows + rowsPerGroup - 1) / rowsPerGroup * 256, 256);
+        }
+        if (simdgroupIQ4_XSTasks.contains(layer + "." + task)) {
+            int rowsPerGroup = TransformerComputeKernelsIQ4_XS.SIMDGROUP_GROUP_ROWS;
+            int threads = 32 * TransformerComputeKernelsIQ4_XS.SIMDGROUPS;
+            return WorkerGridFactory.genericWorker(
+                    (rows + rowsPerGroup - 1) / rowsPerGroup * threads, threads);
         }
         if (simdgroupQ4_KTasks().contains(layer + "." + task)) {
             int rowsPerGroup = TransformerComputeKernelsQ4_K.SIMDGROUP_GROUP_ROWS;
