@@ -177,7 +177,9 @@ public class Qwen35MoeBatchKernelsAccelTest {
                                 logits,
                                 batchInfo,
                                 dim,
-                                experts)
+                                experts,
+                                1,
+                                0)
                         .task(
                                 "sg",
                                 Qwen35MoeBatchKernels::sharedGateBatch,
@@ -196,7 +198,9 @@ public class Qwen35MoeBatchKernelsAccelTest {
                                 weights,
                                 batchInfo,
                                 experts,
-                                used)
+                                used,
+                                1,
+                                0)
                         .task(
                                 "g",
                                 Qwen35MoeBatchKernels::groupByExpert,

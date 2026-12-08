@@ -66,6 +66,7 @@ public final class Allowlists {
                     "org.beehive.jitllm.model.qwen2.Qwen2MoE",
                     "org.beehive.jitllm.model.qwen3.Qwen3",
                     "org.beehive.jitllm.model.qwen35.Qwen35",
+                    "org.beehive.jitllm.model.qwen4exp.Qwen4Exp",
                     "org.beehive.jitllm.model.loader.AbstractModelLoader",
                     "org.beehive.jitllm.model.loader.DeepSeek2ModelLoader",
                     "org.beehive.jitllm.model.loader.DevstralModelLoader",
@@ -80,7 +81,8 @@ public final class Allowlists {
                     "org.beehive.jitllm.model.loader.Qwen2ModelLoader",
                     "org.beehive.jitllm.model.loader.Qwen2MoEModelLoader",
                     "org.beehive.jitllm.model.loader.Qwen35ModelLoader",
-                    "org.beehive.jitllm.model.loader.Qwen3ModelLoader");
+                    "org.beehive.jitllm.model.loader.Qwen3ModelLoader",
+                    "org.beehive.jitllm.model.loader.Qwen4ExpModelLoader");
 
     /** Rule 5 — loaded-model types with non-final fields. */
     public static final Set<String> RULE_5 =
@@ -147,6 +149,7 @@ public final class Allowlists {
                     "org.beehive.jitllm.tensor.standard.Q5_KFloatTensor",
                     "org.beehive.jitllm.tensor.standard.Q6_KFloatTensor",
                     "org.beehive.jitllm.tensor.standard.IQ4_XSFloatTensor",
+                    "org.beehive.jitllm.tensor.standard.IQ4_NLFloatTensor",
                     "org.beehive.jitllm.tensor.standard.MXFP4FloatTensor",
                     "org.beehive.jitllm.tensor.standard.Q8_0FloatTensor",
                     "org.beehive.jitllm.backend.tornado.tensor.TornadoTensor",

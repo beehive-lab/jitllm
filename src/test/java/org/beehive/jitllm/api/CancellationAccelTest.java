@@ -29,6 +29,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.beehive.jitllm.golden.GoldenFixture;
 import org.beehive.jitllm.golden.GoldenFixture.Fixture;
+import org.beehive.jitllm.golden.TupleInfo;
 import org.beehive.jitllm.runtime.policy.StorageOptions;
 import org.junit.Test;
 
@@ -211,8 +212,8 @@ public class CancellationAccelTest {
         }
         if (gpu) {
             assumeTrue(
-                    "GPU cases need a TornadoVM SDK (TORNADOVM_HOME)",
-                    System.getenv("TORNADOVM_HOME") != null);
+                    "GPU cases need TornadoVM on the module path (-Paccel-tests)",
+                    TupleInfo.tornadoVmStarted());
         }
         String previous = System.getProperty(GPU_PROPERTY);
         System.setProperty(GPU_PROPERTY, Boolean.toString(gpu));

@@ -1,6 +1,6 @@
 ---
 name: build-tornado
-description: Build a TornadoVM SDK for jitllm. Use when TORNADOVM_HOME is unset, points at the wrong JDK line or backend, or at a TornadoVM older than 8.0.
+description: Build a TornadoVM SDK for jitllm's -Dtornadovm.sdk builds. Use when you need TornadoVM develop (APIs no release has yet) or HIP, and TORNADOVM_HOME is unset or points at the wrong JDK line, backend or revision. A default jitllm build needs no SDK.
 license: Apache-2.0
 metadata:
   author: TornadoVM Team
@@ -8,19 +8,25 @@ metadata:
 
 # Build TornadoVM
 
-One SDK per (JDK line, backend). jitllm compiles against whatever SDK `TORNADOVM_HOME`
-points at, from TornadoVM 8.1 on. A released SDK (`sdk install tornadovm`) needs no build;
-build one when you need `develop` or a backend no release ships. `pom.xml` names one release,
-`tornadovm.release.version`, which is what `-P release` depends on.
+**A default jitllm build does not need an SDK**: `./mvnw package` fetches TornadoVM
+`tornadovm.release.version` from Maven Central and the launchers run it from `target/tornadovm`
+(see `build-n-run-engine`). An SDK is for `-Dtornadovm.sdk` builds, which compile against whatever
+SDK `TORNADOVM_HOME` points at (TornadoVM 8.1 on): when you need TornadoVM `develop` for APIs no
+release has yet, or HIP, which has no driver on Maven Central. A released SDK
+(`sdk install tornadovm`) needs no build. `scripts/tornadovm-dev.sh` prepares a `develop` SDK the way
+CI does.
+
+One SDK per (JDK line, backend).
 
 ## When to use
 
 | Situation | Use this skill? |
 | --- | --- |
-| `echo $TORNADOVM_HOME` is empty, or `tornado --devices` fails | yes |
+| A default build (TornadoVM from Maven Central) is all you need | no — use `build-n-run-engine` |
+| You need TornadoVM `develop` or HIP, and `TORNADOVM_HOME` is empty or `tornado --devices` fails | yes |
 | The SDK's JDK line does not match the JDK you will build jitllm with | yes |
 | You need a different backend than the installed SDK has | yes |
-| The SDK is fine and you only need to rebuild jitllm | no — use `build-n-run-engine` |
+| The SDK is fine and you only need to rebuild jitllm | no — `build-n-run-engine` with `-Dtornadovm.sdk` |
 
 ## 1. Decide the tuple
 
@@ -34,7 +40,8 @@ sed -n 's:.*<tornadovm.release.version>\(.*\)</tornadovm.release.version>.*:\1:p
 - **Backend**: `opencl`, `cuda` or `metal`. Comma-separated combinations are accepted but
   make the runtime pick between them, so prefer one.
 - **JDK line**: 21 or 25. It must be the same JDK you build and run jitllm with.
-- **Version**: the release above, or `develop` for APIs no release has yet (8.0 at least).
+- **Version**: `develop` for APIs no release has yet, or a release (the one above needs no SDK
+  unless you need HIP).
 
 ## 2. Check the environment
 
@@ -106,5 +113,9 @@ test -f "$TORNADOVM_HOME/tornado-argfile"     # what jitllm's launchers read
 
 `tornado --devices` also regenerates `tornado-argfile` from its template, so run it once
 after a fresh build. The argfile is the SDK's own record of how to start it — module path,
-Graal/JVMCI arrangement, per-backend export lists, and the preview flag where the JDK 21
-line needs one. Never hand-write those flags.
+per-backend export lists, and the preview flag where the JDK 21 line needs one. Never
+hand-write those flags.
+
+Then build jitllm against it with `./mvnw clean package -Dtornadovm.sdk`. That build removes
+`target/tornadovm`, so `./jitllm` runs on the SDK; `./jitllm --tornadovm-sdk` forces it even next to a
+staged copy.

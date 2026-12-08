@@ -71,21 +71,33 @@ public class KQuantKernelAccelTest {
 
     @Test
     public void q6_KWarpMatvecOnTheDeviceMatchesTheHost() {
-        assertWarpQ6_KMatchesHost(2048);
+        assertWarpQ6_KMatchesHost(2048, false);
     }
 
     /** Sixteen units a row: half of each warp has no unit to take. */
     @Test
     public void q6_KWarpMatvecWithFewerUnitsThanLanesMatchesTheHost() {
-        assertWarpQ6_KMatchesHost(512);
+        assertWarpQ6_KMatchesHost(512, false);
+    }
+
+    /** Rows of one block, eight units: four rows a warp. */
+    @Test
+    public void q6_KShortRowWarpMatvecOnTheDeviceMatchesTheHost() {
+        assertWarpQ6_KMatchesHost(256, true);
+    }
+
+    /** Rows of two blocks, sixteen units: two rows a warp. */
+    @Test
+    public void q6_KShortRowWarpMatvecOverTwoBlocksMatchesTheHost() {
+        assertWarpQ6_KMatchesHost(512, true);
     }
 
     /**
      * {@code TransformerComputeKernelsQ6_K.matrixVectorQ6_KWarp} over thirteen rows, so the last
      * workgroup holds rows past the matrix; the block scales are kept small and finite.
      */
-    private void assertWarpQ6_KMatchesHost(int n) {
-        int rows = 13;
+    private void assertWarpQ6_KMatchesHost(int n, boolean shortRows) {
+        int rows = shortRows ? 77 : 13;
         int blocksPerRow = n / QK_K;
         byte[] raw = new byte[rows * blocksPerRow * Q6_K_BLOCK_BYTES];
         Random rng = new Random(6060L + n);
@@ -113,7 +125,10 @@ public class KQuantKernelAccelTest {
                         .transferToDevice(DataTransferMode.EVERY_EXECUTION, out)
                         .task(
                                 "matvec",
-                                TransformerComputeKernelsQ6_K::matrixVectorQ6_KWarp,
+                                shortRows
+                                        ? TransformerComputeKernelsQ6_K
+                                                ::matrixVectorQ6_KWarpShortRows
+                                        : TransformerComputeKernelsQ6_K::matrixVectorQ6_KWarp,
                                 context,
                                 x,
                                 out,
@@ -121,9 +136,9 @@ public class KQuantKernelAccelTest {
                                 n,
                                 rows)
                         .transferToHost(DataTransferMode.EVERY_EXECUTION, out);
-        int groups =
-                (rows + TransformerComputeKernelsQ6_K.WARP_ROWS_PER_GROUP - 1)
-                        / TransformerComputeKernelsQ6_K.WARP_ROWS_PER_GROUP;
+        int rowsPerGroup =
+                TransformerComputeKernelsQ6_K.WARP_ROWS_PER_GROUP * (shortRows ? 32 / (n / 32) : 1);
+        int groups = (rows + rowsPerGroup - 1) / rowsPerGroup;
         WorkerGrid worker = new WorkerGrid1D(groups * 256);
         worker.setLocalWork(256, 1, 1);
         GridScheduler scheduler = new GridScheduler();

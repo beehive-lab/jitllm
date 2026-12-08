@@ -56,6 +56,10 @@ public final class TornadoPrefillPass {
         final Configuration configuration = model.configuration();
         final TornadoWeights weights = (TornadoWeights) model.weights();
 
+        // The same per-token staging the decode step does first: a family whose graphs read a
+        // device input besides the embedding needs it for every prompt token too.
+        model.stagePerTokenDeviceInputs(state, token, position);
+
         // The *embedding tensor's own* representation, not the model-wide weight type: they
         // agree for a uniform file and disagree for a mixed one, and staging 18-byte blocks as
         // 34-byte ones produces a plausible activation and wrong output. This is the same

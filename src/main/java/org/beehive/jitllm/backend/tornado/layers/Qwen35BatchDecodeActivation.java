@@ -57,15 +57,29 @@ public class Qwen35BatchDecodeActivation implements ActivationTaskGraph {
             Qwen35TornadoWeights weights,
             Qwen35Configuration config,
             String lastBatchLayerId) {
+        this(state, weights, config, lastBatchLayerId, new Object[0]);
+    }
+
+    /**
+     * @param relayed a family's own recurrent state, relayed from the last prefill graph to the
+     *     decode layers beside the delta-net's
+     */
+    public Qwen35BatchDecodeActivation(
+            Qwen35State state,
+            Qwen35TornadoWeights weights,
+            Qwen35Configuration config,
+            String lastBatchLayerId,
+            Object[] relayed) {
         this.dim = config.dim();
-        this.itg = build(new KernelContext(), state, weights, lastBatchLayerId).snapshot();
+        this.itg = build(new KernelContext(), state, weights, lastBatchLayerId, relayed).snapshot();
     }
 
     private TaskGraph build(
             KernelContext context,
             Qwen35State state,
             Qwen35TornadoWeights weights,
-            String lastBatchLayerId) {
+            String lastBatchLayerId,
+            Object[] relayed) {
         DataType embedding = weights.getTokenEmbeddingTable().dataType();
         TornadoWorkspaces.stagingHolds(state.workspace, embedding, dim);
 
@@ -105,6 +119,10 @@ public class Qwen35BatchDecodeActivation implements ActivationTaskGraph {
 
         graph.persistOnDevice(state.workspace.wrapBlockTable);
         graph.persistOnDevice(state.workspace.wrapConvState, state.workspace.wrapDeltaState);
+        if (relayed.length > 0) {
+            graph.consumeFromDevice(lastBatchLayerId, relayed);
+            graph.persistOnDevice(relayed);
+        }
         return graph.persistOnDevice(state.workspace.wrapX, keyStore(state), valueStore(state));
     }
 

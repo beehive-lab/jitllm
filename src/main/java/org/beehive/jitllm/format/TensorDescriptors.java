@@ -73,7 +73,7 @@ public final class TensorDescriptors {
         }
         TensorLayout.ScaleFormat scale =
                 switch (dataType) {
-                    case Q8_0, Q4_0 -> TensorLayout.ScaleFormat.FP16;
+                    case Q8_0, Q4_0, IQ4_NL -> TensorLayout.ScaleFormat.FP16;
                     default -> TensorLayout.ScaleFormat.HIERARCHICAL;
                 };
         return new TensorLayout.BlockQuantized(

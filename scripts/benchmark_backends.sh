@@ -120,9 +120,11 @@ run_inference() {
         flags="$flags --no-cuda-graphs"
     fi
     export JAVA_TOOL_OPTIONS="-Djitllm.metrics.format=json -Djitllm.metrics.output=file -Djitllm.metrics.file=$metrics_file"
+    # --tornadovm-sdk: this benchmarks the SDK just built for $backend, not the TornadoVM that
+    # ./mvnw package stages from Maven Central in target/tornadovm.
     # shellcheck disable=SC2086
     ( cd "$JITLLM_ROOT_DIR" && \
-      ./jitllm --gpu \
+      ./jitllm --gpu --tornadovm-sdk \
         --model "$MODELS_DIR/$model_file" \
         --prompt "$PROMPT" \
         --max-new-tokens "$MAX_TOKENS" \

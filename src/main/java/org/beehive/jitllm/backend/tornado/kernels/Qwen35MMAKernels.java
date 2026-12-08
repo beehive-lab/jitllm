@@ -967,9 +967,17 @@ public final class Qwen35MMAKernels {
     /**
      * {@link #dequantizeQ8_0ToFP16Tiled} for a {@code Q5_K} matrix: the same tile order, each half
      * decoded from its 176-byte super-block as {@code
-     * TransformerComputeKernelsQ5_K.dequantizeQ5_KToFP16Once} decodes it. Requires {@code n / k %
-     * 128 == 0} and {@code k % 256 == 0}. Worker: {@code min(n, TILED_DECODE_LANES)} lanes,
-     * striding.
+     * TransformerComputeKernelsQ5_K.dequantizeQ5_KToFP16Once} decodes it.
+     *
+     * <p>A lane decodes eight halves, {@code h0 + 8j} for {@code j < 8}: one row and eight
+     * consecutive {@code k} of one 32-weight sub-block, so {@code d}, {@code dmin} and the
+     * sub-block's six-bit scale and minimum are decoded once for the eight, and their nibble and
+     * high-bit bytes are eight consecutive bytes each. Lane {@code g} holds row {@code g & 7} of an
+     * eight-row group, the low or high eight k of the tile ({@code g >> 3 & 1}), the row group
+     * ({@code g >> 4 & 15}) and the tile ({@code g >> 8}), so eight neighbouring lanes write eight
+     * consecutive halves. Every half gets the same expression as before. Requires {@code n / k %
+     * 128 == 0} and {@code k % 256 == 0}. Worker: the other tiled decoders' {@code min(n,
+     * TILED_DECODE_LANES)} lanes, striding over the {@code n / 8} groups.
      */
     public static void dequantizeQ5_KToFP16Tiled(
             KernelContext ctx,
@@ -983,34 +991,58 @@ public final class Qwen35MMAKernels {
         int lane = ctx.globalIdx;
         if (lane < TILED_DECODE_LANES && done.get(flag) == 0) {
             int kSteps = k / GEMM_BK;
-            for (int h = lane; h < n; h += TILED_DECODE_LANES) {
-                int tile = h >>> 11;
-                int idx = (h >>> 1) & 1023;
+            int blocksPerRow = k >>> 8;
+            int groups = n >>> 3;
+            for (int g = lane; g < groups; g += TILED_DECODE_LANES) {
+                int tile = g >>> 8;
                 int rowBlock = tile / kSteps;
-                int row = rowBlock * GEMM_BN + ((idx >>> 6) << 3) + ((idx & 3) << 1) + (h & 1);
-                int kk = (tile - rowBlock * kSteps) * GEMM_BK + ((idx & 63) >>> 2);
+                int row = rowBlock * GEMM_BN + (((g >>> 4) & 15) << 3) + (g & 7);
+                int kk = (tile - rowBlock * kSteps) * GEMM_BK + (((g >>> 3) & 1) << 3);
+                int h0 = (tile << 11) + (((g >>> 4) & 15) << 7) + (((g >>> 3) & 1) << 6) + (g & 7);
                 // The super-block decode, as the resident decoder has it: d, dmin, 12 scale bytes
-                // at 4, 32 high-bit bytes at 16, 128 nibble bytes at 48.
-                int blockByteOffset = (row * (k >>> 8) + (kk >>> 8)) * 176;
+                // at 4, 32 high-bit bytes at 16, 128 nibble bytes at 48. kk is a multiple of
+                // eight, so kk..kk+7 share a sub-block and their bytes are consecutive.
+                int blockByteOffset = (row * blocksPerRow + (kk >>> 8)) * 176;
                 int withinBlock = kk & 255;
                 float d = w.getHalfFloat(blockByteOffset).getFloat32();
                 float dmin = w.getHalfFloat(blockByteOffset + 2).getFloat32();
-                int pairIndex = withinBlock / 64;
-                int posInPair = withinBlock - pairIndex * 64;
-                int highNibble = posInPair / 32;
-                int posInHalf = posInPair - highNibble * 32;
+                int pairIndex = withinBlock >>> 6;
+                int posInPair = withinBlock & 63;
+                int highNibble = posInPair >>> 5;
+                int posInHalf = posInPair & 31;
                 int subBlock = pairIndex * 2 + highNibble;
-                int qsByte = w.get(blockByteOffset + 48 + pairIndex * 32 + posInHalf) & 0xFF;
-                int qhByte = w.get(blockByteOffset + 16 + posInHalf) & 0xFF;
-                int q = ((qsByte >> (highNibble * 4)) & 0xF) | (((qhByte >> subBlock) & 1) << 4);
-                int scalesBase = blockByteOffset + 4;
-                int a = w.get(scalesBase + subBlock) & 0xFF;
-                int b = w.get(scalesBase + subBlock + 4) & 0xFF;
-                int c = w.get(scalesBase + subBlock - 4) & 0xFF;
+                // The twelve scale bytes as three words: byte i of word i / 4. a, b and c are the
+                // bytes at subBlock, subBlock + 4 and subBlock - 4 of the resident decoder.
+                int s0 = w.getInt(blockByteOffset + 4);
+                int s1 = w.getInt(blockByteOffset + 8);
+                int s2 = w.getInt(blockByteOffset + 12);
                 int low = subBlock < 4 ? 1 : 0;
+                int byteShift = (subBlock & 3) << 3;
+                int a = ((low == 1 ? s0 : s1) >>> byteShift) & 0xFF;
+                int b = ((low == 1 ? s1 : s2) >>> byteShift) & 0xFF;
+                int c = (s0 >>> byteShift) & 0xFF;
                 int sc = low * (a & 63) + (1 - low) * ((b & 0xF) | ((c >> 6) << 4));
                 int m = low * (b & 63) + (1 - low) * (((b >> 4) & 0xF) | ((a >> 6) << 4));
-                out.set(destOffset + h, new HalfFloat(d * sc * q - dmin * m));
+                float scale = d * sc;
+                float minimum = dmin * m;
+                // Eight nibble bytes and eight high-bit bytes, each as two words: both offsets are
+                // multiples of eight (176-byte blocks, posInHalf a multiple of eight).
+                int qsBase = blockByteOffset + 48 + pairIndex * 32 + posInHalf;
+                int qhBase = blockByteOffset + 16 + posInHalf;
+                int qs0 = w.getInt(qsBase);
+                int qs1 = w.getInt(qsBase + 4);
+                int qh0 = w.getInt(qhBase);
+                int qh1 = w.getInt(qhBase + 4);
+                int qsShift = highNibble * 4;
+                for (int j = 0; j < 8; j++) {
+                    int qsWord = j < 4 ? qs0 : qs1;
+                    int qhWord = j < 4 ? qh0 : qh1;
+                    int shift = (j & 3) << 3;
+                    int q =
+                            ((qsWord >>> (shift + qsShift)) & 0xF)
+                                    | (((qhWord >>> (shift + subBlock)) & 1) << 4);
+                    out.set(destOffset + h0 + 8 * j, new HalfFloat(scale * q - minimum));
+                }
             }
         }
     }

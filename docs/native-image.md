@@ -1,10 +1,12 @@
 # Native image and AOT cache
 
 Two ways to start jitllm faster than a plain JVM: a GraalVM native image (no JVM at run time) or a
-Leyden AOT cache (JDK 25+, keeps HotSpot). Both need a **jdk22plus** TornadoVM SDK in `TORNADOVM_HOME`.
-GPU kernels are compiled by TornadoVM at run time in both cases, and cached in
-`$TORNADOVM_HOME/var/cuda-codecache` — keep `TORNADOVM_HOME` exported when running, or the cache goes to
-`./null/var` in the current directory.
+Leyden AOT cache (JDK 25+, keeps HotSpot). Both need a **jdk22plus** build of jitllm, and take
+TornadoVM where the launchers do (`scripts/tornadovm.sh`): the copy `./mvnw package` stages from Maven
+Central in `target/tornadovm`, for one backend (`JITLLM_BACKEND`; default Metal on macOS, else CUDA where
+`libcuda` and NVRTC are installed, else OpenCL; with no GPU library, the OpenCL argfile with a warning), or after a `-Dtornadovm.sdk` build the jdk22plus SDK in
+`TORNADOVM_HOME`. GPU kernels are compiled by TornadoVM at run time in both cases, and cached under
+TornadoVM's home: `tornado.home`, else `$TORNADOVM_HOME`, else `~/.tornadovm`.
 
 ## Native image
 
@@ -14,11 +16,12 @@ export GRAALVM_HOME=<GraalVM for JDK 25 with native-image>
                                              # (libjsvml.so on Linux, libsleef.dylib on macOS): ship them together
 ```
 
-`scripts/native-image.sh build` does the same without Maven. Run the image with the system
-properties the `jitllm` launcher would pass, plus the library path:
+`scripts/native-image.sh build` does the same without Maven. The image holds the one TornadoVM backend
+it was built with. Run it with the system properties the `jitllm` launcher would pass (built from an SDK,
+add `-Djava.library.path=$TORNADOVM_HOME/lib`):
 
 ```bash
-./target/jitllm -Duse.tornadovm=true -Djava.library.path=$TORNADOVM_HOME/lib \
+./target/jitllm -Duse.tornadovm=true \
     -Dtornado.tvm.maxbytecodesize=65536 -Xmx20g -m model.gguf -p "Tell me a joke" --instruct
 ```
 
@@ -27,7 +30,7 @@ application, for one) picks it up:
 
 | File | What it covers |
 |---|---|
-| `META-INF/native-image/io.github.beehive-lab/jitllm/native-image.properties` | builder flags: FFM with shared arenas, `-H:-VectorAPISupport` (incompatible with shared arenas), `-Djitllm.VectorBitSize=0` with `FloatTensor` initialized at build time (the CPU path runs scalar code), and `JitllmNativeImageFeature` |
+| `META-INF/native-image/io.github.beehive-lab/jitllm/native-image.properties` | builder flags: FFM without shared arenas, `-H:-VectorAPISupport` (GraalVM's vector loads from memory-mapped weights crash), `-Djitllm.VectorBitSize=0` with `FloatTensor` initialized at build time (the CPU path runs scalar code), and `JitllmNativeImageFeature` |
 | `JitllmNativeImageFeature` | scans jitllm's classes at build time: every class loadable by name, every class with task lambdas (`$deserializeLambda$`) registered as lambda-capturing — TornadoVM resolves kernels through `SerializedLambda` |
 | `…/jitllm/reachability-metadata.json` | jitllm's class files as resources: TornadoVM compiles kernels from their bytecode |
 | `…/jitllm/tornadovm/reachability-metadata.json` | what TornadoVM 8 and the JDK need (reflection, resources, FFM downcalls), recorded on the CUDA, OpenCL and Metal backends. TornadoVM ships no metadata yet; refresh it with `scripts/native-image.sh trace` after a TornadoVM upgrade |
@@ -45,19 +48,27 @@ soon as on the JVM. Larger models are ready later: Q8_0 models because the image
 for MLX more slowly (Llama-3.2-3B Q8_0: 5.4 s against 3.9 s), and Qwen3-4B F16 in its host-to-device
 uploads (6.0 s against 4.5 s).
 
-The image is built without the Vector API: GraalVM rejects `-H:+VectorAPISupport` together with shared
-arena support ("Support for Arena.ofShared is not available with Vector API support"), and TornadoVM
-opens shared arenas (`CUDAContext`, `OCLContext`, `CuBlasLtNativeLib`). Only jitllm's CPU path uses the
-Vector API; the GPU path is unaffected. In the image the CPU path runs scalar code instead: the
-properties file sets `-Djitllm.VectorBitSize=0` and initializes `FloatTensor` at build time, so the
+The image is built without the Vector API. GraalVM CE 25.2.4 builds it with `-H:+VectorAPISupport`, but
+on macOS/AArch64 every CPU run then crashes with SIGBUS in `ShortVector.fromMemorySegment`, called from
+`FP16FloatTensor.vectorDot`: the faulting address is the memory-mapped weight's native address plus the
+image's heap base, so the image reads the off-heap segment as if it were on the heap. Only jitllm's CPU
+path uses the Vector API; the GPU path is unaffected. In the image the CPU path runs scalar code instead:
+the properties file sets `-Djitllm.VectorBitSize=0` and initializes `FloatTensor` at build time, so the
 width is fixed when the image is built and `-Djitllm.VectorBitSize` at run time has no effect. CPU
 inference in an image is 6-23× slower than on the JVM (Qwen3-0.6B and Llama-3.2-1B, on an RTX 5070 Ti
 machine and on Apple Silicon). This applies to any native image built with the jitllm jar, a Quarkus
 application included; use the GPU path, or the JVM for CPU inference.
 
-Profile-guided optimization (Oracle GraalVM) builds only with sampling: `--pgo-instrument` fails in
-the shared-arena phase (`After inserting all session checks call Unsafe.convEndian was not inlined and
-could access a session`, at a different `MemorySegment` access in each build, TornadoVM's included).
+Shared arenas are no longer the obstacle: TornadoVM 8.2.0 opens an automatic arena instead of a shared
+one when it runs in an image, and jitllm itself uses only automatic arenas, so the image is built
+without `-H:+SharedArenaSupport`. (Earlier TornadoVM releases opened shared arenas, which GraalVM does
+not allow together with the Vector API.)
+
+Profile-guided optimization (Oracle GraalVM) was tested while the image still had shared-arena
+support, and then built only with sampling: `--pgo-instrument` failed in the shared-arena phase
+(`After inserting all session checks call Unsafe.convEndian was not inlined and could access a
+session`, at a different `MemorySegment` access in each build, TornadoVM's included); it has not been
+tried again without that support.
 `--pgo-sampling` works: add it to the `native-image` command, run the image on each model you serve
 with `-XX:ProfilesDumpFile=<model>.iprof`, then rebuild with `--pgo=<the .iprof files, comma-separated>`.
 On the 19 models below it gains nothing over the plain Oracle image (startup +3%, prefill +2%, decode
@@ -77,9 +88,10 @@ profiles but no compiled code, so TornadoVM's kernel compilation still starts co
 The cache does not store the resolved module graph for jitllm (the JVM logs "archivedBootLayer not
 available, disabling full module graph"). JDK 25 archives the boot layer only when it contains no
 incubator module, and jitllm's contains `jdk.incubator.vector` twice over: jitllm adds it for its CPU
-Vector API code, and the TornadoVM SDK keeps `tornado-unittests.jar` in `share/java/tornado`, which
+Vector API code, and a TornadoVM SDK keeps `tornado-unittests.jar` in `share/java/tornado`, which
 provides a `TornadoLibraryProvider` service that `tornado.runtime` uses, so service binding pulls
-`tornado.unittests` (which requires `jdk.incubator.vector`) into the boot layer. Without both, the
+`tornado.unittests` (which requires `jdk.incubator.vector`) into the boot layer. TornadoVM from Maven
+Central has no `tornado-unittests`, but jitllm's own use is enough to disable it. Without both, the
 graph is stored and saves about 50 ms per start (the same module set on a trivial main: 20 ms against
 68 ms); against jitllm's 2-3 s startup that is about 2%.
 

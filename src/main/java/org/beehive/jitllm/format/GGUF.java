@@ -39,9 +39,12 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.nio.file.attribute.FileTime;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import org.beehive.jitllm.auxiliary.Pair;
 import org.beehive.jitllm.runtime.backend.Device;
 
@@ -85,50 +88,177 @@ public final class GGUF {
 
         // Read and store the gguf metadata
         try {
-            GGUF gguf = new GGUF();
-            // A tokenizer's metadata alone is ~150k strings plus their scores and types: read it
-            // through a buffer, not one read(2) per field.
-            gguf.reader = new MetadataReader(fileChannel);
-            // The header of the file.
-            gguf.readHeader(fileChannel); // gguf_header_t header;
-            // Tensor infos, which can be used to locate the tensor data.
-            // gguf_tensor_info_t tensor_infos[header.tensor_count];
-            gguf.tensorInfos = HashMap.newHashMap(gguf.tensorCount);
-            for (int i = 0; i < gguf.tensorCount; ++i) {
-                GGUF.GGUFTensorInfo ti = gguf.readTensorInfo(fileChannel);
-                assert !gguf.tensorInfos.containsKey(ti.name);
-                gguf.tensorInfos.put(ti.name, ti);
-            }
-            // Padding to the nearest multiple of `ALIGNMENT`.
-            // uint8_t _padding[ALIGNMENT - (sizeof(header + tensor_infos) % ALIGNMENT)];
-            long _padding =
-                    (gguf.getAlignment() - (gguf.reader.position() % gguf.getAlignment()))
-                            % gguf.getAlignment();
-            fileChannel.position(gguf.reader.position() + _padding);
-            // Tensor data.
-            //
-            // This is arbitrary binary data corresponding to the weights of the model. This data
-            // should be close
-            // or identical to the data in the original model file, but may be different due to
-            // quantization or
-            // other optimizations for inference. Any such deviations should be recorded in the
-            // metadata or as
-            // part of the architecture definition.
-            //
-            // Each tensor's data must be stored within this array, and located through its
-            // `tensor_infos` entry.
-            // The offset of each tensor's data must be a multiple of `ALIGNMENT`, and the space
-            // between tensors
-            // should be padded to `ALIGNMENT` bytes.
-            // uint8_t tensor_data[];
-            gguf.tensorDataOffset = fileChannel.position();
-            gguf.reader = null; // the buffer is only needed while parsing
+            GGUF gguf = parse(fileChannel);
+            gguf.mergeSplitParts(modelPath);
             lastParsed = new Parsed(identity, gguf);
             return gguf;
         } catch (Exception e) {
+            // A file that was refused leaves no channel open behind it.
+            try {
+                fileChannel.close();
+            } catch (IOException closing) {
+                e.addSuppressed(closing);
+            }
             throw new RuntimeException(
                     "Unexpected error while loading GGUF model from " + modelPath, e);
         }
+    }
+
+    /** Parses one file's header, metadata and tensor table from the start of {@code channel}. */
+    private static GGUF parse(FileChannel channel) throws IOException {
+        channel.position(0);
+        GGUF gguf = new GGUF();
+        // A tokenizer's metadata alone is ~150k strings plus their scores and types: read it
+        // through a buffer, not one read(2) per field.
+        gguf.reader = new MetadataReader(channel);
+        // The header of the file.
+        gguf.readHeader(channel); // gguf_header_t header;
+        // Tensor infos, which can be used to locate the tensor data.
+        // gguf_tensor_info_t tensor_infos[header.tensor_count];
+        gguf.tensorInfos = HashMap.newHashMap(gguf.tensorCount);
+        for (int i = 0; i < gguf.tensorCount; ++i) {
+            GGUF.GGUFTensorInfo ti = gguf.readTensorInfo(channel);
+            assert !gguf.tensorInfos.containsKey(ti.name);
+            gguf.tensorInfos.put(ti.name, ti);
+        }
+        // Padding to the nearest multiple of `ALIGNMENT`.
+        // uint8_t _padding[ALIGNMENT - (sizeof(header + tensor_infos) % ALIGNMENT)];
+        long _padding =
+                (gguf.getAlignment() - (gguf.reader.position() % gguf.getAlignment()))
+                        % gguf.getAlignment();
+        channel.position(gguf.reader.position() + _padding);
+        // Tensor data follows, each tensor located through its `tensor_infos` entry at a multiple
+        // of `ALIGNMENT` from here.
+        gguf.tensorDataOffset = channel.position();
+        gguf.reader = null; // the buffer is only needed while parsing
+        return gguf;
+    }
+
+    /** {@code <prefix>-00001-of-00003.gguf}: the name llama.cpp's {@code gguf-split} writes. */
+    private static final Pattern SPLIT_NAME = Pattern.compile("^(.*)-(\\d{5})-of-(\\d{5})\\.gguf$");
+
+    // @formatter:off
+    /**
+     * Folds the other parts of a split model into this file's tensor table.
+     *
+     * <p>Large models are published split into several GGUF files ({@code gguf-split}; Hugging Face
+     * caps a file's size). The first part carries all the metadata and some of the tensors; every
+     * other part carries only {@code split.*} keys and its own tensors. A split model is loaded by
+     * naming its first part, as llama.cpp does: the others are found by the naming convention
+     * {@code <prefix>-%05d-of-%05d.gguf}, in the same directory.
+     *
+     * <p>Each tensor read from another part records that part as its {@link Shard}, and the tensor
+     * loaders map it from there. The tensor table seen by every caller is the whole model's, so
+     * nothing downstream knows the model was split.
+     */
+    // @formatter:on
+    private void mergeSplitParts(Path firstPart) throws IOException {
+        int count = intKey("split.count", 1);
+        if (count <= 1) {
+            return;
+        }
+        int number = intKey("split.no", 0);
+        String fileName = firstPart.getFileName().toString();
+        Matcher name = SPLIT_NAME.matcher(fileName);
+        if (number != 0) {
+            throw new IllegalArgumentException(
+                    fileName
+                            + " is part "
+                            + (number + 1)
+                            + " of a "
+                            + count
+                            + "-part model; load the first part"
+                            + (name.matches()
+                                    ? ", " + splitPartName(name.group(1), 0, count)
+                                    : ""));
+        }
+        if (!name.matches()) {
+            throw new IllegalArgumentException(
+                    fileName
+                            + " is the first of "
+                            + count
+                            + " parts, but its name does not follow <prefix>-00001-of-"
+                            + String.format("%05d", count)
+                            + ".gguf, so the other parts cannot be found");
+        }
+        String prefix = name.group(1);
+        Path directory = firstPart.toAbsolutePath().getParent();
+
+        Map<String, GGUFTensorInfo> merged = new HashMap<>(tensorInfos);
+        List<FileChannel> opened = new ArrayList<>();
+        try {
+            for (int part = 1; part < count; part++) {
+                Path path = directory.resolve(splitPartName(prefix, part, count));
+                if (!Files.exists(path)) {
+                    throw new FileNotFoundException(
+                            "Part " + (part + 1) + " of " + count + " not found: " + path);
+                }
+                // Opened as the first part is, read and write: a device load maps its tensors
+                // MapMode.PRIVATE, which Java allows only on such a channel. Nothing is ever
+                // written: a host load maps READ_ONLY, and a PRIVATE mapping is copy-on-write.
+                FileChannel channel = FileChannel.open(path, READ, WRITE);
+                opened.add(channel);
+                GGUF other = parse(channel);
+                if (other.intKey("split.no", -1) != part
+                        || other.intKey("split.count", -1) != count) {
+                    throw new IllegalArgumentException(
+                            path
+                                    + " does not declare itself part "
+                                    + (part + 1)
+                                    + " of "
+                                    + count
+                                    + " (split.no="
+                                    + other.metadata.get("split.no")
+                                    + ", split.count="
+                                    + other.metadata.get("split.count")
+                                    + ")");
+                }
+                Shard shard = new Shard(path, channel, other.tensorDataOffset);
+                for (GGUFTensorInfo ti : other.tensorInfos.values()) {
+                    if (merged.containsKey(ti.name())) {
+                        throw new IllegalArgumentException(
+                                "tensor "
+                                        + ti.name()
+                                        + " appears in more than one part of "
+                                        + prefix);
+                    }
+                    merged.put(
+                            ti.name(),
+                            new GGUFTensorInfo(
+                                    ti.name(), ti.dimensions(), ti.ggmlType(), ti.offset(), shard));
+                }
+            }
+            int expected = intKey("split.tensors.count", merged.size());
+            if (expected != merged.size()) {
+                throw new IllegalArgumentException(
+                        prefix
+                                + " declares "
+                                + expected
+                                + " tensors across its parts, but they hold "
+                                + merged.size());
+            }
+        } catch (IOException | RuntimeException failure) {
+            // A part that was refused leaves no channel open behind it.
+            for (FileChannel channel : opened) {
+                try {
+                    channel.close();
+                } catch (IOException closing) {
+                    failure.addSuppressed(closing);
+                }
+            }
+            throw failure;
+        }
+        this.tensorInfos = merged;
+        this.tensorCount = merged.size();
+    }
+
+    private static String splitPartName(String prefix, int part, int count) {
+        return String.format("%s-%05d-of-%05d.gguf", prefix, part + 1, count);
+    }
+
+    private int intKey(String key, int absent) {
+        Object value = metadata.get(key);
+        return value instanceof Number number ? number.intValue() : absent;
     }
 
     /**
@@ -156,6 +286,7 @@ public final class GGUF {
                 fileChannel.map(FileChannel.MapMode.READ_ONLY, mappingOffset, mappingSize, arena);
 
         Map<String, GGMLTensorEntry> tensorEntries = HashMap.newHashMap(tensorInfos.size());
+        Map<Shard, MemorySegment> shardData = new HashMap<>();
 
         for (Map.Entry<String, GGUFTensorInfo> entry : tensorInfos.entrySet()) {
             GGUFTensorInfo ti = entry.getValue();
@@ -172,16 +303,43 @@ public final class GGUF {
             // slice size (which MemorySegment#asSlice accepts as a long) matters here.
             long sizeInBytes = tensorByteSize(ti);
 
-            // per-tensor slice offset; ti.offset() is relative to tensor-data start
+            // per-tensor slice offset; ti.offset() is relative to its file's tensor-data start
             long offset = ti.offset();
 
+            // a tensor of another part of a split model is sliced out of that part's mapping
+            MemorySegment data = tensorData;
+            if (ti.shard() != null) {
+                data = shardData.get(ti.shard());
+                if (data == null) {
+                    Shard shard = ti.shard();
+                    data =
+                            shard.channel()
+                                    .map(
+                                            FileChannel.MapMode.READ_ONLY,
+                                            shard.tensorDataOffset(),
+                                            shard.channel().size() - shard.tensorDataOffset(),
+                                            arena);
+                    shardData.put(shard, data);
+                }
+            }
+            if (offset + sizeInBytes > data.byteSize()) {
+                throw new IOException(
+                        "tensor "
+                                + ti.name()
+                                + " ("
+                                + ti.ggmlType()
+                                + ", "
+                                + sizeInBytes
+                                + " bytes) runs past the end of its file");
+            }
+
             // per-tensor slice segment
-            MemorySegment memorySegment = tensorData.asSlice(offset, sizeInBytes);
+            MemorySegment memorySegment = data.asSlice(offset, sizeInBytes);
 
             tensorEntries.put(
                     ti.name(),
                     new GGMLTensorEntry(
-                            tensorData, ti.name(), ti.ggmlType(), ti.dimensions(), memorySegment));
+                            data, ti.name(), ti.ggmlType(), ti.dimensions(), memorySegment));
         }
         return tensorEntries;
     }
@@ -231,8 +389,10 @@ public final class GGUF {
             // FloatTensor.numberOfElements/GGMLType.byteSizeFor
             long sizeInBytes = tensorByteSize(ti);
 
-            // absolute tensor offset - relative to start of the file
-            long mappingOffset = tensorDataOffset + ti.offset();
+            // absolute tensor offset - relative to start of the file that holds it
+            FileChannel channel = ti.shard() == null ? fileChannel : ti.shard().channel();
+            long dataStart = ti.shard() == null ? tensorDataOffset : ti.shard().tensorDataOffset();
+            long mappingOffset = dataStart + ti.offset();
 
             // create memory segment in the backend's native-array layout:
             // header (16 bytes on TornadoVM) + tensor data
@@ -243,7 +403,7 @@ public final class GGUF {
             long size = sizeInBytes + headerBytes;
             // FileChannel.map grows the file to cover a region past its end, so a size that does
             // not fit is refused here and the model file is never written.
-            if (mappingOffset + sizeInBytes > fileChannel.size()) {
+            if (mappingOffset + sizeInBytes > channel.size()) {
                 throw new IOException(
                         "tensor "
                                 + ti.name()
@@ -254,7 +414,7 @@ public final class GGUF {
                                 + " bytes) runs past the end of the file");
             }
             MemorySegment memorySegment =
-                    fileChannel.map(FileChannel.MapMode.PRIVATE, offset, size, arena);
+                    channel.map(FileChannel.MapMode.PRIVATE, offset, size, arena);
 
             // zero out the 16-byte header
             for (int i = 0; i < headerBytes; i++) {
@@ -455,6 +615,21 @@ public final class GGUF {
                 }
                 return floats;
             }
+            case UINT64, INT64 -> {
+                // qwen4exp stores its PLE hash multipliers and head ranges at this width.
+                long[] longs = new long[len];
+                for (int i = 0; i < len; ++i) {
+                    longs[i] = readLong(fileChannel);
+                }
+                return longs;
+            }
+            case FLOAT64 -> {
+                double[] doubles = new double[len];
+                for (int i = 0; i < len; ++i) {
+                    doubles[i] = readDouble(fileChannel);
+                }
+                return doubles;
+            }
             case BOOL -> {
                 boolean[] booleans = new boolean[len];
                 for (int i = 0; i < len; ++i) {
@@ -537,7 +712,20 @@ public final class GGUF {
         return alignment;
     }
 
-    public record GGUFTensorInfo(String name, int[] dimensions, GGMLType ggmlType, long offset) {}
+    /**
+     * One tensor's table entry. {@code offset} is relative to the tensor data of the file that
+     * holds it: this file when {@code shard} is null, otherwise that other part of a split model.
+     */
+    public record GGUFTensorInfo(
+            String name, int[] dimensions, GGMLType ggmlType, long offset, Shard shard) {
+
+        public GGUFTensorInfo(String name, int[] dimensions, GGMLType ggmlType, long offset) {
+            this(name, dimensions, ggmlType, offset, null);
+        }
+    }
+
+    /** Another part of a split model: its file and where its tensor data starts. */
+    public record Shard(Path path, FileChannel channel, long tensorDataOffset) {}
 
     /** The metadata reader of the file being loaded. */
     private MetadataReader reader;

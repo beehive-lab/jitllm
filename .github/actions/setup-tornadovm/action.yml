@@ -4,7 +4,9 @@ description: >
   scripts/tornadovm-dev.sh that local development uses. Reuses a prepared identity
   (revision + backend + JDK + build recipe) and otherwise builds it under a lock. Exports
   TORNADOVM_HOME, TORNADOVM_REF, TORNADOVM_VERSION, TORNADOVM_RUNTIME_ID and
-  MAVEN_REPO_LOCAL for the later steps.
+  MAVEN_REPO_LOCAL for the later steps, and adds -Dtornadovm.sdk to MAVEN_ARGS so that every
+  later jitllm build compiles against this SDK instead of TornadoVM from Maven Central (and the
+  launchers then run on it, since an SDK build stages nothing in target/tornadovm).
 
 inputs:
   ref:
@@ -108,6 +110,10 @@ runs:
         echo "TORNADOVM_VERSION=${{ steps.prepared.outputs.artifact_version }}" >> $GITHUB_ENV
         echo "MAVEN_REPO_LOCAL=${{ steps.prepared.outputs.maven_repo_local }}" >> $GITHUB_ENV
         echo "TORNADOVM_INSTALL_DIR=${{ steps.prepared.outputs.install_dir }}" >> $GITHUB_ENV
+        # Builds take TornadoVM from Maven Central unless told otherwise (pom.xml); a job that
+        # prepared an SDK means to test that SDK. Maven reads MAVEN_ARGS before its own
+        # arguments, for ./mvnw and mvn alike.
+        echo "MAVEN_ARGS=${MAVEN_ARGS:+$MAVEN_ARGS }-Dtornadovm.sdk" >> $GITHUB_ENV
         # One label that identifies the runtime: the artifact version alone (6.1.1-jdk21-dev) is
         # the same for every develop commit, so the label carries the commit too.
         SHORT=$(echo "${{ steps.prepared.outputs.sha }}" | cut -c1-12)

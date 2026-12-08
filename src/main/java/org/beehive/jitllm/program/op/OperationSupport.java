@@ -114,7 +114,8 @@ public final class OperationSupport {
                             DataType.Q4_K,
                             DataType.Q5_K,
                             DataType.Q6_K,
-                            DataType.IQ4_XS);
+                            DataType.IQ4_XS,
+                            DataType.IQ4_NL);
 
                 // Activation-only: the host computes in float.
             case RMS_NORM,

@@ -164,6 +164,25 @@ public class TornadoVMMasterPlanPrefillDecode implements TornadoVMMasterPlan {
                 roles);
     }
 
+    /** Graphs whose task graph already holds this plan's grid scheduler, by graph index. */
+    private final java.util.BitSet gridBound = new java.util.BitSet();
+
+    /**
+     * Graph {@code graphIndex} selected, with this plan's grid scheduler. The scheduler is bound to
+     * a task graph on its first selection only: the task graph keeps it, and {@code withGraph}
+     * re-applies the plan's own, this one, the only scheduler this plan sets. Binding it again on
+     * every execution re-checks every grid name against the graph's tasks, a quarter of a
+     * millisecond a token across the decode graphs.
+     */
+    private TornadoExecutionPlan boundGraph(int graphIndex) {
+        TornadoExecutionPlan plan = executionPlan.withGraph(graphIndex);
+        if (gridBound.get(graphIndex)) {
+            return plan;
+        }
+        gridBound.set(graphIndex);
+        return plan.withGridScheduler(prefillDecodeForwardPlan.getGridScheduler());
+    }
+
     @Override
     public TornadoExecutionPlan createExecutionPlan() {
         DataType weightType = model.weights().dataType();
@@ -191,10 +210,7 @@ public class TornadoVMMasterPlanPrefillDecode implements TornadoVMMasterPlan {
         state.resetPositionHolder();
 
         for (int i = taskGraphLayout.firstInferenceIdx(); i <= taskGraphLayout.logitsIdx(); i++) {
-            var g =
-                    executionPlan
-                            .withGraph(i)
-                            .withGridScheduler(prefillDecodeForwardPlan.getGridScheduler());
+            var g = boundGraph(i);
             if (CUDA_GRAPHS) {
                 g.withCUDAGraph();
             }
@@ -213,10 +229,7 @@ public class TornadoVMMasterPlanPrefillDecode implements TornadoVMMasterPlan {
      */
     // @formatter:off
     public void tornadoVMForwardPrefill(int position) {
-        var act =
-                executionPlan
-                        .withGraph(taskGraphLayout.activationIdx())
-                        .withGridScheduler(prefillDecodeForwardPlan.getGridScheduler());
+        var act = boundGraph(taskGraphLayout.activationIdx());
         if (CUDA_GRAPHS) {
             act.withCUDAGraph();
         }
@@ -227,10 +240,7 @@ public class TornadoVMMasterPlanPrefillDecode implements TornadoVMMasterPlan {
         state.workspace.tempFFN.clear();
 
         for (int layer = 0; layer < taskGraphLayout.N(); layer++) {
-            var l =
-                    executionPlan
-                            .withGraph(taskGraphLayout.layerIdx(layer))
-                            .withGridScheduler(prefillDecodeForwardPlan.getGridScheduler());
+            var l = boundGraph(taskGraphLayout.layerIdx(layer));
             if (CUDA_GRAPHS) {
                 l.withCUDAGraph();
             }
@@ -249,10 +259,7 @@ public class TornadoVMMasterPlanPrefillDecode implements TornadoVMMasterPlan {
     // @formatter:off
     @Override
     public FloatArray tornadoVMForwardDecode(int position) {
-        var act =
-                executionPlan
-                        .withGraph(taskGraphLayout.activationIdx())
-                        .withGridScheduler(prefillDecodeForwardPlan.getGridScheduler());
+        var act = boundGraph(taskGraphLayout.activationIdx());
         if (CUDA_GRAPHS) {
             act.withCUDAGraph();
         }
@@ -263,10 +270,7 @@ public class TornadoVMMasterPlanPrefillDecode implements TornadoVMMasterPlan {
         state.workspace.tempFFN.clear();
 
         for (int layer = 0; layer < taskGraphLayout.N(); layer++) {
-            var l =
-                    executionPlan
-                            .withGraph(taskGraphLayout.layerIdx(layer))
-                            .withGridScheduler(prefillDecodeForwardPlan.getGridScheduler());
+            var l = boundGraph(taskGraphLayout.layerIdx(layer));
             if (CUDA_GRAPHS) {
                 l.withCUDAGraph();
             }
@@ -275,10 +279,7 @@ public class TornadoVMMasterPlanPrefillDecode implements TornadoVMMasterPlan {
 
         state.workspace.tempLogits.clear();
         // Not wrapLogits: the logits graph uploads it once and overwrites all of it every token.
-        var logits =
-                executionPlan
-                        .withGraph(taskGraphLayout.logitsIdx())
-                        .withGridScheduler(prefillDecodeForwardPlan.getGridScheduler());
+        var logits = boundGraph(taskGraphLayout.logitsIdx());
         if (CUDA_GRAPHS) {
             logits.withCUDAGraph();
         }

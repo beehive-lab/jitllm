@@ -1912,6 +1912,34 @@ public final class Int8GemmKernels {
 
     // @formatter:off
     /**
+     * {@link #reduceSplitsQ8_0} for a K-split gate and up pair, with the SwiGLU of {@link
+     * #EPILOGUE_SWIGLU}: {@code product[i] = silu(sum of gatePartial) * (sum of product)}, each sum
+     * over the {@code splits} slices of {@code total}, added in split order. In place: lane {@code
+     * i} reads only index {@code i} of each slice and writes index {@code i} of the first, so no
+     * lane reads what another wrote. Only the first {@code rowsHolder[1]} rows of {@code n}.
+     * Worker: {@code total} lanes.
+     */
+    public static void reduceSplitsSwiGLU(
+            KernelContext ctx,
+            FloatArray gatePartial,
+            FloatArray product,
+            int total,
+            int splits,
+            IntArray rowsHolder,
+            int n) {
+        int i = ctx.globalIdx;
+        if (i < total && i < rowsHolder.get(1) * n) {
+            float g = gatePartial.get(i);
+            float u = product.get(i);
+            for (int s = 1; s < splits; s++) {
+                g += gatePartial.get(s * total + i);
+                u += product.get(s * total + i);
+            }
+            product.set(i, (g / (1.0f + TornadoMath.exp(-g))) * u);
+        }
+    }
+
+    /**
      * Finishes a split {@link #gemmInt8Q8_0}: {@code out[i] (+)= partial[0][i] + ... +
      * partial[splits - 1][i]}, the splits added in order so the result does not depend on which
      * finished first. {@code epilogue} is {@link #EPILOGUE_STORE} or {@link #EPILOGUE_RESIDUAL}; a
