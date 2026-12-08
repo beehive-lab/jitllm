@@ -498,6 +498,12 @@ public final class TransformerComputeKernelsIQ4_XS {
         int rowBytes = blocks * BLOCK_BYTES;
         int ix = lane >> 3;
         int g = lane & 7;
+        // The sixteen table values in local memory: a lookup is cheaper than computing one.
+        float[] lut = context.allocateFloatLocalArray(16);
+        if (context.localIdx < 16) {
+            lut[context.localIdx] = kvalue(context.localIdx);
+        }
+        context.localBarrier();
         float sum0 = 0.0f;
         float sum1 = 0.0f;
         float sum2 = 0.0f;
@@ -555,38 +561,38 @@ public final class TransformerComputeKernelsIQ4_XS {
                     int q3 = w.getInt(qa + 12);
                     float part =
                             groupScale(w, base, g)
-                                    * (kvalue((q0 >>> 0) & 0xF) * xl0
-                                            + kvalue((q0 >>> 4) & 0xF) * xh0
-                                            + kvalue((q0 >>> 8) & 0xF) * xl1
-                                            + kvalue((q0 >>> 12) & 0xF) * xh1
-                                            + kvalue((q0 >>> 16) & 0xF) * xl2
-                                            + kvalue((q0 >>> 20) & 0xF) * xh2
-                                            + kvalue((q0 >>> 24) & 0xF) * xl3
-                                            + kvalue((q0 >>> 28) & 0xF) * xh3
-                                            + kvalue((q1 >>> 0) & 0xF) * xl4
-                                            + kvalue((q1 >>> 4) & 0xF) * xh4
-                                            + kvalue((q1 >>> 8) & 0xF) * xl5
-                                            + kvalue((q1 >>> 12) & 0xF) * xh5
-                                            + kvalue((q1 >>> 16) & 0xF) * xl6
-                                            + kvalue((q1 >>> 20) & 0xF) * xh6
-                                            + kvalue((q1 >>> 24) & 0xF) * xl7
-                                            + kvalue((q1 >>> 28) & 0xF) * xh7
-                                            + kvalue((q2 >>> 0) & 0xF) * xl8
-                                            + kvalue((q2 >>> 4) & 0xF) * xh8
-                                            + kvalue((q2 >>> 8) & 0xF) * xl9
-                                            + kvalue((q2 >>> 12) & 0xF) * xh9
-                                            + kvalue((q2 >>> 16) & 0xF) * xl10
-                                            + kvalue((q2 >>> 20) & 0xF) * xh10
-                                            + kvalue((q2 >>> 24) & 0xF) * xl11
-                                            + kvalue((q2 >>> 28) & 0xF) * xh11
-                                            + kvalue((q3 >>> 0) & 0xF) * xl12
-                                            + kvalue((q3 >>> 4) & 0xF) * xh12
-                                            + kvalue((q3 >>> 8) & 0xF) * xl13
-                                            + kvalue((q3 >>> 12) & 0xF) * xh13
-                                            + kvalue((q3 >>> 16) & 0xF) * xl14
-                                            + kvalue((q3 >>> 20) & 0xF) * xh14
-                                            + kvalue((q3 >>> 24) & 0xF) * xl15
-                                            + kvalue((q3 >>> 28) & 0xF) * xh15);
+                                    * (lut[(q0 >>> 0) & 0xF] * xl0
+                                            + lut[(q0 >>> 4) & 0xF] * xh0
+                                            + lut[(q0 >>> 8) & 0xF] * xl1
+                                            + lut[(q0 >>> 12) & 0xF] * xh1
+                                            + lut[(q0 >>> 16) & 0xF] * xl2
+                                            + lut[(q0 >>> 20) & 0xF] * xh2
+                                            + lut[(q0 >>> 24) & 0xF] * xl3
+                                            + lut[(q0 >>> 28) & 0xF] * xh3
+                                            + lut[(q1 >>> 0) & 0xF] * xl4
+                                            + lut[(q1 >>> 4) & 0xF] * xh4
+                                            + lut[(q1 >>> 8) & 0xF] * xl5
+                                            + lut[(q1 >>> 12) & 0xF] * xh5
+                                            + lut[(q1 >>> 16) & 0xF] * xl6
+                                            + lut[(q1 >>> 20) & 0xF] * xh6
+                                            + lut[(q1 >>> 24) & 0xF] * xl7
+                                            + lut[(q1 >>> 28) & 0xF] * xh7
+                                            + lut[(q2 >>> 0) & 0xF] * xl8
+                                            + lut[(q2 >>> 4) & 0xF] * xh8
+                                            + lut[(q2 >>> 8) & 0xF] * xl9
+                                            + lut[(q2 >>> 12) & 0xF] * xh9
+                                            + lut[(q2 >>> 16) & 0xF] * xl10
+                                            + lut[(q2 >>> 20) & 0xF] * xh10
+                                            + lut[(q2 >>> 24) & 0xF] * xl11
+                                            + lut[(q2 >>> 28) & 0xF] * xh11
+                                            + lut[(q3 >>> 0) & 0xF] * xl12
+                                            + lut[(q3 >>> 4) & 0xF] * xh12
+                                            + lut[(q3 >>> 8) & 0xF] * xl13
+                                            + lut[(q3 >>> 12) & 0xF] * xh13
+                                            + lut[(q3 >>> 16) & 0xF] * xl14
+                                            + lut[(q3 >>> 20) & 0xF] * xh14
+                                            + lut[(q3 >>> 24) & 0xF] * xl15
+                                            + lut[(q3 >>> 28) & 0xF] * xh15);
                     if (r == 0) {
                         sum0 += part;
                     } else if (r == 1) {
