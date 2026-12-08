@@ -106,6 +106,14 @@ public interface Model {
     default void stagePerTokenDeviceInputs(State state, int token) {}
 
     /**
+     * {@link #stagePerTokenDeviceInputs(State, int)} with the token's position, for a family whose
+     * staged input depends on where the token sits — an n-gram of its predecessors, say.
+     */
+    default void stagePerTokenDeviceInputs(State state, int token, int position) {
+        stagePerTokenDeviceInputs(state, token);
+    }
+
+    /**
      * The chunk-wide twin of {@link #stagePerTokenDeviceInputs}: whatever a family has to put in a
      * device buffer per prompt token before a batched prefill graph runs, for every token of the
      * chunk.
@@ -114,6 +122,11 @@ public interface Model {
      * because the destination is a row of a chunk-wide buffer rather than a buffer of its own.
      */
     default void stageBatchDeviceInputs(State state, int[] tokens, int chunkSize) {}
+
+    /** {@link #stageBatchDeviceInputs(State, int[], int)} with the chunk's first position. */
+    default void stageBatchDeviceInputs(State state, int[] tokens, int startPos, int chunkSize) {
+        stageBatchDeviceInputs(state, tokens, chunkSize);
+    }
 
     default boolean shouldAddBeginOfText() {
         return true;

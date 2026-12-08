@@ -467,11 +467,27 @@ public final class Qwen35BatchKernels {
         }
     }
 
-    /** Warps per workgroup of {@link #deltaRuleScanWarp}: each owns one value column. */
+    /** Value columns each warp of {@link #deltaRuleScanWarp} owns, eight lanes each. */
+    public static final int DELTA_WARP_COLUMNS = 4;
+
+    /** Lanes of {@link #deltaRuleScanWarp} that share one column's reductions. */
+    private static final int DELTA_COLUMN_LANES = 32 / DELTA_WARP_COLUMNS;
+
+    /** State rows a lane of {@link #deltaRuleScanWarp} holds: rows {@code j + 8 r}. */
+    private static final int DELTA_LANE_ROWS = DELTA_SHARED_STATE_DIM / DELTA_COLUMN_LANES;
+
+    /** Warps per workgroup of {@link #deltaRuleScanWarp}. */
     public static final int DELTA_WARP_COLUMNS_PER_GROUP = 4;
 
     /** Lanes of {@link #deltaRuleScanWarp}'s workgroup. */
     public static final int DELTA_WARP_LOCAL = DELTA_WARP_COLUMNS_PER_GROUP * 32;
+
+    /**
+     * Lanes {@link #deltaRuleScanWarp} launches: a warp per {@link #DELTA_WARP_COLUMNS} columns.
+     */
+    public static int deltaWarpThreads(int valueHeads, int stateDim) {
+        return valueHeads * stateDim / DELTA_WARP_COLUMNS * 32;
+    }
 
     /**
      * Whether the state geometry can run the warp-per-column scan: a 128-wide state, four rows a
@@ -499,26 +515,30 @@ public final class Qwen35BatchKernels {
 
     // @formatter:off
     /**
-     * The batched delta-rule scan with one warp per value column and the column's 128 state
-     * elements spread over the warp's lanes in registers, four a lane.
+     * The batched delta-rule scan with four value columns a warp, eight lanes a column, and each
+     * column's 128 state elements in its lanes' registers, sixteen a lane.
      *
-     * <p>Lane {@code l} holds state rows {@code l, l + 32, l + 64, l + 96} of its warp's column,
-     * loaded once from the persistent {@code [head][row][column]} layout (a strided gather, since a
-     * lane's rows are a state width apart) and written back once. Per token, in order: every lane
-     * decays each of its four elements, multiplies each by that row's key and folds the four
-     * products; the warp sums the 32 partials for the prediction; every lane computes the same
-     * correction from the broadcast prediction, adds {@code key * correction} to each element and
-     * folds each updated element times that row's query; the warp sums the partials for the
-     * readout, which lane zero stores. The head-to-key-head mapping, the token order, the query
-     * scaling and the decay input are the per-lane scan's.
+     * <p>Lane {@code j} of a column's eight holds state rows {@code j, j + 8, ..., j + 120}, loaded
+     * once from the persistent {@code [head][row][column]} layout and written back once. Per token:
+     * every lane folds its undecayed elements' products with the key and with the query, and the
+     * key's with the query; one xor butterfly over the column's eight lanes leaves the three sums
+     * in every lane; then {@code prediction = g * sum(s * k)}, {@code correction = (v - prediction)
+     * * beta}, each element becomes {@code g * s + k * correction}, and the column's first lane
+     * stores the readout {@code g * sum(s * q) + correction * sum(k * q)}, which equals the updated
+     * column's product with the query. The next token's operands are loaded a token ahead. The
+     * head-to-key-head mapping, the token order, the query scaling and the decay input are the
+     * per-lane scan's.
      *
-     * <p><b>Not bit-preserving.</b> The per-lane scan sums a column's 128 products in row order in
-     * one accumulator; here each lane sums four and the warp folds the 32 partials as a tree, so
-     * the prediction and the readout are reassociated. The decay is applied to each element before
-     * its product, as in the per-lane scan, and not factored out of the sum.
+     * <p>The reductions span eight lanes, three shuffle steps, with no broadcast, and the decay
+     * leaves the chain before them: the token's dependent path is short, and a 32-head model's 1024
+     * warps fit one wave.
      *
-     * <p>Worker: {@code valueHeads * stateDim} lanes in groups of {@link #DELTA_WARP_LOCAL}: four
-     * warps a group, one column each.
+     * <p><b>Not bit-preserving.</b> The per-lane scan sums a column's 128 products of decayed
+     * elements in row order in one accumulator; here each lane sums sixteen undecayed products, the
+     * column's eight partials fold as a butterfly, the decay scales the sum, and the readout is
+     * expanded through the update.
+     *
+     * <p>Worker: {@link #deltaWarpThreads} lanes in groups of {@link #DELTA_WARP_LOCAL}.
      */
     // @formatter:on
     public static void deltaRuleScanWarp(
@@ -538,68 +558,89 @@ public final class Qwen35BatchKernels {
         int local = context.localIdx;
         int lane = local & 31;
         int warp = local >> 5;
-        int column0 = context.groupIdx * DELTA_WARP_COLUMNS_PER_GROUP + warp;
+        int j = lane & (DELTA_COLUMN_LANES - 1);
+        int column0 =
+                (context.groupIdx * DELTA_WARP_COLUMNS_PER_GROUP + warp) * DELTA_WARP_COLUMNS
+                        + lane / DELTA_COLUMN_LANES;
         int head = column0 / stateDim;
         int column = column0 - head * stateDim;
         int activeRows = batchInfo.get(1);
 
-        int stateBase = stateOffset + head * stateDim * stateDim;
-        int keyBase = (head % keyHeads) * stateDim;
-        int valueBase = head * stateDim;
+        int stateBase = stateOffset + head * stateDim * stateDim + column;
+        int keyBase = (head % keyHeads) * stateDim + j;
+        int valueBase = head * stateDim + column;
         int keyRowStride = keyHeads * stateDim;
         int valueRowStride = valueHeads * stateDim;
 
-        // This lane's four state rows: lane, lane + 32, lane + 64, lane + 96.
-        int row0 = lane;
-        int row1 = lane + 32;
-        int row2 = lane + 64;
-        int row3 = lane + 96;
-        float s0 = state.get(stateBase + row0 * stateDim + column);
-        float s1 = state.get(stateBase + row1 * stateDim + column);
-        float s2 = state.get(stateBase + row2 * stateDim + column);
-        float s3 = state.get(stateBase + row3 * stateDim + column);
+        float[] s = new float[DELTA_LANE_ROWS];
+        float[] k = new float[DELTA_LANE_ROWS];
+        float[] q = new float[DELTA_LANE_ROWS];
+        float[] kN = new float[DELTA_LANE_ROWS];
+        float[] qN = new float[DELTA_LANE_ROWS];
+        for (int r = 0; r < DELTA_LANE_ROWS; r++) {
+            s[r] = state.get(stateBase + (j + r * DELTA_COLUMN_LANES) * stateDim);
+            k[r] = 0.0f;
+            q[r] = 0.0f;
+        }
 
+        // The next token's operands are loaded one iteration ahead, so their latency overlaps the
+        // current token's reduction.
+        float g = 0.0f;
+        float beta = 0.0f;
+        float v = 0.0f;
+        if (activeRows > 0) {
+            g = decayBatch.get(head);
+            beta = betaBatch.get(head);
+            v = vBatch.get(valueBase);
+            for (int r = 0; r < DELTA_LANE_ROWS; r++) {
+                k[r] = kBatch.get(keyBase + r * DELTA_COLUMN_LANES);
+                q[r] = qBatch.get(keyBase + r * DELTA_COLUMN_LANES);
+            }
+        }
         for (int row = 0; row < activeRows; row++) {
-            float g = decayBatch.get(row * valueHeads + head);
-            float b = betaBatch.get(row * valueHeads + head);
-            int keyRow = row * keyRowStride + keyBase;
-            int valueRow = row * valueRowStride + valueBase;
-            float k0 = kBatch.get(keyRow + row0);
-            float k1 = kBatch.get(keyRow + row1);
-            float k2 = kBatch.get(keyRow + row2);
-            float k3 = kBatch.get(keyRow + row3);
+            int next = row + 1 < activeRows ? row + 1 : row;
+            int nextKeyRow = next * keyRowStride + keyBase;
+            float gN = decayBatch.get(next * valueHeads + head);
+            float betaN = betaBatch.get(next * valueHeads + head);
+            float vN = vBatch.get(next * valueRowStride + valueBase);
+            for (int r = 0; r < DELTA_LANE_ROWS; r++) {
+                kN[r] = kBatch.get(nextKeyRow + r * DELTA_COLUMN_LANES);
+                qN[r] = qBatch.get(nextKeyRow + r * DELTA_COLUMN_LANES);
+            }
 
-            // Decay each element, then its product with the key; fold the four in row order.
-            s0 = s0 * g;
-            s1 = s1 * g;
-            s2 = s2 * g;
-            s3 = s3 * g;
-            float partial = s0 * k0;
-            partial += s1 * k1;
-            partial += s2 * k2;
-            partial += s3 * k3;
-            float prediction = warpSumBroadcast(context, partial);
+            float sk = 0.0f;
+            float sq = 0.0f;
+            float kq = 0.0f;
+            for (int r = 0; r < DELTA_LANE_ROWS; r++) {
+                sk += s[r] * k[r];
+                sq += s[r] * q[r];
+                kq += k[r] * q[r];
+            }
+            for (int mask = DELTA_COLUMN_LANES / 2; mask > 0; mask >>= 1) {
+                sk += context.simdShuffle(sk, lane ^ mask);
+                sq += context.simdShuffle(sq, lane ^ mask);
+                kq += context.simdShuffle(kq, lane ^ mask);
+            }
+            float correction = (v - g * sk) * beta;
+            for (int r = 0; r < DELTA_LANE_ROWS; r++) {
+                s[r] = g * s[r] + k[r] * correction;
+            }
+            if (j == 0) {
+                outBatch.set(row * valueRowStride + valueBase, g * sq + correction * kq);
+            }
 
-            float correction = (vBatch.get(valueRow + column) - prediction) * b;
-
-            s0 = s0 + k0 * correction;
-            s1 = s1 + k1 * correction;
-            s2 = s2 + k2 * correction;
-            s3 = s3 + k3 * correction;
-            float readoutPartial = s0 * qBatch.get(keyRow + row0);
-            readoutPartial += s1 * qBatch.get(keyRow + row1);
-            readoutPartial += s2 * qBatch.get(keyRow + row2);
-            readoutPartial += s3 * qBatch.get(keyRow + row3);
-            float readout = warpSumBroadcast(context, readoutPartial);
-            if (lane == 0) {
-                outBatch.set(valueRow + column, readout);
+            g = gN;
+            beta = betaN;
+            v = vN;
+            for (int r = 0; r < DELTA_LANE_ROWS; r++) {
+                k[r] = kN[r];
+                q[r] = qN[r];
             }
         }
 
-        state.set(stateBase + row0 * stateDim + column, s0);
-        state.set(stateBase + row1 * stateDim + column, s1);
-        state.set(stateBase + row2 * stateDim + column, s2);
-        state.set(stateBase + row3 * stateDim + column, s3);
+        for (int r = 0; r < DELTA_LANE_ROWS; r++) {
+            state.set(stateBase + (j + r * DELTA_COLUMN_LANES) * stateDim, s[r]);
+        }
     }
 
     // ---- per-token kernels, with a row index ---------------------------------

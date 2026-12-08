@@ -52,7 +52,19 @@ public class Qwen35Tokenizer extends Qwen3Tokenizer {
                     + "|\\s+(?!\\S)"
                     + "|\\s+";
 
+    /**
+     * Qwen4 ({@code tokenizer.ggml.pre = "qwen4"}) keeps this split but emits a chunk that is
+     * already a vocabulary entry whole, as llama.cpp's {@code ignore_merges}.
+     */
+    private final boolean ignoreMerges;
+
     public Qwen35Tokenizer(Map<String, Object> metadata, Vocabulary vocabulary) {
         super(metadata, vocabulary, false, QWEN35_PATTERN);
+        this.ignoreMerges = "qwen4".equals(metadata.get("tokenizer.ggml.pre"));
+    }
+
+    @Override
+    protected boolean ignoreMerges() {
+        return ignoreMerges;
     }
 }

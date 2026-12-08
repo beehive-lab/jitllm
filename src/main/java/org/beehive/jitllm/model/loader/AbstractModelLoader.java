@@ -301,12 +301,19 @@ public abstract class AbstractModelLoader<M extends Model, C extends Configurati
             numberOfElements *= dimension;
         }
 
-        long byteOffset = gguf.getTensorDataOffset() + info.offset();
+        // the part of a split model that holds it, or this file
+        FileChannel channel =
+                info.shard() == null ? gguf.getFileChannel() : info.shard().channel();
+        long byteOffset =
+                (info.shard() == null
+                                ? gguf.getTensorDataOffset()
+                                : info.shard().tensorDataOffset())
+                        + info.offset();
         ByteBuffer buffer =
                 ByteBuffer.allocate(numberOfElements * Float.BYTES).order(ByteOrder.LITTLE_ENDIAN);
         try {
             while (buffer.hasRemaining()) {
-                if (gguf.getFileChannel().read(buffer, byteOffset + buffer.position()) < 0) {
+                if (channel.read(buffer, byteOffset + buffer.position()) < 0) {
                     throw new EOFException("Unexpected end of file while reading " + tensorName);
                 }
             }

@@ -17,6 +17,8 @@
  */
 package org.beehive.jitllm.backend.tornado.layers;
 
+import java.util.Arrays;
+import java.util.List;
 import org.beehive.jitllm.backend.tornado.scheduling.SchedulerType;
 import org.beehive.jitllm.inference.state.Qwen35State;
 import org.beehive.jitllm.inference.weights.tornado.Qwen35TornadoWeights;
@@ -151,6 +153,21 @@ public class Qwen35FFNLayersBatchDecode extends Qwen35FFNLayers {
         }
         // What prefill left behind: the caches, the table that addresses them, and the recurrence.
         String source = cacheSource();
+        Qwen35LayerFrame frame = feedForward == null ? null : feedForward.frame();
+        if (frame != null) {
+            // The frame's per-token inputs and buffers as the single-token family takes them,
+            // except its recurrent state, which prefill left behind like the delta-net's.
+            List<Object> carried = Arrays.asList(frame.recurrent());
+            Object[] own =
+                    Arrays.stream(frame.scratch())
+                            .filter(buffer -> carried.stream().noneMatch(c -> c == buffer))
+                            .toArray();
+            layer.transferToDevice(DataTransferMode.EVERY_EXECUTION, frame.perExecution());
+            layer.transferToDevice(DataTransferMode.FIRST_EXECUTION, own);
+            if (!carried.isEmpty()) {
+                layer.consumeFromDevice(source, frame.recurrent());
+            }
+        }
         layer.consumeFromDevice(source, keyStore(), valueStore());
         layer.consumeFromDevice(source, state.workspace.wrapBlockTable);
         layer.consumeFromDevice(

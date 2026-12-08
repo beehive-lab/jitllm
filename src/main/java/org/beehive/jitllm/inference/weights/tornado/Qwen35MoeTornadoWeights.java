@@ -24,7 +24,7 @@ import org.beehive.jitllm.inference.weights.Qwen35ExpertWeights;
  * The device weights of a {@code qwen35moe} model: the {@code qwen35} trunk, whose dense
  * feed-forward tensors are absent, and the experts that replace it.
  */
-public final class Qwen35MoeTornadoWeights extends Qwen35TornadoWeights {
+public class Qwen35MoeTornadoWeights extends Qwen35TornadoWeights {
 
     private final Qwen35ExpertWeights<TornadoTensor> experts;
 

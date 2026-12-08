@@ -24,7 +24,7 @@ import org.beehive.jitllm.tensor.standard.FloatTensor;
  * The host weights of a {@code qwen35moe} model: the {@code qwen35} trunk, whose dense feed-forward
  * tensors are absent, and the experts that replace it.
  */
-public final class Qwen35MoeStandardWeights extends Qwen35StandardWeights {
+public class Qwen35MoeStandardWeights extends Qwen35StandardWeights {
 
     private final Qwen35ExpertWeights<FloatTensor> experts;
 

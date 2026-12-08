@@ -111,7 +111,7 @@ public class Qwen35ModelLoader extends AbstractModelLoader<Qwen35, Qwen35Configu
                         (int) metadata.get(p + "attention.head_count_kv"),
                         (int) metadata.get(p + "attention.key_length"),
                         (int) metadata.get(p + "attention.value_length"),
-                        (int) metadata.get(p + "full_attention_interval"),
+                        fullAttentionInterval(metadata, p),
                         (int) metadata.get(p + "ssm.conv_kernel"),
                         (int) metadata.get(p + "ssm.state_size"),
                         (int) metadata.get(p + "ssm.group_count"),
@@ -145,6 +145,23 @@ public class Qwen35ModelLoader extends AbstractModelLoader<Qwen35, Qwen35Configu
     /** The feed-forward's hidden width; a family whose feed-forward is not dense states its own. */
     protected int feedForwardLength(Map<String, Object> metadata, String prefix) {
         return (int) metadata.get(prefix + "feed_forward_length");
+    }
+
+    /**
+     * How often a full-attention layer occurs. A family that may state its layer kinds another way
+     * reads them itself.
+     */
+    protected int fullAttentionInterval(Map<String, Object> metadata, String prefix) {
+        return (int) metadata.get(prefix + "full_attention_interval");
+    }
+
+    /**
+     * Whether every block carries its own pre-mixer and pre-feed-forward RMSNorm, and the trunk a
+     * final {@code output_norm}. A family whose residual stream is normalized some other way (the
+     * hyper-connection mixers of {@code qwen4exp}) has none of the three.
+     */
+    protected boolean hasBlockNorms() {
+        return true;
     }
 
     /**
@@ -283,11 +300,17 @@ public class Qwen35ModelLoader extends AbstractModelLoader<Qwen35, Qwen35Configu
         final int trunk = config.numberOfLayers();
 
         // Present at every block, of either kind.
+        boolean norms = hasBlockNorms();
         FloatTensor[] attnNorm =
-                perBlock(blocks, l -> tensorEntries.get("blk." + l + ".attn_norm.weight"));
+                norms
+                        ? perBlock(blocks, l -> tensorEntries.get("blk." + l + ".attn_norm.weight"))
+                        : new FloatTensor[blocks];
         FloatTensor[] ffnNorm =
-                perBlock(
-                        blocks, l -> tensorEntries.get("blk." + l + ".post_attention_norm.weight"));
+                norms
+                        ? perBlock(
+                                blocks,
+                                l -> tensorEntries.get("blk." + l + ".post_attention_norm.weight"))
+                        : new FloatTensor[blocks];
         // A dense feed-forward, or none: a family that replaces it loads its own tensors.
         boolean dense = hasDenseFeedForward();
         FloatTensor[] ffnGate =
@@ -366,7 +389,7 @@ public class Qwen35ModelLoader extends AbstractModelLoader<Qwen35, Qwen35Configu
                 ffnGate,
                 ffnDown,
                 ffnUp,
-                ModelLoader.loadTensor(tensorEntries.get("output_norm.weight")),
+                norms ? ModelLoader.loadTensor(tensorEntries.get("output_norm.weight")) : null,
                 ModelLoader.loadTensor(outputWeight),
                 new ArrayFloatTensor(ropeFreqs.first()),
                 new ArrayFloatTensor(ropeFreqs.second()),
@@ -454,11 +477,20 @@ public class Qwen35ModelLoader extends AbstractModelLoader<Qwen35, Qwen35Configu
         final int blocks = config.numberOfBlocks();
         final int trunk = config.numberOfLayers();
 
+        // A family whose blocks carry no RMSNorm weights (hasBlockNorms) has its layer graphs
+        // normalize some other way; its norm arrays stay empty.
+        boolean norms = hasBlockNorms();
         TornadoTensor[] attnNorm =
-                perBlockDevice(blocks, l -> tensorEntries.get("blk." + l + ".attn_norm.weight"));
+                norms
+                        ? perBlockDevice(
+                                blocks, l -> tensorEntries.get("blk." + l + ".attn_norm.weight"))
+                        : new TornadoTensor[blocks];
         TornadoTensor[] ffnNorm =
-                perBlockDevice(
-                        blocks, l -> tensorEntries.get("blk." + l + ".post_attention_norm.weight"));
+                norms
+                        ? perBlockDevice(
+                                blocks,
+                                l -> tensorEntries.get("blk." + l + ".post_attention_norm.weight"))
+                        : new TornadoTensor[blocks];
         TornadoTensor[] ffnGate = new TornadoTensor[blocks];
         TornadoTensor[] ffnDown = new TornadoTensor[blocks];
         TornadoTensor[] ffnUp = new TornadoTensor[blocks];
@@ -519,7 +551,10 @@ public class Qwen35ModelLoader extends AbstractModelLoader<Qwen35, Qwen35Configu
                 ffnGate,
                 ffnDown,
                 ffnUp,
-                ModelLoader.loadTornadoTensorNative(tensorEntries.get("output_norm.weight")),
+                norms
+                        ? ModelLoader.loadTornadoTensorNative(
+                                tensorEntries.get("output_norm.weight"))
+                        : null,
                 ModelLoader.loadTornadoTensorNative(outputWeight),
                 TornadoTensorLoader.fromFloats(ropeFreqs.first()),
                 TornadoTensorLoader.fromFloats(ropeFreqs.second()),
