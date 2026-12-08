@@ -36,7 +36,8 @@ public enum GGMLType {
     Q8_1(32 * Byte.BYTES + 2 * Float.BYTES, 32),
     // k-quantizations
     Q2_K(Integer.MAX_VALUE),
-    Q3_K(Integer.MAX_VALUE),
+    // Rewritten at load as Q6_K (GGMLRepack).
+    Q3_K(GGMLType.QK_K / 8 + GGMLType.QK_K / 4 + 12 + GGMLType.FLOAT16_BYTES, GGMLType.QK_K),
     Q4_K(
             2 * GGMLType.FLOAT16_BYTES + ((GGMLType.QK_K / 16) / 8 * 6) + GGMLType.QK_K / 2,
             GGMLType.QK_K),
@@ -56,8 +57,16 @@ public enum GGMLType {
     IQ3_XXS(Integer.MAX_VALUE),
     IQ1_S(Integer.MAX_VALUE),
     // An FP16 scale, then 32 indices into kvalues_iq4nl as nibbles (low nibbles first).
+    // Rewritten at load as Q8_0 (GGMLRepack) except where the architecture reads it itself.
     IQ4_NL(GGMLType.FLOAT16_BYTES + 16 * Byte.BYTES, 32),
-    IQ3_S(Integer.MAX_VALUE),
+    // Rewritten at load as Q6_K (GGMLRepack).
+    IQ3_S(
+            GGMLType.FLOAT16_BYTES
+                    + GGMLType.QK_K / 4
+                    + GGMLType.QK_K / 32
+                    + GGMLType.QK_K / 8
+                    + GGMLType.QK_K / 64,
+            GGMLType.QK_K),
     IQ2_S(Integer.MAX_VALUE),
     IQ4_XS(
             GGMLType.FLOAT16_BYTES + Short.BYTES + GGMLType.QK_K / 64 + GGMLType.QK_K / 2,

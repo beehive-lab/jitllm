@@ -311,6 +311,15 @@ public final class Qwen35MMAKernels {
         hb.set(index, (g / (1.0f + TornadoMath.exp(-g))) * up.get(index));
     }
 
+    /** {@code hb = silu(hb) * up} over {@code n} elements. One lane per element. */
+    public static void swiGLUInPlace(KernelContext ctx, FloatArray hb, FloatArray up, int n) {
+        int index = ctx.globalIdx;
+        if (index < n) {
+            float g = hb.get(index);
+            hb.set(index, (g / (1.0f + TornadoMath.exp(-g))) * up.get(index));
+        }
+    }
+
     /**
      * {@link #swiGLUBatch} with the product written as FP16: the same FP32 expression, converted as
      * {@link #convertToFP16} converts, so the halves are bit-equal to SwiGLU followed by the
