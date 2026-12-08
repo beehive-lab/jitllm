@@ -421,6 +421,28 @@ public final class TransformerComputeKernelsIQ4_XS {
     }
 
     /**
+     * {@code IQ4_XS} weights decoded into FP16 at {@code destOffset} of {@code out}, in row-major
+     * order, every call: one lane per quant byte, which holds the weight at its position in the
+     * group and the one sixteen after it. {@code n} weights, so {@code n / 2} lanes.
+     */
+    public static void dequantizeIQ4_XSToFP16(
+            KernelContext context, ByteArray w, HalfFloatArray out, int destOffset, int n) {
+        int gid = context.globalIdx;
+        if (gid < n >>> 1) {
+            int block = gid >>> 7;
+            int b = gid & 127;
+            int g = b >>> 4;
+            int j = b & 15;
+            int blockByteOffset = block * BLOCK_BYTES;
+            float scale = groupScale(w, blockByteOffset, g);
+            int packed = w.get(blockByteOffset + QS_OFFSET + b) & 0xFF;
+            int first = destOffset + block * QK + (g << 5) + j;
+            out.set(first, new HalfFloat(scale * kvalue(packed & 0xF)));
+            out.set(first + 16, new HalfFloat(scale * kvalue(packed >>> 4)));
+        }
+    }
+
+    /**
      * {@code IQ4_XS} weights decoded into FP16 at {@code destOffset} of {@code out}, for a GEMM
      * that reads FP16 operands, skipped once {@code done[flag]} is set, on {@code
      * TransformerBatchPrefillKernels.dequantizeQ8_0ToFP16Once}'s fixed striding grid. A per-chunk

@@ -1806,20 +1806,15 @@ public class Qwen35BatchPrefillLayers
                         elements);
             }
             default -> {
-                // The decode-once kernel with the flag that is never set: it decodes every chunk.
-                dequantTasks.put(
-                        qualified + "_dequant",
-                        Math.min(elements, TransformerBatchPrefillKernels.DECODE_ONCE_LANES));
+                dequantTasks.put(qualified + "_dequant", elements / 2);
                 graph.task(
                         task + "_dequant",
-                        TransformerComputeKernelsIQ4_XS::dequantizeIQ4_XSToFP16Once,
+                        TransformerComputeKernelsIQ4_XS::dequantizeIQ4_XSToFP16,
                         context,
                         w.asByteArray(),
                         b,
                         0,
-                        elements,
-                        neverDecoded,
-                        0);
+                        elements);
             }
         }
         graph.task(
@@ -3139,7 +3134,9 @@ public class Qwen35BatchPrefillLayers
                 state.workspace.batchStartPosHolder);
 
         TornadoTensor ssmOut = require(weights.ssmOut, layerIndex, "ssm_out");
-        if (ssmOut.dataType() == DataType.Q5_K && mmaEligible(valueDim, config.dim())) {
+        if (ssmOut.dataType() == DataType.Q5_K
+                && mmaEligible(valueDim, config.dim())
+                && !kFragmentEligibleShape(ssmOut, config.dim(), valueDim)) {
             // Same shape as ffn_down: convert the readout, project, then add the residual back,
             // because a tensor-core store overwrites.
             layer.task(
