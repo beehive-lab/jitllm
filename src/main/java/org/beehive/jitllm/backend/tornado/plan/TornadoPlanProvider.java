@@ -235,4 +235,13 @@ public interface TornadoPlanProvider {
     default boolean metalBatchedPrefillDefault(DataType weights) {
         return false;
     }
+
+    /**
+     * The batched-prefill chunk this family runs by default on {@code backend} for {@code
+     * weights}, when the caller chose none: {@code fallback}, the chunk every backend runs, unless
+     * the family measured better.
+     */
+    default int defaultPrefillBatch(DataType weights, BackendId backend, int fallback) {
+        return fallback;
+    }
 }
