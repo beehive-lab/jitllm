@@ -41,6 +41,8 @@ public class ConversationAccelTest {
     private static final String GPU_PROPERTY = "use.tornadovm";
     private static final int CONTEXT = 512;
     private static final int MAX_NEW = 24;
+    private static final int LONG_NEW = 64;
+    private static final int REASONING_NEW = 1024;
 
     private static final ChatMessage FIRST_USER =
             ChatMessage.of(ChatRole.USER, "Name one colour. Answer with just the word.");
@@ -123,6 +125,171 @@ public class ConversationAccelTest {
                     afterDivergence);
         } finally {
             restore(previous);
+        }
+    }
+
+    /**
+     * A diverging conversation keeps its longest common prefix, and the rewound session answers
+     * token for token as a fresh one does.
+     *
+     * <p>Llama's loop feeds the session's seed before the prompt, so this is the case where the
+     * seed has to be the token the rewound slot holds. The answers are open-ended on purpose: a
+     * one-word answer survived a misplaced token (the earlier continuation shape double-fed the
+     * previous answer's last token, and {@link #aReusedPrefixProducesWhatAFreshSessionProduces}
+     * never noticed), a few sentences do not.
+     */
+    @Test
+    public void anEditedLastTurnRewindsToTheCommonPrefixAndAnswersLikeAFreshSession()
+            throws Exception {
+        Path modelPath = fixtureOrSkip();
+        String previous = System.getProperty(GPU_PROPERTY);
+        System.setProperty(GPU_PROPERTY, "false");
+        try (LocalModel model = LocalModels.load(modelPath, options())) {
+            TextGenerationModel generation = (TextGenerationModel) model;
+            ChatMessage first = ChatMessage.of(ChatRole.USER, "Write two sentences about the sea.");
+            ChatMessage second =
+                    ChatMessage.of(ChatRole.USER, "Now two sentences about mountains.");
+            ChatMessage edited = ChatMessage.of(ChatRole.USER, "Now two sentences about deserts.");
+
+            Turn continued;
+            Turn rewound;
+            List<ChatMessage> whole = new ArrayList<>();
+            List<ChatMessage> divergent;
+            try (GenerationSession session =
+                    generation.newSession(SessionOptions.builder().build())) {
+                whole.add(first);
+                Turn one = turn(session, whole, LONG_NEW);
+                whole.add(ChatMessage.of(ChatRole.ASSISTANT, one.result().text()));
+                divergent = new ArrayList<>(whole);
+                whole.add(second);
+                divergent.add(edited);
+                continued = turn(session, whole, LONG_NEW);
+                rewound = turn(session, divergent, LONG_NEW);
+            }
+
+            Turn freshContinued = freshTurn(generation, whole, LONG_NEW);
+            Turn freshDivergent = freshTurn(generation, divergent, LONG_NEW);
+            System.out.printf(
+                    "[REUSE] llama edited last turn: re-encoded %d of %d prompt tokens%n",
+                    rewound.result().promptTokens(), freshDivergent.result().promptTokens());
+
+            assertTrue("nothing was generated", !rewound.tokens().isEmpty());
+            assertEquals(
+                    "an exact-prefix continuation answers as a fresh session does",
+                    freshContinued.tokens(),
+                    continued.tokens());
+            assertEquals(
+                    "a rewound session answers as a fresh session does",
+                    freshDivergent.tokens(),
+                    rewound.tokens());
+            assertTrue(
+                    "only the tokens after the common prefix are encoded again",
+                    rewound.result().promptTokens() < freshDivergent.result().promptTokens() / 2);
+        } finally {
+            restore(previous);
+        }
+    }
+
+    /**
+     * The case the rewind exists for: a reasoning model's answer comes back without its {@code
+     * <think>} block, so the request diverges from the cache at the previous answer. Qwen 3's loop
+     * feeds the prompt only and ignores the seed — the other convention — so this pins it too.
+     */
+    @Test
+    public void aReasoningAnswerReplayedWithoutItsThinkingRewindsAndAnswersLikeAFreshSession()
+            throws Exception {
+        Path modelPath = GoldenFixture.locate(Fixture.QWEN3_0_6B_Q8_0);
+        assumeTrue(
+                "environment absent: fixture " + Fixture.QWEN3_0_6B_Q8_0.fileName,
+                modelPath != null);
+        String previous = System.getProperty(GPU_PROPERTY);
+        System.setProperty(GPU_PROPERTY, "false");
+        try (LocalModel model =
+                LocalModels.load(modelPath, ModelOptions.builder().contextLength(2048).build())) {
+            TextGenerationModel generation = (TextGenerationModel) model;
+            String[] users = {
+                "Say hello in one word.",
+                "Now say goodbye in one word.",
+                "Now say thank you in one word."
+            };
+            List<ChatMessage> conversation = new ArrayList<>();
+            List<Turn> turns = new ArrayList<>();
+            try (GenerationSession session =
+                    generation.newSession(SessionOptions.builder().build())) {
+                for (String user : users) {
+                    conversation.add(ChatMessage.of(ChatRole.USER, user));
+                    Turn t = turn(session, conversation, REASONING_NEW);
+                    turns.add(t);
+                    // What a chat client sends back: the answer, without the reasoning.
+                    conversation.add(
+                            ChatMessage.of(ChatRole.ASSISTANT, answerOf(t.result().text())));
+                }
+            }
+            List<ChatMessage> sent = new ArrayList<>();
+            int previousInput = 0;
+            for (int i = 0; i < users.length; i++) {
+                sent.add(conversation.get(2 * i));
+                Turn fresh = freshTurn(generation, sent, REASONING_NEW);
+                System.out.printf(
+                        "[REUSE] qwen3 turn %d: re-encoded %d of %d prompt tokens"
+                                + " (%s, %d generated)%n",
+                        i + 1,
+                        turns.get(i).result().promptTokens(),
+                        fresh.result().promptTokens(),
+                        turns.get(i).result().finishReason(),
+                        turns.get(i).result().generatedTokens());
+                assertEquals(
+                        "turn "
+                                + (i + 1)
+                                + " must finish its reasoning for the case to mean anything",
+                        FinishReason.STOP_TOKEN,
+                        turns.get(i).result().finishReason());
+                assertEquals(
+                        "turn " + (i + 1) + " answers as a fresh session does",
+                        fresh.tokens(),
+                        turns.get(i).tokens());
+                if (i > 0) {
+                    // The cache holds the previous answer with its reasoning and the request has it
+                    // without, so they part exactly where that answer began: everything the
+                    // previous request sent is reused, and nothing after it.
+                    assertEquals(
+                            "turn " + (i + 1) + " reuses everything up to the previous answer",
+                            previousInput,
+                            fresh.result().promptTokens() - turns.get(i).result().promptTokens());
+                }
+                previousInput = fresh.result().promptTokens();
+                sent.add(conversation.get(2 * i + 1));
+            }
+        } finally {
+            restore(previous);
+        }
+    }
+
+    private static String answerOf(String text) {
+        int end = text.lastIndexOf("</think>");
+        return end < 0 ? text.strip() : text.substring(end + "</think>".length()).strip();
+    }
+
+    private record Turn(GenerationResult result, List<Integer> tokens) {}
+
+    private static Turn turn(GenerationSession session, List<ChatMessage> messages, int maxNew) {
+        List<Integer> tokens = new ArrayList<>();
+        GenerationResult result =
+                session.generate(
+                        GenerationRequest.builder()
+                                .messages(List.copyOf(messages))
+                                .maxNewTokens(maxNew)
+                                .temperature(0.0f)
+                                .seed(1234L)
+                                .onEvent(event -> tokens.add(event.tokenId()))
+                                .build());
+        return new Turn(result, tokens);
+    }
+
+    private static Turn freshTurn(
+            TextGenerationModel generation, List<ChatMessage> messages, int maxNew) {
+        try (GenerationSession session = generation.newSession(SessionOptions.builder().build())) {
+            return turn(session, messages, maxNew);
         }
     }
 

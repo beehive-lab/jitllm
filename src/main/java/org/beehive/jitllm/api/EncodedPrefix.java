@@ -72,6 +72,19 @@ final class EncodedPrefix {
     }
 
     /**
+     * How many leading tokens {@code full} shares with what is retained: the longest common prefix,
+     * at most {@link #size()}.
+     */
+    int commonPrefixLength(List<Integer> full) {
+        int limit = Math.min(tokens.size(), full.size());
+        int i = 0;
+        while (i < limit && tokens.get(i).equals(full.get(i))) {
+            i++;
+        }
+        return i;
+    }
+
+    /**
      * What of {@code full} still has to be encoded.
      *
      * @param full the complete model input for the request
