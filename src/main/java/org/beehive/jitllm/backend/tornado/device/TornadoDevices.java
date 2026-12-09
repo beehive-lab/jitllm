@@ -455,5 +455,11 @@ public final class TornadoDevices {
                     0,
                     0L);
         }
+
+        @Override
+        public boolean readsReadOnlyMappings() {
+            return org.beehive.jitllm.backend.tornado.plan.UnifiedMemoryWeights
+                    .readsReadOnlyMappings();
+        }
     }
 }
