@@ -140,13 +140,17 @@ calls are only known once generation ends.
 
 ## Thinking
 
-For reasoning models such as Qwen 3, the content of `<think>` blocks is removed from the answer
-and returned as the assistant message's `ReasoningPart`s, which `getReasoning()` returns and
-`getText()` leaves out. A stream sends the reasoning as chunks of its own, with a `ReasoningPart`
-and no text, so `ChatClient.stream().content()` returns only the answer and `MessageAggregator`
-collects the reasoning apart from it. Set `spring.ai.jitllm.chat.thinking=disabled` to skip the reasoning phase. jitLLM treats
-the reasoning mode as model configuration, so it is set when the model loads rather than per
-request.
+For reasoning models such as Qwen 3, the content of `<think>` blocks is removed from the answer and
+returned as the assistant message's `ReasoningPart`s, which `getReasoning()` returns and `getText()`
+leaves out. A stream sends the reasoning as chunks of its own, with a `ReasoningPart` and no text,
+so `ChatClient.stream().content()` returns only the answer and `MessageAggregator` collects the
+reasoning apart from it. Set `spring.ai.jitllm.chat.thinking=disabled` to skip the reasoning phase.
+jitLLM treats the reasoning mode as model configuration, so it is set when the model loads rather
+than per request.
+
+The reasoning counts toward `max-tokens`. With the default of 512, a reasoning model can spend the
+whole budget thinking and return an empty answer with finish reason `LENGTH`, which breaks
+structured output in particular. Raise `max-tokens` (2048 suits Qwen 3) or disable thinking.
 
 ## Running on a GPU
 
