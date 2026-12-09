@@ -20,6 +20,7 @@ package org.beehive.jitllm.backend.tornado.plan;
 import java.util.Optional;
 import java.util.Set;
 import org.beehive.jitllm.backend.tornado.Fp16KeyValueSupport.Combination;
+import org.beehive.jitllm.backend.tornado.TensorCoreSupport;
 import org.beehive.jitllm.backend.tornado.plan.components.Qwen4ExpPlanComponents;
 import org.beehive.jitllm.backend.tornado.plan.components.SingleTokenForwardPlanComponents;
 import org.beehive.jitllm.inference.state.Qwen4ExpState;
@@ -96,6 +97,11 @@ public final class Qwen4ExpPlanProvider implements TornadoPlanProvider {
 
     @Override
     public Optional<String> batchPrefillUnsupported(Combination c) {
+        if (!TensorCoreSupport.isInt8MmaCapable()) {
+            return Optional.of(
+                    "qwen4exp's batched feed-forward runs on int8 tensor-core GEMMs, which this"
+                            + " device does not have");
+        }
         return Qwen35PlanProvider.batchPrefillOn(c);
     }
 
