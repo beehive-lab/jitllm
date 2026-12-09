@@ -337,6 +337,12 @@ assuming the CUDA result carries over.
 
 Recorded external limitations, each with its named cause:
 
+- **Qwen4 (`qwen4exp`) on Metal** — single-token and sequential prefill/decode with an FP32
+  cache only. Batched prefill is refused: its feed-forward runs on int8 tensor-core GEMMs. Its
+  weights are mapped read-only and read in place, which needs a TornadoVM that wraps a read-only
+  segment without writing its array header (not yet released; an older one maps them
+  copy-on-write, and Metal copies them). On a 24 GiB Mac the 19 GiB of weights do not stay
+  resident and are read from disk every token (0.15 tok/s on an M4 Pro).
 - **Gemma 4 Q4_0 batched prefill on Metal** — refused by `BatchPrefillSupport`: the Metal
   SIMD-group projections decode Q8_0 blocks for this family, and the Q4_0 file also carries
   Q4_1 tensors. The tensor-core kernels (`gemmMMAQKV` and siblings) remain CUDA-only:
