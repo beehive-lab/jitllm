@@ -23,7 +23,6 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.file.Path;
 import java.util.List;
-import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -47,6 +46,7 @@ import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.ai.chat.messages.AssistantMessage;
+import org.springframework.ai.chat.messages.part.ReasoningPart;
 import org.springframework.ai.chat.metadata.ChatGenerationMetadata;
 import org.springframework.ai.chat.metadata.ChatResponseMetadata;
 import org.springframework.ai.chat.metadata.DefaultUsage;
@@ -74,8 +74,10 @@ import reactor.core.scheduler.Schedulers;
  *
  * <p>Supports synchronous and streaming chat, tool calling (the model returns tool calls; executing
  * them is the caller's, as with every Spring AI chat model) and separation of {@code <think>}
- * content, which is returned in the assistant message's {@value #THINKING_METADATA_KEY} property.
- * The engine runs one request at a time; this class serializes requests.
+ * content, which is returned as the assistant message's {@link ReasoningPart}s ({@link
+ * AssistantMessage#getReasoning()}): whole from {@code call}, and as reasoning chunks, separate
+ * from the answer's, from {@code stream}. The engine runs one request at a time; this class
+ * serializes requests.
  *
  * <p>For the GPU, start the JVM through TornadoVM's {@code tornado} launcher with {@code
  * -Duse.tornadovm=true}. The backend (CUDA, OpenCL or Metal) is whichever one the TornadoVM SDK
@@ -89,9 +91,6 @@ public final class JitLlmChatModel implements ChatModel, AutoCloseable {
 
     /** The provider name used in observations and response metadata. */
     public static final String PROVIDER = "jitllm";
-
-    /** The assistant message property holding the model's thinking content. */
-    public static final String THINKING_METADATA_KEY = "thinking";
 
     private static final Logger logger = LoggerFactory.getLogger(JitLlmChatModel.class);
 
@@ -243,6 +242,17 @@ public final class JitLlmChatModel implements ChatModel, AutoCloseable {
     }
 
     /**
+     * Whether the loaded model's chat format supports tool calling. A request that offers tools to
+     * a model without it (Mistral and Phi-3, for example) fails with an {@link
+     * UnsupportedOperationException}.
+     *
+     * @return whether requests may offer tools
+     */
+    public boolean supportsToolCalling() {
+        return this.model.info().capabilities().toolCalling();
+    }
+
+    /**
      * Use the provided convention for reporting observation data.
      *
      * @param observationConvention the provided convention
@@ -303,8 +313,8 @@ public final class JitLlmChatModel implements ChatModel, AutoCloseable {
                     generate(
                             prompt,
                             cancellation,
-                            event -> emitText(sink, cancelled, filter.accept(event.text())));
-            emitText(sink, cancelled, filter.finish());
+                            event -> emit(sink, cancelled, filter.accept(event.text())));
+            emit(sink, cancelled, filter.finish());
             if (!cancelled.get()) {
                 sink.next(toChatResponse(result, true));
                 sink.complete();
@@ -323,10 +333,22 @@ public final class JitLlmChatModel implements ChatModel, AutoCloseable {
         }
     }
 
-    private static void emitText(
-            FluxSink<ChatResponse> sink, AtomicBoolean cancelled, String visible) {
-        if (!cancelled.get() && !visible.isEmpty()) {
-            sink.next(new ChatResponse(List.of(new Generation(new AssistantMessage(visible)))));
+    /** Sends a delta's reasoning, then its answer text, each as a chunk of its own. */
+    private static void emit(
+            FluxSink<ChatResponse> sink, AtomicBoolean cancelled, ThinkingFilter.Delta delta) {
+        if (cancelled.get()) {
+            return;
+        }
+        if (!delta.reasoning().isEmpty()) {
+            AssistantMessage reasoning =
+                    AssistantMessage.builder()
+                            .reasoning(ReasoningPart.of(delta.reasoning()))
+                            .build();
+            sink.next(new ChatResponse(List.of(new Generation(reasoning))));
+        }
+        if (!delta.text().isEmpty()) {
+            sink.next(
+                    new ChatResponse(List.of(new Generation(new AssistantMessage(delta.text())))));
         }
     }
 
@@ -415,19 +437,13 @@ public final class JitLlmChatModel implements ChatModel, AutoCloseable {
         List<AssistantMessage.ToolCall> toolCalls =
                 JitLlmConversions.toSpringToolCalls(result.toolCalls());
         JitLlmResponseParser.ParsedResponse parsed = this.responseParser.parse(result.text());
-        // A final stream chunk carries metadata only: its text was already streamed.
+        // A final stream chunk carries metadata only: its text and reasoning were already streamed.
         String content = (finalStreamChunk || !toolCalls.isEmpty()) ? "" : parsed.content();
-        Map<String, Object> properties =
-                parsed.thinking() != null
-                        ? Map.of(THINKING_METADATA_KEY, parsed.thinking())
-                        : Map.of();
-
-        AssistantMessage message =
-                AssistantMessage.builder()
-                        .content(content)
-                        .properties(properties)
-                        .toolCalls(toolCalls)
-                        .build();
+        AssistantMessage.Builder<?> message = AssistantMessage.builder();
+        if (!finalStreamChunk && parsed.thinking() != null) {
+            message.reasoning(ReasoningPart.of(parsed.thinking()));
+        }
+        message.content(content).toolCalls(toolCalls);
         ChatGenerationMetadata generationMetadata =
                 ChatGenerationMetadata.builder()
                         .finishReason(JitLlmConversions.toSpringFinishReason(result.finishReason()))
@@ -444,7 +460,8 @@ public final class JitLlmChatModel implements ChatModel, AutoCloseable {
                                 "generated-tokens-per-second",
                                 result.timings().generatedTokensPerSecond())
                         .build();
-        return new ChatResponse(List.of(new Generation(message, generationMetadata)), metadata);
+        return new ChatResponse(
+                List.of(new Generation(message.build(), generationMetadata)), metadata);
     }
 
     /** The request's options: the prompt's merged over this model's defaults. */
@@ -470,9 +487,11 @@ public final class JitLlmChatModel implements ChatModel, AutoCloseable {
     }
 
     /**
-     * Hides {@code <think>} blocks from streamed text, holding back a partial tag until the next
-     * token shows whether it is one. Each character is examined once, so filtering stays linear in
-     * the length of the output.
+     * Splits streamed text into the answer and the reasoning inside {@code <think>} blocks, holding
+     * back a partial tag until the next token shows whether it is one. Each character is examined a
+     * bounded number of times, so splitting stays linear in the length of the output. Leading
+     * whitespace of the answer and of each block is dropped, and whitespace before a closing tag
+     * too, so the streamed reasoning matches what {@link JitLlmResponseParser} returns.
      *
      * <p>When the prompt may already have opened the block (GLM-4 and LFM2 put {@code <think>} in
      * the generation prompt), the output starts with the reasoning and contains only {@code
@@ -484,6 +503,9 @@ public final class JitLlmChatModel implements ChatModel, AutoCloseable {
         private static final String OPEN = "<think>";
 
         private static final String CLOSE = "</think>";
+
+        /** What a delta made certain: answer text and reasoning text, either possibly empty. */
+        record Delta(String text, String reasoning) {}
 
         private enum State {
             /** The output may start inside a block the prompt opened. */
@@ -500,8 +522,14 @@ public final class JitLlmChatModel implements ChatModel, AutoCloseable {
         /** In {@link State#MAYBE_PRIMED}, where the search for {@code </think>} resumes. */
         private int primedScan;
 
-        /** Whether anything visible has been emitted; leading whitespace never is. */
+        /** Whether any answer text has been emitted. */
         private boolean started;
+
+        /** Whether the current block has emitted reasoning. */
+        private boolean blockStarted;
+
+        /** Whether any block has emitted reasoning; later blocks are separated by a blank line. */
+        private boolean reasoned;
 
         ThinkingFilter() {
             this(false);
@@ -511,29 +539,30 @@ public final class JitLlmChatModel implements ChatModel, AutoCloseable {
             this.state = mayStartInReasoning ? State.MAYBE_PRIMED : State.VISIBLE;
         }
 
-        /** The visible text this delta makes certain. */
-        String accept(String delta) {
+        /** The answer and reasoning text this delta makes certain. */
+        Delta accept(String delta) {
             this.pending.append(delta);
             return drain(false);
         }
 
-        /** The visible text still held back, once the output is complete. */
-        String finish() {
+        /** The answer and reasoning text still held back, once the output is complete. */
+        Delta finish() {
             return drain(true);
         }
 
-        private String drain(boolean end) {
-            StringBuilder out = new StringBuilder();
+        private Delta drain(boolean end) {
+            StringBuilder text = new StringBuilder();
+            StringBuilder reasoning = new StringBuilder();
             boolean progress = true;
             while (progress) {
                 progress =
                         switch (this.state) {
                             case MAYBE_PRIMED -> drainPrimed(end);
-                            case VISIBLE -> drainVisible(out, end);
-                            case THINKING -> drainThinking();
+                            case VISIBLE -> drainVisible(text, end);
+                            case THINKING -> drainThinking(reasoning, end);
                         };
             }
-            return out.toString();
+            return new Delta(text.toString(), reasoning.toString());
         }
 
         private boolean drainPrimed(boolean end) {
@@ -549,10 +578,9 @@ public final class JitLlmChatModel implements ChatModel, AutoCloseable {
             if (OPEN.startsWith(head) && !end) {
                 return false;
             }
-            int close = this.pending.indexOf(CLOSE, this.primedScan);
-            if (close >= 0) {
-                this.pending.delete(0, close + CLOSE.length());
-                this.state = State.VISIBLE;
+            if (this.pending.indexOf(CLOSE, this.primedScan) >= 0) {
+                // The prompt opened the block: what came so far is its reasoning.
+                enterBlock();
                 return true;
             }
             if (end) {
@@ -567,34 +595,70 @@ public final class JitLlmChatModel implements ChatModel, AutoCloseable {
         private boolean drainVisible(StringBuilder out, boolean end) {
             int open = this.pending.indexOf(OPEN);
             if (open >= 0) {
-                emit(out, open);
+                emitText(out, open);
                 this.pending.delete(0, OPEN.length());
-                this.state = State.THINKING;
+                enterBlock();
                 return true;
             }
             int held = end ? 0 : partialTagLength(this.pending, OPEN);
-            emit(out, this.pending.length() - held);
+            emitText(out, this.pending.length() - held);
             return false;
         }
 
-        private boolean drainThinking() {
+        private boolean drainThinking(StringBuilder out, boolean end) {
             int close = this.pending.indexOf(CLOSE);
+            int limit =
+                    (close >= 0)
+                            ? close
+                            : end
+                                    ? this.pending.length()
+                                    : this.pending.length() - partialTagLength(this.pending, CLOSE);
+            // Whitespace is held until more reasoning follows it: before a closing tag it is
+            // dropped.
+            int certain = limit;
+            while (certain > 0 && Character.isWhitespace(this.pending.charAt(certain - 1))) {
+                certain--;
+            }
+            emitReasoning(out, certain);
             if (close >= 0) {
-                this.pending.delete(0, close + CLOSE.length());
+                this.pending.delete(0, close - certain + CLOSE.length());
                 this.state = State.VISIBLE;
                 return true;
             }
-            // Keep only what could be the start of the closing tag.
-            this.pending.delete(0, Math.max(0, this.pending.length() - (CLOSE.length() - 1)));
+            if (end) {
+                this.pending.setLength(0);
+            }
             return false;
         }
 
-        /** Moves the first {@code length} pending characters to {@code out}. */
-        private void emit(StringBuilder out, int length) {
+        private void enterBlock() {
+            this.state = State.THINKING;
+            this.blockStarted = false;
+        }
+
+        /** Moves the first {@code length} pending characters to the answer. */
+        private void emitText(StringBuilder out, int length) {
             int from = 0;
             if (!this.started) {
                 from = Math.min(firstNonWhitespace(this.pending), length);
                 this.started = from < length;
+            }
+            out.append(this.pending, from, length);
+            this.pending.delete(0, length);
+        }
+
+        /** Moves the first {@code length} pending characters to the reasoning. */
+        private void emitReasoning(StringBuilder out, int length) {
+            int from = 0;
+            if (!this.blockStarted) {
+                from = Math.min(firstNonWhitespace(this.pending), length);
+                if (from < length) {
+                    this.blockStarted = true;
+                    if (this.reasoned) {
+                        out.append("\n\n");
+                    }
+                    this.reasoned = true;
+                }
             }
             out.append(this.pending, from, length);
             this.pending.delete(0, length);

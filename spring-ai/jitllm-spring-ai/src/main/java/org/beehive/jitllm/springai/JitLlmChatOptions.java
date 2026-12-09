@@ -201,8 +201,7 @@ public class JitLlmChatOptions implements ToolCallingChatOptions {
                 this.toolContext);
     }
 
-    // public Builder class exposed to users. Avoids having to deal with noisy generic
-    // parameters.
+    // public Builder class exposed to users. Avoids having to deal with noisy generic parameters.
     public static class Builder extends AbstractBuilder<Builder> {}
 
     protected abstract static class AbstractBuilder<B extends AbstractBuilder<B>>

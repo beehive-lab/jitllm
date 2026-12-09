@@ -37,17 +37,32 @@ failures. Build the modules on the same JDK first. `TORNADO_DEVICE_MEMORY` (defa
 the device budget. Lower it when another process holds the GPU, because a physical out-of-memory
 error reads like a budget failure. Sample `nvidia-smi` during the run to confirm the GPU is used.
 
-Measured on 2026-12-09 in `spring-ai/`, with jitllm 3.1.0 and TornadoVM 8.2.0 on an RTX 4090:
+Measured on 2026-12-09 in `spring-ai/`, with jitllm 3.1.0 and TornadoVM 8.2.0-jdk22plus-cuda on
+JDK 25 and an RTX 4090. The counts include the tests a model skips: the tool tests skip when the
+model's chat format has no tool calling (Phi-3, Mistral), and Spring AI's shared
+`AbstractToolCallingAdvisorIT` (12 tests, in `JitLlmToolCallingAdvisorIT`) runs only with
+`TOOL_SUITE=true`.
 
-| JDK / SDK | Model | jitllm-spring-ai | autoconfigure |
-| --- | --- | --- | --- |
-| 25 / 8.2.0-jdk22plus-cuda | Qwen3-0.6B-F16 | 50/50 | 7/7 |
-| 25 / 8.2.0-jdk22plus-cuda (4GB) | Llama-3.2-3B-Instruct-Q8_0 | 49/50 | 6/7 |
+| Model | jitllm-spring-ai | autoconfigure |
+| --- | --- | --- |
+| Qwen3-0.6B-F16, Qwen3-0.6B-BF16 | 75/75 | 7/7 |
+| Qwen3-1.7B-Q8_0, Qwen3-4B-Q8_0 | 75/75 | 7/7 |
+| gemma-4-E2B-it-Q8_0 | 75/75 | 7/7 |
+| Phi-3-mini-4k-instruct-fp16, Mistral-7B-Instruct-v0.3.fp16 (no tool calling) | 75/75 | 7/7 |
+| Qwen3.8-27B-Q4_0 | 75/75 | 7/7 |
+| Qwen3.8-27B-Q4_0, `TOOL_SUITE=true` (22GB) | 75/75 | 7/7 |
+| Llama-3.2-1B-Instruct (Q8_0, F16), Llama-3.2-3B-Instruct-Q8_0 | 74/75 | 6/7 |
 
-The Llama failures are the tool round trip: the 3B model keeps calling the tool, 40 times before
-Spring AI stops it, instead of answering from the result. It fails identically on jitllm 3.0.0,
-and the code did not change in the move, so it is model behaviour (or an older jitllm issue),
-not the adapter.
+The Llama failures are the tool round trip: the model calls the tool again, until Spring AI stops
+it, instead of answering from the result. The same happens when the loop is driven by hand without
+`ToolCallingAdvisor`, and on jitllm 3.0.0. jitllm renders the turns as Llama 3.2's own template
+does (the tools in the first user message, the result in the `ipython` role), so it is model
+behaviour, not the adapter.
+
+The shared suite also measures the model. Its weather tool requires a latitude and a longitude:
+Qwen 3 up to 4B and Gemma 4 E2B ask the user for them instead of supplying them (10 of 12
+failures), and Llama 3.2 3B sends arguments the schema rejects. Qwen3.8-27B passes all 12, through
+`call` and `stream`, with internal and external memory, `returnDirect` and tool-call limits.
 
 Historical, measured on jitllm 1.0.0 / TornadoVM 7.0.1, RTX 4090:
 

@@ -23,13 +23,13 @@ import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.beehive.jitllm.api.ThinkingMode;
-import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.springframework.ai.chat.client.ChatClient;
 import org.springframework.ai.chat.messages.AssistantMessage;
+import org.springframework.ai.chat.messages.part.ReasoningPart;
 import org.springframework.ai.chat.model.ChatResponse;
 import org.springframework.ai.chat.prompt.Prompt;
 import org.springframework.ai.tool.annotation.Tool;
@@ -49,23 +49,7 @@ class JitLlmChatModelIT {
 
     @BeforeAll
     static void loadModel() {
-        chatModel =
-                JitLlmChatModel.builder()
-                        .modelPath(Path.of(Objects.requireNonNull(System.getenv("MODEL"))))
-                        .onGpu(Boolean.getBoolean("use.tornadovm"))
-                        .contextLength(4096)
-                        .defaultOptions(
-                                JitLlmChatOptions.builder()
-                                        .temperature(0.0)
-                                        .maxTokens(512)
-                                        .seed(42L)
-                                        .build())
-                        .build();
-    }
-
-    @AfterAll
-    static void closeModel() {
-        chatModel.close();
+        chatModel = RealModel.get();
     }
 
     @Test
@@ -99,6 +83,8 @@ class JitLlmChatModelIT {
 
     @Test
     void callsAToolThroughChatClientAndUsesItsResult() {
+        Assumptions.assumeTrue(
+                chatModel.supportsToolCalling(), "the model's chat format has no tool calling");
         WeatherTools tools = new WeatherTools();
 
         String answer =
@@ -121,15 +107,10 @@ class JitLlmChatModelIT {
                                 "Write a long story about a dragon.",
                                 JitLlmChatOptions.builder().maxTokens(8).build()));
 
-        // A reasoning model may spend the whole budget thinking, so the truncated text
-        // can
-        // be in the thinking property rather than the content.
+        // A reasoning model may spend the whole budget thinking, so the truncated text can be in
+        // the reasoning rather than the content.
         AssistantMessage output = response.getResult().getOutput();
-        assertThat(
-                        output.getText()
-                                + output.getMetadata()
-                                        .getOrDefault(JitLlmChatModel.THINKING_METADATA_KEY, ""))
-                .isNotBlank();
+        assertThat(output.getText() + reasoningOf(output)).isNotBlank();
         assertThat(response.getResult().getMetadata().getFinishReason()).isEqualTo("LENGTH");
     }
 
@@ -138,10 +119,8 @@ class JitLlmChatModelIT {
         Assumptions.assumeTrue(
                 Objects.requireNonNull(System.getenv("MODEL")).contains("Qwen3"),
                 "needs a model with a reasoning phase");
-        // On the CPU: closing a second GPU model in this JVM would reset the TornadoVM
-        // state
-        // the shared model uses. Thinking control is the chat template's, whatever the
-        // backend.
+        // On the CPU: closing a second GPU model in this JVM would reset the TornadoVM state the
+        // shared model uses. Thinking control is the chat template's, whatever the backend.
         try (JitLlmChatModel noThinking =
                 JitLlmChatModel.builder()
                         .modelPath(Path.of(Objects.requireNonNull(System.getenv("MODEL"))))
@@ -155,16 +134,17 @@ class JitLlmChatModelIT {
                     noThinking.call(new Prompt("What is 2 + 2? Answer with the number."));
 
             assertThat(response.getResult().getOutput().getText()).contains("4");
-            assertThat(
-                            String.valueOf(
-                                    response.getResult()
-                                            .getOutput()
-                                            .getMetadata()
-                                            .getOrDefault(
-                                                    JitLlmChatModel.THINKING_METADATA_KEY, "")))
-                    .isBlank();
+            assertThat(reasoningOf(response.getResult().getOutput())).isBlank();
             assertThat(response.getMetadata().getUsage().getCompletionTokens()).isLessThan(20);
         }
+    }
+
+    private static String reasoningOf(AssistantMessage message) {
+        StringBuilder reasoning = new StringBuilder();
+        for (ReasoningPart part : message.getReasoning()) {
+            reasoning.append(Objects.requireNonNullElse(part.text(), ""));
+        }
+        return reasoning.toString();
     }
 
     static class WeatherTools {

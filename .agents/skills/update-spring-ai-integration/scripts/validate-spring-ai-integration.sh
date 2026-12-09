@@ -52,22 +52,27 @@ for module in jitllm-spring-ai jitllm-spring-ai-autoconfigure; do
             -DoutputDirectory="$work" >/dev/null)
     fi
     log="$work/$(basename "$module").log"
+    # The class name patterns also match @Nested classes (Spring AI's shared suites use them). The
+    # tornado launcher hands --params to sh, so they avoid parentheses.
     set +e
     "$TORNADOVM_HOME/bin/tornado" \
         --jvm="-Duse.tornadovm=true $preview --add-modules jdk.incubator.vector -Dtornado.device.memory=$device_memory -Xmx8g" \
         -cp "$module_dir/target/classes:$module_dir/target/test-classes:$(cat "$work/cp.txt"):$launcher" \
-        --params="execute --include-engine=junit-jupiter --scan-classpath $module_dir/target/test-classes --include-classname=.*Tests --include-classname=.*IT --details=tree" \
+        --params="execute --include-engine=junit-jupiter --scan-classpath $module_dir/target/test-classes --include-classname=.*Tests.* --include-classname=.*IT.* --details=tree" \
         org.junit.platform.console.ConsoleLauncher > "$log" 2>&1
     set -e
     found=$(sed -n 's/^\[[[:space:]]*\([0-9][0-9]*\) tests found[[:space:]]*\]$/\1/p' "$log" | tail -1)
     failed=$(sed -n 's/^\[[[:space:]]*\([0-9][0-9]*\) tests failed[[:space:]]*\]$/\1/p' "$log" | tail -1)
+    skipped=$(sed -n 's/^\[[[:space:]]*\([0-9][0-9]*\) tests skipped[[:space:]]*\]$/\1/p' "$log" | tail -1)
+    aborted=$(sed -n 's/^\[[[:space:]]*\([0-9][0-9]*\) tests aborted[[:space:]]*\]$/\1/p' "$log" | tail -1)
+    skipped=$(( ${skipped:-0} + ${aborted:-0} ))
     if [[ -z $found || -z $failed || $found == 0 ]]; then
         echo "$(basename "$module"): no JUnit summary; refusing to treat the run as successful" >&2
         tail -40 "$log" >&2
         status=1
         continue
     fi
-    echo "$(basename "$module"): $((found - failed))/$found passed"
+    echo "$(basename "$module"): $((found - failed - skipped))/$((found - skipped)) passed, $skipped skipped"
     if ((failed != 0)); then
         sed 's/\x1b\[[0-9;]*m//g' "$log" | sed -n '/^Failures (/,/^Test run finished/p' | grep -E "JUnit Jupiter:|=>" >&2
         status=1

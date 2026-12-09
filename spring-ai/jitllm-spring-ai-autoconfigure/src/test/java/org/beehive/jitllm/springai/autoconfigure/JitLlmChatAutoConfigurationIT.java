@@ -18,7 +18,9 @@ package org.beehive.jitllm.springai.autoconfigure;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import java.util.concurrent.atomic.AtomicBoolean;
 import org.beehive.jitllm.springai.JitLlmChatModel;
+import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.springframework.ai.chat.client.ChatClient;
@@ -53,6 +55,7 @@ class JitLlmChatAutoConfigurationIT {
 
     @Test
     void theConfiguredModelAnswersAndCallsTools() {
+        AtomicBoolean toolCalling = new AtomicBoolean(true);
         this.contextRunner.run(
                 context -> {
                     assertThat(context).hasSingleBean(JitLlmChatModel.class);
@@ -65,6 +68,10 @@ class JitLlmChatAutoConfigurationIT {
                                             .call()
                                             .content())
                             .containsIgnoringCase("Paris");
+                    if (!context.getBean(JitLlmChatModel.class).supportsToolCalling()) {
+                        toolCalling.set(false);
+                        return;
+                    }
                     assertThat(
                                     client.prompt()
                                             .user(
@@ -74,6 +81,7 @@ class JitLlmChatAutoConfigurationIT {
                                             .content())
                             .containsIgnoringCase("sunny");
                 });
+        Assumptions.assumeTrue(toolCalling.get(), "the model's chat format has no tool calling");
     }
 
     static class WeatherTools {

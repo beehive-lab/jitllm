@@ -55,6 +55,12 @@
             <version>1.4.2</version>
             <scope>test</scope>
         </dependency>
+        <!-- Spring AI's shared suites: tool calling through ToolCallingAdvisor, ChatOptions. -->
+        <dependency>
+            <groupId>org.springframework.ai</groupId>
+            <artifactId>spring-ai-test</artifactId>
+            <scope>test</scope>
+        </dependency>
     </dependencies>
 
     <build>

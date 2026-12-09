@@ -131,6 +131,9 @@ first and moved into place only once it is complete. Later starts use the cached
 
 jitLLM uses the model's own chat template to offer tools and to parse the calls the model makes.
 The calls come back as `AssistantMessage.ToolCall`s, which Spring AI's tool calling then executes.
+Tool calling needs a chat format that supports it, as Llama 3, Qwen 3, Gemma 4, IBM Granite and
+LFM2 do. Mistral and Phi-3 do not, and a request that offers them tools fails with an
+`UnsupportedOperationException`; `JitLlmChatModel.supportsToolCalling()` tells which a model is.
 Forced tool choice is not supported, and neither are tools combined with a JSON response format.
 When a request offers tools, a streaming call returns the response in a single chunk, because the
 calls are only known once generation ends.
@@ -138,8 +141,10 @@ calls are only known once generation ends.
 ## Thinking
 
 For reasoning models such as Qwen 3, the content of `<think>` blocks is removed from the answer
-and returned in the assistant message's `thinking` metadata. Streamed chunks carry only the
-answer. Set `spring.ai.jitllm.chat.thinking=disabled` to skip the reasoning phase. jitLLM treats
+and returned as the assistant message's `ReasoningPart`s, which `getReasoning()` returns and
+`getText()` leaves out. A stream sends the reasoning as chunks of its own, with a `ReasoningPart`
+and no text, so `ChatClient.stream().content()` returns only the answer and `MessageAggregator`
+collects the reasoning apart from it. Set `spring.ai.jitllm.chat.thinking=disabled` to skip the reasoning phase. jitLLM treats
 the reasoning mode as model configuration, so it is set when the model loads rather than per
 request.
 

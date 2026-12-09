@@ -39,6 +39,7 @@ import org.beehive.jitllm.api.TextGenerationModel;
 import org.junit.jupiter.api.Test;
 import org.springframework.ai.chat.messages.AssistantMessage;
 import org.springframework.ai.chat.messages.UserMessage;
+import org.springframework.ai.chat.messages.part.ReasoningPart;
 import org.springframework.ai.chat.model.ChatResponse;
 import org.springframework.ai.chat.prompt.ChatOptions;
 import org.springframework.ai.chat.prompt.Prompt;
@@ -77,8 +78,7 @@ class JitLlmChatModelTests {
 
         AssistantMessage message = response.getResult().getOutput();
         assertThat(message.getText()).isEqualTo("Paris.");
-        assertThat(message.getMetadata())
-                .containsEntry(JitLlmChatModel.THINKING_METADATA_KEY, "plan");
+        assertThat(message.getReasoning()).extracting(ReasoningPart::text).containsExactly("plan");
         assertThat(response.getResult().getMetadata().getFinishReason()).isEqualTo("STOP");
         assertThat(response.getMetadata().getModel()).isEqualTo("test-model");
         assertThat(response.getMetadata().getUsage().getPromptTokens()).isEqualTo(7);
@@ -193,16 +193,21 @@ class JitLlmChatModelTests {
                         .block();
 
         assertThat(chunks).isNotNull();
+        // The reasoning streams as reasoning chunks, apart from the answer's.
+        assertThat(chunks.get(0).getResult().getOutput().getReasoning())
+                .extracting(ReasoningPart::text)
+                .containsExactly("hm");
+        assertThat(chunks.get(0).getResult().getOutput().getText()).isNullOrEmpty();
         StringBuilder text = new StringBuilder();
-        for (ChatResponse chunk : chunks.subList(0, chunks.size() - 1)) {
+        for (ChatResponse chunk : chunks.subList(1, chunks.size() - 1)) {
+            assertThat(chunk.getResult().getOutput().getReasoning()).isEmpty();
             text.append(chunk.getResult().getOutput().getText());
         }
         assertThat(text.toString()).isEqualTo("Hello world");
         ChatResponse last = chunks.get(chunks.size() - 1);
         assertThat(last.getResult().getOutput().getText()).isEmpty();
+        assertThat(last.getResult().getOutput().getReasoning()).isEmpty();
         assertThat(last.getResult().getMetadata().getFinishReason()).isEqualTo("STOP");
-        assertThat(last.getResult().getOutput().getMetadata())
-                .containsEntry(JitLlmChatModel.THINKING_METADATA_KEY, "hm");
     }
 
     @Test
@@ -313,44 +318,53 @@ class JitLlmChatModelTests {
     @Test
     void thinkingFilterHoldsBackASplitTag() {
         JitLlmChatModel.ThinkingFilter filter = new JitLlmChatModel.ThinkingFilter();
-        assertThat(filter.accept("Hi <th")).isEqualTo("Hi ");
-        assertThat(filter.accept("ink>secret</think> there")).isEqualTo(" there");
-        assertThat(filter.accept(" <b>")).isEqualTo(" <b>");
-        assertThat(filter.accept(" <thi")).isEqualTo(" ");
-        assertThat(filter.finish()).isEqualTo("<thi");
+        assertThat(filter.accept("Hi <th")).isEqualTo(delta("Hi ", ""));
+        assertThat(filter.accept("ink>secret</think> there")).isEqualTo(delta(" there", "secret"));
+        assertThat(filter.accept(" <b>")).isEqualTo(delta(" <b>", ""));
+        assertThat(filter.accept(" <thi")).isEqualTo(delta(" ", ""));
+        assertThat(filter.finish()).isEqualTo(delta("<thi", ""));
     }
 
     @Test
     void thinkingFilterSkipsLeadingWhitespaceAndSplitClosingTags() {
         JitLlmChatModel.ThinkingFilter filter = new JitLlmChatModel.ThinkingFilter();
-        assertThat(filter.accept("<think>a</th")).isEmpty();
-        assertThat(filter.accept("ink>\n\n")).isEmpty();
-        assertThat(filter.accept("Paris")).isEqualTo("Paris");
+        assertThat(filter.accept("<think>a</th")).isEqualTo(delta("", "a"));
+        assertThat(filter.accept("ink>\n\n")).isEqualTo(delta("", ""));
+        assertThat(filter.accept("Paris")).isEqualTo(delta("Paris", ""));
     }
 
     @Test
-    void aPrimedThinkingFilterHidesReasoningBeforeALoneClosingTag() {
+    void thinkingFilterStreamsReasoningLikeTheParserReturnsIt() {
+        JitLlmChatModel.ThinkingFilter filter = new JitLlmChatModel.ThinkingFilter();
+        assertThat(filter.accept("<think>\n a ")).isEqualTo(delta("", "a"));
+        assertThat(filter.accept("b </think>x<think>c\n</think>")).isEqualTo(delta("x", " b\n\nc"));
+        assertThat(filter.accept("<think>cut off ")).isEqualTo(delta("", "\n\ncut off"));
+        assertThat(filter.finish()).isEqualTo(delta("", ""));
+    }
+
+    @Test
+    void aPrimedThinkingFilterTreatsTextBeforeALoneClosingTagAsReasoning() {
         JitLlmChatModel.ThinkingFilter filter = new JitLlmChatModel.ThinkingFilter(true);
-        assertThat(filter.accept("let me ")).isEmpty();
-        assertThat(filter.accept("think</thi")).isEmpty();
-        assertThat(filter.accept("nk>\n\nParis")).isEqualTo("Paris");
-        assertThat(filter.accept(".")).isEqualTo(".");
-        assertThat(filter.finish()).isEmpty();
+        assertThat(filter.accept("let me ")).isEqualTo(delta("", ""));
+        assertThat(filter.accept("think</thi")).isEqualTo(delta("", ""));
+        assertThat(filter.accept("nk>\n\nParis")).isEqualTo(delta("Paris", "let me think"));
+        assertThat(filter.accept(".")).isEqualTo(delta(".", ""));
+        assertThat(filter.finish()).isEqualTo(delta("", ""));
     }
 
     @Test
     void aPrimedThinkingFilterStreamsAnOrdinaryBlockAndFlushesUntaggedText() {
         JitLlmChatModel.ThinkingFilter tagged = new JitLlmChatModel.ThinkingFilter(true);
-        assertThat(tagged.accept("\n<thi")).isEmpty();
-        assertThat(tagged.accept("nk>plan</think>Paris")).isEqualTo("Paris");
+        assertThat(tagged.accept("\n<thi")).isEqualTo(delta("", ""));
+        assertThat(tagged.accept("nk>plan</think>Paris")).isEqualTo(delta("Paris", "plan"));
 
         JitLlmChatModel.ThinkingFilter untagged = new JitLlmChatModel.ThinkingFilter(true);
-        assertThat(untagged.accept("Just an answer")).isEmpty();
-        assertThat(untagged.finish()).isEqualTo("Just an answer");
+        assertThat(untagged.accept("Just an answer")).isEqualTo(delta("", ""));
+        assertThat(untagged.finish()).isEqualTo(delta("Just an answer", ""));
     }
 
     @Test
-    void aPrimedModelStreamsOnlyTheAnswer() {
+    void aPrimedModelStreamsTheReasoningApartFromTheAnswer() {
         JitLlmChatModel model =
                 new JitLlmChatModel(
                         this.engine,
@@ -369,11 +383,33 @@ class JitLlmChatModelTests {
 
         List<ChatResponse> chunks = model.stream(new Prompt("capital?")).collectList().block();
 
-        assertThat(chunks)
+        assertThat(chunks).hasSize(4);
+        assertThat(chunks.get(0).getResult().getOutput().getReasoning())
+                .extracting(ReasoningPart::text)
+                .containsExactly("plan");
+        assertThat(chunks.subList(1, 4))
                 .extracting(chunk -> chunk.getResult().getOutput().getText())
                 .containsExactly("Paris", ".", "");
-        assertThat(chunks.get(2).getResult().getOutput().getMetadata())
-                .containsEntry(JitLlmChatModel.THINKING_METADATA_KEY, "plan");
+        assertThat(chunks.get(3).getResult().getOutput().getReasoning()).isEmpty();
+    }
+
+    @Test
+    void aCallReturnsTheReasoningOfAPrimedModel() {
+        this.engine.session.script(
+                result("plan</think>\n\nParis.", FinishReason.STOP_TOKEN, List.of()));
+
+        AssistantMessage message =
+                chatModel(JitLlmChatOptions.builder().build())
+                        .call(new Prompt("capital?"))
+                        .getResult()
+                        .getOutput();
+
+        assertThat(message.getText()).isEqualTo("Paris.");
+        assertThat(message.getReasoning()).extracting(ReasoningPart::text).containsExactly("plan");
+    }
+
+    private static JitLlmChatModel.ThinkingFilter.Delta delta(String text, String reasoning) {
+        return new JitLlmChatModel.ThinkingFilter.Delta(text, reasoning);
     }
 
     private static FunctionToolCallback<?, ?> weatherTool() {
