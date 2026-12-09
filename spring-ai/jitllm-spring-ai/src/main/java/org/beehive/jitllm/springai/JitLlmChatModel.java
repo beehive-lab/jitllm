@@ -25,6 +25,8 @@ import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
@@ -111,12 +113,19 @@ public final class JitLlmChatModel implements ChatModel, AutoCloseable {
 
     private final boolean onGpu;
 
+    private final boolean reasoningMayOpenInPrompt;
+
     private final JitLlmResponseParser responseParser = new JitLlmResponseParser();
 
     // The engine runs one generation at a time on a session.
     private final ReentrantLock lock = new ReentrantLock();
 
     private final AtomicBoolean unsupportedOptionsWarned = new AtomicBoolean();
+
+    // Requests running or waiting for the lock, so that close() can stop them rather than wait.
+    private final Set<CancellationToken> inFlight = ConcurrentHashMap.newKeySet();
+
+    private volatile boolean closing;
 
     private @Nullable GenerationSession session;
 
@@ -131,9 +140,28 @@ public final class JitLlmChatModel implements ChatModel, AutoCloseable {
             JitLlmChatOptions defaultOptions,
             ToolCallingManager toolCallingManager,
             ObservationRegistry observationRegistry) {
+        this(
+                model,
+                modelName,
+                onGpu,
+                false,
+                defaultOptions,
+                toolCallingManager,
+                observationRegistry);
+    }
+
+    JitLlmChatModel(
+            TextGenerationModel model,
+            String modelName,
+            boolean onGpu,
+            boolean reasoningMayOpenInPrompt,
+            JitLlmChatOptions defaultOptions,
+            ToolCallingManager toolCallingManager,
+            ObservationRegistry observationRegistry) {
         this.model = Objects.requireNonNull(model, "model must not be null");
         this.modelName = modelName;
         this.onGpu = onGpu;
+        this.reasoningMayOpenInPrompt = reasoningMayOpenInPrompt;
         this.defaultOptions =
                 Objects.requireNonNull(defaultOptions, "defaultOptions must not be null");
         this.toolCallingManager =
@@ -224,9 +252,14 @@ public final class JitLlmChatModel implements ChatModel, AutoCloseable {
         this.observationConvention = observationConvention;
     }
 
-    /** Releases the model and its accelerator resources. */
+    /**
+     * Releases the model and its accelerator resources. Requests still running are cancelled rather
+     * than run to {@code maxTokens}.
+     */
     @Override
     public void close() {
+        this.closing = true;
+        this.inFlight.forEach(CancellationToken::cancel);
         this.lock.lock();
         try {
             if (this.closed) {
@@ -246,8 +279,7 @@ public final class JitLlmChatModel implements ChatModel, AutoCloseable {
 
     private void streamInto(Prompt prompt, FluxSink<ChatResponse> sink) {
         AtomicBoolean cancelled = new AtomicBoolean();
-        // A subscriber that cancels (a client that disconnected, take(n)) stops the
-        // generation
+        // A subscriber that cancels (a client that disconnected, take(n)) stops the generation
         // itself, rather than leaving the GPU to run to maxTokens for nobody.
         CancellationToken cancellation = new CancellationToken();
         sink.onDispose(
@@ -257,9 +289,8 @@ public final class JitLlmChatModel implements ChatModel, AutoCloseable {
                 });
         try {
             if (!resolveTools(prompt).isEmpty()) {
-                // Tool calls are only known once generation ends, so a request that
-                // offers
-                // tools is answered in one chunk.
+                // Tool calls are only known once generation ends, so a request that offers tools
+                // is answered in one chunk.
                 GenerationResult result = generate(prompt, cancellation, null);
                 if (!cancelled.get()) {
                     sink.next(toChatResponse(result, false));
@@ -267,22 +298,13 @@ public final class JitLlmChatModel implements ChatModel, AutoCloseable {
                 }
                 return;
             }
-            ThinkingFilter filter = new ThinkingFilter();
+            ThinkingFilter filter = new ThinkingFilter(this.reasoningMayOpenInPrompt);
             GenerationResult result =
                     generate(
                             prompt,
                             cancellation,
-                            event -> {
-                                String visible = filter.accept(event.text());
-                                if (!cancelled.get() && !visible.isEmpty()) {
-                                    sink.next(
-                                            new ChatResponse(
-                                                    List.of(
-                                                            new Generation(
-                                                                    new AssistantMessage(
-                                                                            visible)))));
-                                }
-                            });
+                            event -> emitText(sink, cancelled, filter.accept(event.text())));
+            emitText(sink, cancelled, filter.finish());
             if (!cancelled.get()) {
                 sink.next(toChatResponse(result, true));
                 sink.complete();
@@ -292,14 +314,19 @@ public final class JitLlmChatModel implements ChatModel, AutoCloseable {
                 sink.error(ex);
             }
         } catch (Error ex) {
-            // An Error (a missing TornadoVM class, say) would end the scheduler's task
-            // and
-            // leave the subscriber waiting forever, and Reactor drops JVM-fatal errors
-            // such
-            // as LinkageError rather than signalling them, so it is wrapped.
+            // An Error (a missing TornadoVM class, say) would end the scheduler's task and leave
+            // the subscriber waiting forever, and Reactor drops JVM-fatal errors such as
+            // LinkageError rather than signalling them, so it is wrapped.
             if (!cancelled.get()) {
                 sink.error(new IllegalStateException("jitLLM generation failed: " + ex, ex));
             }
+        }
+    }
+
+    private static void emitText(
+            FluxSink<ChatResponse> sink, AtomicBoolean cancelled, String visible) {
+        if (!cancelled.get() && !visible.isEmpty()) {
+            sink.next(new ChatResponse(List.of(new Generation(new AssistantMessage(visible)))));
         }
     }
 
@@ -335,10 +362,13 @@ public final class JitLlmChatModel implements ChatModel, AutoCloseable {
         if (onEvent != null) {
             request.onEvent(onEvent);
         }
-        if (cancellation != null) {
-            request.cancellation(cancellation);
-        }
+        CancellationToken token = (cancellation != null) ? cancellation : new CancellationToken();
+        request.cancellation(token);
 
+        this.inFlight.add(token);
+        if (this.closing) {
+            token.cancel();
+        }
         this.lock.lock();
         try {
             Assert.state(!this.closed, "the model is closed");
@@ -372,6 +402,7 @@ public final class JitLlmChatModel implements ChatModel, AutoCloseable {
             return result;
         } finally {
             this.lock.unlock();
+            this.inFlight.remove(token);
         }
     }
 
@@ -440,7 +471,13 @@ public final class JitLlmChatModel implements ChatModel, AutoCloseable {
 
     /**
      * Hides {@code <think>} blocks from streamed text, holding back a partial tag until the next
-     * token shows whether it is one.
+     * token shows whether it is one. Each character is examined once, so filtering stays linear in
+     * the length of the output.
+     *
+     * <p>When the prompt may already have opened the block (GLM-4 and LFM2 put {@code <think>} in
+     * the generation prompt), the output starts with the reasoning and contains only {@code
+     * </think>}. A filter told so holds its output until it sees an opening tag (an ordinary
+     * block), a closing tag (everything before it was reasoning), or the end of the output.
      */
     static final class ThinkingFilter {
 
@@ -448,51 +485,138 @@ public final class JitLlmChatModel implements ChatModel, AutoCloseable {
 
         private static final String CLOSE = "</think>";
 
-        private final StringBuilder text = new StringBuilder();
-
-        private int emitted;
-
-        String accept(String delta) {
-            this.text.append(delta);
-            String visible = visiblePrefix(this.text.toString());
-            if (this.emitted == 0) {
-                visible = visible.stripLeading();
-                if (visible.isEmpty()) {
-                    return "";
-                }
-                // Leading whitespace is never emitted; remember what was skipped.
-                this.emitted = visiblePrefix(this.text.toString()).length() - visible.length();
-                visible = visiblePrefix(this.text.toString());
-            }
-            String next = visible.substring(this.emitted);
-            this.emitted = visible.length();
-            return next;
+        private enum State {
+            /** The output may start inside a block the prompt opened. */
+            MAYBE_PRIMED,
+            VISIBLE,
+            THINKING
         }
 
-        private static String visiblePrefix(String text) {
-            StringBuilder visible = new StringBuilder();
-            int cursor = 0;
-            while (cursor < text.length()) {
-                int open = text.indexOf(OPEN, cursor);
-                if (open < 0) {
-                    String tail = text.substring(cursor);
-                    visible.append(tail, 0, tail.length() - partialTagLength(tail, OPEN));
-                    break;
-                }
-                visible.append(text, cursor, open);
-                int close = text.indexOf(CLOSE, open + OPEN.length());
-                if (close < 0) {
-                    break;
-                }
-                cursor = close + CLOSE.length();
+        /** Text received but not yet emitted or discarded. */
+        private final StringBuilder pending = new StringBuilder();
+
+        private State state;
+
+        /** In {@link State#MAYBE_PRIMED}, where the search for {@code </think>} resumes. */
+        private int primedScan;
+
+        /** Whether anything visible has been emitted; leading whitespace never is. */
+        private boolean started;
+
+        ThinkingFilter() {
+            this(false);
+        }
+
+        ThinkingFilter(boolean mayStartInReasoning) {
+            this.state = mayStartInReasoning ? State.MAYBE_PRIMED : State.VISIBLE;
+        }
+
+        /** The visible text this delta makes certain. */
+        String accept(String delta) {
+            this.pending.append(delta);
+            return drain(false);
+        }
+
+        /** The visible text still held back, once the output is complete. */
+        String finish() {
+            return drain(true);
+        }
+
+        private String drain(boolean end) {
+            StringBuilder out = new StringBuilder();
+            boolean progress = true;
+            while (progress) {
+                progress =
+                        switch (this.state) {
+                            case MAYBE_PRIMED -> drainPrimed(end);
+                            case VISIBLE -> drainVisible(out, end);
+                            case THINKING -> drainThinking();
+                        };
             }
-            return visible.toString();
+            return out.toString();
+        }
+
+        private boolean drainPrimed(boolean end) {
+            int first = firstNonWhitespace(this.pending);
+            String head =
+                    this.pending.substring(
+                            first, Math.min(this.pending.length(), first + OPEN.length()));
+            if (head.equals(OPEN)) {
+                // An ordinary block: the prompt did not open one.
+                this.state = State.VISIBLE;
+                return true;
+            }
+            if (OPEN.startsWith(head) && !end) {
+                return false;
+            }
+            int close = this.pending.indexOf(CLOSE, this.primedScan);
+            if (close >= 0) {
+                this.pending.delete(0, close + CLOSE.length());
+                this.state = State.VISIBLE;
+                return true;
+            }
+            if (end) {
+                // No closing tag: the prompt did not open a block after all.
+                this.state = State.VISIBLE;
+                return true;
+            }
+            this.primedScan = Math.max(0, this.pending.length() - (CLOSE.length() - 1));
+            return false;
+        }
+
+        private boolean drainVisible(StringBuilder out, boolean end) {
+            int open = this.pending.indexOf(OPEN);
+            if (open >= 0) {
+                emit(out, open);
+                this.pending.delete(0, OPEN.length());
+                this.state = State.THINKING;
+                return true;
+            }
+            int held = end ? 0 : partialTagLength(this.pending, OPEN);
+            emit(out, this.pending.length() - held);
+            return false;
+        }
+
+        private boolean drainThinking() {
+            int close = this.pending.indexOf(CLOSE);
+            if (close >= 0) {
+                this.pending.delete(0, close + CLOSE.length());
+                this.state = State.VISIBLE;
+                return true;
+            }
+            // Keep only what could be the start of the closing tag.
+            this.pending.delete(0, Math.max(0, this.pending.length() - (CLOSE.length() - 1)));
+            return false;
+        }
+
+        /** Moves the first {@code length} pending characters to {@code out}. */
+        private void emit(StringBuilder out, int length) {
+            int from = 0;
+            if (!this.started) {
+                from = Math.min(firstNonWhitespace(this.pending), length);
+                this.started = from < length;
+            }
+            out.append(this.pending, from, length);
+            this.pending.delete(0, length);
+        }
+
+        private static int firstNonWhitespace(CharSequence text) {
+            int index = 0;
+            while (index < text.length() && Character.isWhitespace(text.charAt(index))) {
+                index++;
+            }
+            return index;
         }
 
         /** How many trailing characters could be the start of {@code tag}. */
-        private static int partialTagLength(String text, String tag) {
+        private static int partialTagLength(CharSequence text, String tag) {
             for (int length = Math.min(tag.length() - 1, text.length()); length > 0; length--) {
-                if (text.endsWith(tag.substring(0, length))) {
+                int offset = text.length() - length;
+                int matched = 0;
+                while (matched < length && text.charAt(offset + matched) == tag.charAt(matched)) {
+                    matched++;
+                }
+                if (matched == length) {
                     return length;
                 }
             }
@@ -688,10 +812,15 @@ public final class JitLlmChatModel implements ChatModel, AutoCloseable {
                     this.modelName != null
                             ? this.modelName
                             : String.valueOf(modelFile.getFileName());
+            // GLM-4 and LFM2 open <think> in the prompt, so their output starts with the reasoning.
+            boolean reasoningMayOpenInPrompt =
+                    this.thinking != ThinkingMode.DISABLED
+                            && textModel.info().capabilities().thinkingControl();
             return new JitLlmChatModel(
                     textModel,
                     name,
                     this.onGpu,
+                    reasoningMayOpenInPrompt,
                     this.defaultOptions,
                     Objects.requireNonNullElse(
                             this.toolCallingManager, DEFAULT_TOOL_CALLING_MANAGER),

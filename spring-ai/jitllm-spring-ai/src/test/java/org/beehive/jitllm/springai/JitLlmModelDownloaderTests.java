@@ -17,17 +17,20 @@
 package org.beehive.jitllm.springai;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatExceptionOfType;
 import static org.assertj.core.api.Assertions.assertThatIllegalArgumentException;
 import static org.assertj.core.api.Assertions.assertThatIllegalStateException;
 
 import com.sun.net.httpserver.HttpServer;
 import java.io.IOException;
 import java.io.OutputStream;
+import java.io.UncheckedIOException;
 import java.net.InetSocketAddress;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 import org.junit.jupiter.api.AfterEach;
@@ -52,6 +55,10 @@ class JitLlmModelDownloaderTests {
 
     private final List<String> authorizations = new CopyOnWriteArrayList<>();
 
+    private final List<String> cdnAuthorizations = new CopyOnWriteArrayList<>();
+
+    private String cdnUrl;
+
     @BeforeEach
     void startServer() throws IOException {
         this.server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
@@ -61,13 +68,16 @@ class JitLlmModelDownloaderTests {
                 exchange -> {
                     this.authorizations.add(
                             String.valueOf(exchange.getRequestHeaders().getFirst("Authorization")));
-                    exchange.getResponseHeaders().add("Location", this.baseUrl + "/cdn/model.gguf");
+                    // Another host name for the same server: the CDN is another host.
+                    exchange.getResponseHeaders().add("Location", this.cdnUrl + "/cdn/model.gguf");
                     exchange.sendResponseHeaders(302, -1);
                     exchange.close();
                 });
         this.server.createContext(
                 "/cdn/model.gguf",
                 exchange -> {
+                    this.cdnAuthorizations.add(
+                            String.valueOf(exchange.getRequestHeaders().getFirst("Authorization")));
                     exchange.sendResponseHeaders(200, MODEL.length);
                     try (OutputStream body = exchange.getResponseBody()) {
                         body.write(MODEL);
@@ -79,8 +89,24 @@ class JitLlmModelDownloaderTests {
                     exchange.sendResponseHeaders(401, -1);
                     exchange.close();
                 });
+        this.server.createContext(
+                "/owner/stall/resolve/main/model.gguf",
+                exchange -> {
+                    exchange.sendResponseHeaders(200, 1024);
+                    OutputStream body = exchange.getResponseBody();
+                    body.write(MODEL);
+                    body.flush();
+                    try {
+                        Thread.sleep(10_000);
+                    } catch (InterruptedException ex) {
+                        Thread.currentThread().interrupt();
+                    }
+                    exchange.close();
+                });
+        this.server.setExecutor(java.util.concurrent.Executors.newCachedThreadPool());
         this.server.start();
         this.baseUrl = "http://127.0.0.1:" + this.server.getAddress().getPort();
+        this.cdnUrl = "http://localhost:" + this.server.getAddress().getPort();
     }
 
     @AfterEach
@@ -115,6 +141,29 @@ class JitLlmModelDownloaderTests {
     }
 
     @Test
+    void thePortAndTheQueryStringAreDistinctCacheEntries() {
+        JitLlmModelDownloader downloader = new JitLlmModelDownloader(this.cache, null);
+
+        Path plain = downloader.cachePath("https://example.com/models/model.gguf");
+        Path port = downloader.cachePath("https://example.com:8443/models/model.gguf");
+        Path query = downloader.cachePath("https://example.com/models/model.gguf?v=2");
+        Path otherQuery = downloader.cachePath("https://example.com/models/model.gguf?v=3");
+
+        assertThat(port).isEqualTo(this.cache.resolve("example.com_8443/models/model.gguf"));
+        assertThat(query.getFileName().toString()).isEqualTo("model.gguf");
+        assertThat(List.of(plain, port, query, otherQuery)).doesNotHaveDuplicates();
+    }
+
+    @Test
+    void aPlainHttpUrlIsRejected() {
+        JitLlmModelDownloader downloader = new JitLlmModelDownloader(this.cache, "secret");
+
+        assertThatIllegalArgumentException()
+                .isThrownBy(() -> downloader.sourceUri("http://example.com/model.gguf"))
+                .withMessageContaining("https");
+    }
+
+    @Test
     void malformedOrEscapingReferencesAreRejected() {
         JitLlmModelDownloader downloader = new JitLlmModelDownloader(this.cache, null);
 
@@ -129,7 +178,11 @@ class JitLlmModelDownloaderTests {
     @Test
     void downloadsOnceFollowingRedirectsAndSendsTheToken() throws IOException {
         JitLlmModelDownloader downloader =
-                new JitLlmModelDownloader(this.cache, "secret", this.baseUrl);
+                new JitLlmModelDownloader(
+                        this.cache,
+                        "secret",
+                        this.baseUrl,
+                        JitLlmModelDownloader.DEFAULT_STALL_TIMEOUT);
 
         Path first = downloader.resolve("hf://owner/repo/model.gguf");
         Path second = downloader.resolve("hf://owner/repo/model.gguf");
@@ -137,18 +190,39 @@ class JitLlmModelDownloaderTests {
         assertThat(first).isEqualTo(second).isEqualTo(this.cache.resolve("owner/repo/model.gguf"));
         assertThat(Files.readAllBytes(first)).isEqualTo(MODEL);
         assertThat(this.authorizations).containsExactly("Bearer secret");
-        assertThat(first.resolveSibling("model.gguf.part")).doesNotExist();
+        // The redirect leads to another host, which does not get the token.
+        assertThat(this.cdnAuthorizations).containsExactly("null");
+        try (var files = Files.list(first.getParent())) {
+            assertThat(files).containsExactly(first);
+        }
     }
 
     @Test
     void aFailedDownloadLeavesNothingBehindAndMentionsTheToken() {
         JitLlmModelDownloader downloader =
-                new JitLlmModelDownloader(this.cache, null, this.baseUrl);
+                new JitLlmModelDownloader(
+                        this.cache,
+                        null,
+                        this.baseUrl,
+                        JitLlmModelDownloader.DEFAULT_STALL_TIMEOUT);
 
         assertThatIllegalStateException()
                 .isThrownBy(() -> downloader.resolve("hf://owner/gated/model.gguf"))
                 .withMessageContaining("HTTP 401")
                 .withMessageContaining("token");
         assertThat(this.cache.resolve("owner/gated")).isEmptyDirectory();
+    }
+
+    @Test
+    void aStalledDownloadFailsInsteadOfHanging() {
+        JitLlmModelDownloader downloader =
+                new JitLlmModelDownloader(this.cache, null, this.baseUrl, Duration.ofMillis(500));
+
+        long start = System.nanoTime();
+        assertThatExceptionOfType(UncheckedIOException.class)
+                .isThrownBy(() -> downloader.resolve("hf://owner/stall/model.gguf"))
+                .withStackTraceContaining("No data received");
+        assertThat(Duration.ofNanos(System.nanoTime() - start)).isLessThan(Duration.ofSeconds(5));
+        assertThat(this.cache.resolve("owner/stall")).isEmptyDirectory();
     }
 }

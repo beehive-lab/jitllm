@@ -49,8 +49,10 @@ ls spring-ai/*/src/main/java/org/beehive/jitllm/springai
   `prepare-release.yml` sets together with the root pom's, and `${jdk.version.suffix}` from the
   same `jdk21` / `jdk22plus` profiles. `scripts/set-tornadovm-release.sh` sets
   `tornadovm.release.version` in both poms. Do not bump them by hand.
-- **Released with jitllm.** `deploy-maven-central.yml` deploys `spring-ai/` after jitllm in each
-  JDK leg. It compiles against the jitllm that the same leg just installed locally.
+- **Released with jitllm.** In each JDK leg, `deploy-maven-central.yml` installs jitllm and
+  builds `spring-ai/` under `-P release` (javadoc, signing) before uploading either, so a broken
+  integration stops the release before jitllm is public. If an upload fails after jitllm is on
+  Central, rerun the workflow with `spring_ai_only` to publish only `spring-ai/`.
 - **Tested with jitllm.** CI's `build-linux` (CUDA, OpenCL; JDK 21 and 25) and `build-macos`
   (Metal) jobs run `./mvnw -f spring-ai/pom.xml verify` and then `validate-spring-ai-integration.sh`
   on `Qwen3-0.6B-f16.gguf`, against the jitllm the job installed.

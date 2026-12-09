@@ -28,6 +28,10 @@ import org.jspecify.annotations.Nullable;
  * content. This preserves partially generated thinking text when generation stops because of a
  * length limit.
  *
+ * <p>Some chat formats (GLM-4, LFM2) open {@code <think>} in the prompt, so the generated text
+ * starts with the reasoning and contains only the closing tag. A {@code </think>} that comes before
+ * any {@code <think>} therefore closes a block that started with the text.
+ *
  * @author Yuheng Zhou
  * @author Michalis Papadimitriou
  * @since 3.2.0
@@ -48,6 +52,13 @@ final class JitLlmResponseParser {
         List<String> thinkingBlocks = new ArrayList<>();
 
         int cursor = 0;
+        int firstClose = text.indexOf(THINK_CLOSE);
+        int firstOpen = text.indexOf(THINK_OPEN);
+        if (firstClose >= 0 && (firstOpen < 0 || firstClose < firstOpen)) {
+            // The prompt opened the block: everything before the lone closing tag is thinking.
+            addThinkingBlock(thinkingBlocks, text.substring(0, firstClose));
+            cursor = firstClose + THINK_CLOSE.length();
+        }
         boolean done = false;
         while (!done && cursor < text.length()) {
             int openIndex = text.indexOf(THINK_OPEN, cursor);

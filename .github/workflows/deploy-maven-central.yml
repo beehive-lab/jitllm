@@ -21,6 +21,11 @@ on:
         default: all
         type: choice
         options: [all, jdk21, jdk22plus]
+      spring_ai_only:
+        description: 'Deploy only the Spring AI integration (spring-ai/), for a release whose jitllm is already on Maven Central'
+        required: false
+        default: false
+        type: boolean
   workflow_call:
     inputs:
       tag:
@@ -116,19 +121,21 @@ jobs:
           python3 scripts/check_library_jar.py "target/jitllm-${VERSION}.jar"
 
       # The Spring AI integration (spring-ai/) is released with jitllm, at the same version and
-      # JDK line. It compiles against the jitllm that the deploy above also installed locally,
-      # since Central takes a while to serve a new release.
+      # JDK line. Central publishes on upload and never replaces a version, so both builds are
+      # packaged, javadoc'd and signed before anything is uploaded: a failure in spring-ai/ then
+      # stops the release before jitllm is public. spring-ai/ compiles against the jitllm
+      # installed here, since Central takes a while to serve a new release. If an upload still
+      # fails after jitllm is public, rerun with spring_ai_only to publish only spring-ai/.
       - name: Deploy to Maven Central
         if: ${{ !inputs.dry_run }}
         run: |
-          ./mvnw clean deploy \
-            -P release \
-            -DskipTests \
-            --batch-mode
-          ./mvnw -f spring-ai/pom.xml clean deploy \
-            -P release \
-            -DskipTests \
-            --batch-mode
+          set -euo pipefail
+          ./mvnw clean install -P release -DskipTests --batch-mode
+          ./mvnw -f spring-ai/pom.xml clean verify -P release -DskipTests --batch-mode
+          if [[ "${{ inputs.spring_ai_only }}" != "true" ]]; then
+            ./mvnw deploy -P release -DskipTests --batch-mode
+          fi
+          ./mvnw -f spring-ai/pom.xml deploy -P release -DskipTests --batch-mode
         env:
           MAVEN_USERNAME: ${{ secrets.OSSRH_USERNAME }}
           MAVEN_PASSWORD: ${{ secrets.OSSRH_TOKEN }}

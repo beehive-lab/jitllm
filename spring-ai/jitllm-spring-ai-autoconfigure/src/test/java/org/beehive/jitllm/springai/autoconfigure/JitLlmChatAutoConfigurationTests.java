@@ -72,14 +72,14 @@ class JitLlmChatAutoConfigurationTests {
         // downloader.
         this.contextRunner
                 .withPropertyValues(
-                        "spring.ai.jitllm.chat.model-url=http://127.0.0.1:9/models/model.gguf",
+                        "spring.ai.jitllm.chat.model-url=https://127.0.0.1:9/models/model.gguf",
                         "spring.ai.jitllm.chat.cache-directory=" + cache)
                 .run(
                         context ->
                                 assertThat(context)
                                         .getFailure()
                                         .hasMessageContaining(
-                                                "Downloading http://127.0.0.1:9/models/model.gguf failed"));
+                                                "Downloading https://127.0.0.1:9/models/model.gguf failed"));
     }
 
     @Test

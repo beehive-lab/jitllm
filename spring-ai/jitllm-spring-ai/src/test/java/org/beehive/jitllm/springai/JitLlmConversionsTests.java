@@ -101,6 +101,37 @@ class JitLlmConversionsTests {
     }
 
     @Test
+    void aBlankCallIdAndItsBlankResponseIdGetTheSameGeneratedId() {
+        AssistantMessage calls =
+                AssistantMessage.builder()
+                        .toolCalls(
+                                List.of(
+                                        new AssistantMessage.ToolCall("", "function", "now", "{}"),
+                                        new AssistantMessage.ToolCall("", "function", "now", "{}")))
+                        .build();
+        ToolResponseMessage results =
+                ToolResponseMessage.builder()
+                        .responses(
+                                List.of(
+                                        new ToolResponseMessage.ToolResponse("", "now", "1"),
+                                        new ToolResponseMessage.ToolResponse("", "now", "2")))
+                        .build();
+
+        List<ChatMessage> messages = JitLlmConversions.toEngineMessages(List.of(calls, results));
+
+        List<String> callIds =
+                messages.get(0).content().stream()
+                        .map(content -> ((ChatContent.ToolCall) content).id())
+                        .toList();
+        List<String> resultIds =
+                messages.subList(1, 3).stream()
+                        .map(message -> ((ChatContent.ToolResult) message.content().get(0)).id())
+                        .toList();
+        assertThat(callIds).doesNotHaveDuplicates().allMatch(id -> id.startsWith("call_"));
+        assertThat(resultIds).isEqualTo(callIds);
+    }
+
+    @Test
     void anEmptyAssistantTurnStillEncodesSomething() {
         assertThat(
                         JitLlmConversions.toEngineMessages(List.of(new AssistantMessage("")))

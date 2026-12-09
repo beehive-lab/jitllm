@@ -16,8 +16,12 @@
 
 package org.beehive.jitllm.springai;
 
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Deque;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.ThreadLocalRandom;
 import org.beehive.jitllm.api.ChatContent;
 import org.beehive.jitllm.api.ChatMessage;
@@ -60,12 +64,16 @@ final class JitLlmConversions {
      */
     static List<ChatMessage> toEngineMessages(List<Message> messages) {
         List<ChatMessage> converted = new ArrayList<>(messages.size());
+        // Ids generated for blank call ids, per tool name, in call order: a blank id on a
+        // response reuses the one its call got, so the engine can still pair them.
+        Map<String, Deque<String>> generatedIds = new HashMap<>();
         for (Message message : messages) {
             switch (message.getMessageType()) {
                 case SYSTEM -> converted.add(ChatMessage.of(ChatRole.SYSTEM, textOf(message)));
                 case USER -> converted.add(ChatMessage.of(ChatRole.USER, textOf(message)));
                 case ASSISTANT ->
-                        converted.add(toEngineAssistantMessage((AssistantMessage) message));
+                        converted.add(
+                                toEngineAssistantMessage((AssistantMessage) message, generatedIds));
                 case TOOL -> {
                     for (ToolResponseMessage.ToolResponse response :
                             ((ToolResponseMessage) message).getResponses()) {
@@ -74,7 +82,10 @@ final class JitLlmConversions {
                                         ChatRole.TOOL,
                                         List.of(
                                                 new ChatContent.ToolResult(
-                                                        idOrGenerated(response.id()),
+                                                        responseId(
+                                                                response.id(),
+                                                                response.name(),
+                                                                generatedIds),
                                                         response.name(),
                                                         unwrapToolResult(
                                                                 response.responseData())))));
@@ -85,7 +96,8 @@ final class JitLlmConversions {
         return converted;
     }
 
-    private static ChatMessage toEngineAssistantMessage(AssistantMessage message) {
+    private static ChatMessage toEngineAssistantMessage(
+            AssistantMessage message, Map<String, Deque<String>> generatedIds) {
         List<ChatContent> content = new ArrayList<>();
         String text = message.getText();
         if (StringUtils.hasLength(text)) {
@@ -94,7 +106,7 @@ final class JitLlmConversions {
         for (AssistantMessage.ToolCall call : message.getToolCalls()) {
             content.add(
                     new ChatContent.ToolCall(
-                            idOrGenerated(call.id()),
+                            callId(call.id(), call.name(), generatedIds),
                             call.name(),
                             StringUtils.hasText(call.arguments()) ? call.arguments() : "{}"));
         }
@@ -171,10 +183,26 @@ final class JitLlmConversions {
 
     /**
      * The engine requires a non-blank id to match a result to its call; Spring AI allows a blank
-     * one.
+     * one. A blank call id gets a generated one, remembered for the call's response.
      */
-    private static String idOrGenerated(@Nullable String id) {
-        return StringUtils.hasText(id) ? id : generateCallId();
+    private static String callId(
+            @Nullable String id, String name, Map<String, Deque<String>> generatedIds) {
+        if (StringUtils.hasText(id)) {
+            return id;
+        }
+        String generated = generateCallId();
+        generatedIds.computeIfAbsent(name, key -> new ArrayDeque<>()).addLast(generated);
+        return generated;
+    }
+
+    /** A blank response id takes the id generated for the oldest unanswered call to its tool. */
+    private static String responseId(
+            @Nullable String id, String name, Map<String, Deque<String>> generatedIds) {
+        if (StringUtils.hasText(id)) {
+            return id;
+        }
+        Deque<String> pending = generatedIds.get(name);
+        return (pending != null && !pending.isEmpty()) ? pending.pollFirst() : generateCallId();
     }
 
     static String generateCallId() {

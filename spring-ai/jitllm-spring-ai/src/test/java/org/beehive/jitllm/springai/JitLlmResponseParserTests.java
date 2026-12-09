@@ -114,11 +114,13 @@ class JitLlmResponseParserTests {
     }
 
     @Test
-    void keepsClosingTagWithoutOpeningTagInContent() {
-        JitLlmResponseParser.ParsedResponse parsed = this.parser.parse("Hello </think> world");
+    void treatsTextBeforeALoneClosingTagAsThinking() {
+        // GLM-4 and LFM2 open <think> in the prompt, so the output holds only the closing tag.
+        JitLlmResponseParser.ParsedResponse parsed =
+                this.parser.parse("reasoning first\n</think>\n\nThe answer. <think>more</think>");
 
-        assertThat(parsed.content()).isEqualTo("Hello </think> world");
-        assertThat(parsed.thinking()).isNull();
+        assertThat(parsed.content()).isEqualTo("The answer.");
+        assertThat(parsed.thinking()).isEqualTo("reasoning first\n\nmore");
     }
 
     @Test

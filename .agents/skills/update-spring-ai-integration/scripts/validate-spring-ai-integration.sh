@@ -38,9 +38,12 @@ for module in jitllm-spring-ai jitllm-spring-ai-autoconfigure; do
     module_dir="$spring_ai_dir/$module"
     [[ -d "$module_dir/target/test-classes" ]] || { echo "Build $module first" >&2; exit 2; }
     # Through the reactor (-am), so the autoconfigure module sees jitllm-spring-ai's target/classes
-    # without an install; the module itself runs last and writes cp.txt last.
+    # without an install; the module itself runs last and writes cp.txt last. tornado-api is left
+    # out: the tornado launcher puts the SDK's own on the module path, and a second copy from
+    # Central could differ from the SDK (CI builds jitllm against TornadoVM develop).
     "$mvnw" -B -q -f "$spring_ai_dir/pom.xml" -pl "$module" -am compile dependency:build-classpath \
-        -Dmdep.includeScope=test -Dmdep.outputFile="$work/cp.txt" >/dev/null
+        -Dmdep.includeScope=test -Dmdep.excludeArtifactIds=tornado-api \
+        -Dmdep.outputFile="$work/cp.txt" >/dev/null
     platform=$(tr ':' '\n' < "$work/cp.txt" | sed -n 's|.*/junit-platform-engine/\([^/]*\)/.*|\1|p' | head -1)
     launcher="$work/junit-platform-console-standalone-$platform.jar"
     if [[ ! -f $launcher ]]; then

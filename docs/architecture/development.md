@@ -209,7 +209,11 @@ Three integrations consume the facade and are validated against it:
   version and JDK line, and tested on the GPU by CI's Linux and macOS build jobs. Spring AI's
   reference documentation lists it as a community-maintained integration.
 
-All must import only `api/**` types. The repository skills
+All must import only `api/**` types, plus the two runtime types the facade's own signatures
+expose: `runtime.backend.BackendId` (`ModelOptions.Builder.backend`) and
+`runtime.memory.MemoryPlan` (`LocalModels.preflight`,
+`InsufficientDeviceMemoryException.plan`). The Spring AI integration enforces this with an
+ArchUnit test, `JitLlmApiBoundaryTests`. The repository skills
 `update-langchain4j-integration`, `update-quarkus-langchain4j-integration` and
 `update-spring-ai-integration` carry the
 whole-chain validation each one requires; compilation and focused tests do not complete an

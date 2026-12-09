@@ -229,12 +229,30 @@ class JitLlmChatModelTests {
     }
 
     @Test
-    void aCallCannotBeCancelledAndCarriesNoToken() {
+    void aCallCarriesATokenOnlyCloseCancels() {
         this.engine.session.script(result("ok", FinishReason.STOP_TOKEN, List.of()));
 
         chatModel(JitLlmChatOptions.builder().build()).call(new Prompt("hi"));
 
-        assertThat(this.engine.session.requests.get(0).cancellation()).isNull();
+        assertThat(this.engine.session.requests.get(0).cancellation()).isNotNull();
+        assertThat(this.engine.session.requests.get(0).cancellation().isCancelled()).isFalse();
+    }
+
+    @Test
+    void closeCancelsAStreamInFlightInsteadOfWaitingForIt() throws Exception {
+        JitLlmChatModel model = chatModel(JitLlmChatOptions.builder().build());
+        java.util.concurrent.CountDownLatch started = new java.util.concurrent.CountDownLatch(1);
+        this.engine.session.blockUntilCancelled(started);
+
+        Thread caller = new Thread(() -> model.call(new Prompt("hi")));
+        caller.start();
+        assertThat(started.await(5, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+
+        model.close();
+        caller.join(5_000);
+
+        assertThat(caller.isAlive()).isFalse();
+        assertThat(this.engine.events).containsExactly("session.close", "model.close");
     }
 
     @Test
@@ -298,6 +316,64 @@ class JitLlmChatModelTests {
         assertThat(filter.accept("Hi <th")).isEqualTo("Hi ");
         assertThat(filter.accept("ink>secret</think> there")).isEqualTo(" there");
         assertThat(filter.accept(" <b>")).isEqualTo(" <b>");
+        assertThat(filter.accept(" <thi")).isEqualTo(" ");
+        assertThat(filter.finish()).isEqualTo("<thi");
+    }
+
+    @Test
+    void thinkingFilterSkipsLeadingWhitespaceAndSplitClosingTags() {
+        JitLlmChatModel.ThinkingFilter filter = new JitLlmChatModel.ThinkingFilter();
+        assertThat(filter.accept("<think>a</th")).isEmpty();
+        assertThat(filter.accept("ink>\n\n")).isEmpty();
+        assertThat(filter.accept("Paris")).isEqualTo("Paris");
+    }
+
+    @Test
+    void aPrimedThinkingFilterHidesReasoningBeforeALoneClosingTag() {
+        JitLlmChatModel.ThinkingFilter filter = new JitLlmChatModel.ThinkingFilter(true);
+        assertThat(filter.accept("let me ")).isEmpty();
+        assertThat(filter.accept("think</thi")).isEmpty();
+        assertThat(filter.accept("nk>\n\nParis")).isEqualTo("Paris");
+        assertThat(filter.accept(".")).isEqualTo(".");
+        assertThat(filter.finish()).isEmpty();
+    }
+
+    @Test
+    void aPrimedThinkingFilterStreamsAnOrdinaryBlockAndFlushesUntaggedText() {
+        JitLlmChatModel.ThinkingFilter tagged = new JitLlmChatModel.ThinkingFilter(true);
+        assertThat(tagged.accept("\n<thi")).isEmpty();
+        assertThat(tagged.accept("nk>plan</think>Paris")).isEqualTo("Paris");
+
+        JitLlmChatModel.ThinkingFilter untagged = new JitLlmChatModel.ThinkingFilter(true);
+        assertThat(untagged.accept("Just an answer")).isEmpty();
+        assertThat(untagged.finish()).isEqualTo("Just an answer");
+    }
+
+    @Test
+    void aPrimedModelStreamsOnlyTheAnswer() {
+        JitLlmChatModel model =
+                new JitLlmChatModel(
+                        this.engine,
+                        "test-model",
+                        false,
+                        true,
+                        JitLlmChatOptions.builder().build(),
+                        ToolCallingManager.builder().build(),
+                        this.observationRegistry);
+        this.engine.session.script(
+                result("plan</think>Paris.", FinishReason.STOP_TOKEN, List.of()),
+                "plan",
+                "</think>",
+                "Paris",
+                ".");
+
+        List<ChatResponse> chunks = model.stream(new Prompt("capital?")).collectList().block();
+
+        assertThat(chunks)
+                .extracting(chunk -> chunk.getResult().getOutput().getText())
+                .containsExactly("Paris", ".", "");
+        assertThat(chunks.get(2).getResult().getOutput().getMetadata())
+                .containsEntry(JitLlmChatModel.THINKING_METADATA_KEY, "plan");
     }
 
     private static FunctionToolCallback<?, ?> weatherTool() {
@@ -377,6 +453,14 @@ class JitLlmChatModelTests {
             this.failure = failure;
         }
 
+        private java.util.concurrent.CountDownLatch blockUntilCancelled;
+
+        /** The next generate() signals {@code started}, then runs until it is cancelled. */
+        void blockUntilCancelled(java.util.concurrent.CountDownLatch started) {
+            this.blockUntilCancelled = started;
+            this.next = result("", FinishReason.CANCELLED, List.of());
+        }
+
         void script(GenerationResult result, String... tokens) {
             this.next = result;
             this.tokens = List.of(tokens);
@@ -387,6 +471,13 @@ class JitLlmChatModelTests {
             this.requests.add(request);
             if (this.failure != null) {
                 throw this.failure;
+            }
+            if (this.blockUntilCancelled != null) {
+                this.blockUntilCancelled.countDown();
+                while (!request.cancellation().isCancelled()) {
+                    Thread.onSpinWait();
+                }
+                return this.next;
             }
             if (request.onEvent() != null) {
                 for (String token : this.tokens) {

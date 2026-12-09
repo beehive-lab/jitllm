@@ -17,6 +17,7 @@
 package org.beehive.jitllm.springai;
 
 import static com.tngtech.archunit.base.DescribedPredicate.not;
+import static com.tngtech.archunit.core.domain.JavaClass.Predicates.belongToAnyOf;
 import static com.tngtech.archunit.core.domain.JavaClass.Predicates.resideInAPackage;
 import static com.tngtech.archunit.core.domain.JavaClass.Predicates.resideInAnyPackage;
 import static com.tngtech.archunit.lang.syntax.ArchRuleDefinition.noClasses;
@@ -24,11 +25,15 @@ import static com.tngtech.archunit.lang.syntax.ArchRuleDefinition.noClasses;
 import com.tngtech.archunit.core.domain.JavaClasses;
 import com.tngtech.archunit.core.importer.ClassFileImporter;
 import com.tngtech.archunit.core.importer.ImportOption;
+import org.beehive.jitllm.runtime.backend.BackendId;
+import org.beehive.jitllm.runtime.memory.MemoryPlan;
 import org.junit.jupiter.api.Test;
 
 /**
- * The integration uses jitLLM only through its public facade, {@code org.beehive.jitllm.api} (plus
- * the backend identifiers), like the LangChain4j and Quarkus integrations.
+ * The integration uses jitLLM only through its public facade, {@code org.beehive.jitllm.api}, like
+ * the LangChain4j and Quarkus integrations, plus the two runtime types the facade's own signatures
+ * expose: {@link BackendId} ({@code ModelOptions.Builder.backend}) and {@link MemoryPlan} ({@code
+ * LocalModels.preflight}, {@code InsufficientDeviceMemoryException.plan}).
  *
  * @author Michalis Papadimitriou
  */
@@ -50,9 +55,8 @@ class JitLlmApiBoundaryTests {
                                         not(
                                                 resideInAnyPackage(
                                                         "org.beehive.jitllm.springai..",
-                                                        "org.beehive.jitllm.api..",
-                                                        "org.beehive.jitllm.runtime.backend..",
-                                                        "org.beehive.jitllm.runtime.memory.."))))
+                                                        "org.beehive.jitllm.api..")))
+                                .and(not(belongToAnyOf(BackendId.class, MemoryPlan.class))))
                 .check(classes);
     }
 }
