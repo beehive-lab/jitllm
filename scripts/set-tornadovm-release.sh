@@ -8,8 +8,11 @@ set -euo pipefail
 V=${1:-}
 [[ "$V" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "usage: $0 X.Y.Z" >&2; exit 2; }
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
-# spring-ai/pom.xml, the Spring AI integration's own build, tests against the same release.
-for POM in "$ROOT/pom.xml" "$ROOT/spring-ai/pom.xml"; do
+# spring-ai/pom.xml, the Spring AI integration's own build, tests against the same release; it is
+# updated when present (prepare-release.yml checks that both carry the version).
+POMS=("$ROOT/pom.xml")
+[[ -f "$ROOT/spring-ai/pom.xml" ]] && POMS+=("$ROOT/spring-ai/pom.xml")
+for POM in "${POMS[@]}"; do
   if grep -qE '<tornadovm\.release\.version/>|<tornadovm\.release\.version>[^<]*</tornadovm\.release\.version>' "$POM"; then
     sed -i -E "s|<tornadovm\.release\.version/>|<tornadovm.release.version>$V</tornadovm.release.version>|; s|<tornadovm\.release\.version>[^<]*</tornadovm\.release\.version>|<tornadovm.release.version>$V</tornadovm.release.version>|" "$POM"
   else
