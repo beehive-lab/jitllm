@@ -192,6 +192,11 @@ This directory is a Maven build of its own, released with jitLLM at the same ver
 ./mvnw -f spring-ai/pom.xml verify       # unit tests on the CPU; real-model ITs need MODEL=<gguf>
 ```
 
+Spring AI's shared tool-calling suite (`AbstractToolCallingAdvisorIT`, in
+`JitLlmToolCallingAdvisorIT`) also runs when `TOOL_SUITE=true`. It is opt-in because it needs a
+model that fills in the latitude and longitude its weather tool requires: Qwen3.8-27B passes it,
+while Qwen 3 up to 4B asks the user for them instead.
+
 To run the unit tests and the real-model ITs on a GPU:
 
 ```bash
