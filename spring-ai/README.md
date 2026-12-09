@@ -107,7 +107,7 @@ The prefix is `spring.ai.jitllm.chat`.
 | `spring.ai.jitllm.chat.model-path` | The GGUF model file to load. Set this or `model-url`. | - |
 | `spring.ai.jitllm.chat.model-url` | The GGUF model to download once into the cache directory: an `https` URL, or `hf://<owner>/<repository>/<file>.gguf` for a file on a Hugging Face repository's `main` branch. Set this or `model-path`. | - |
 | `spring.ai.jitllm.chat.cache-directory` | Where downloaded models are kept. | `~/.cache/jitllm/models` |
-| `spring.ai.jitllm.chat.hugging-face-token` | A Hugging Face access token, for gated or private models. | - |
+| `spring.ai.jitllm.chat.hugging-face-token` | A Hugging Face access token, for gated or private models. It is sent only to Hugging Face, for an `hf://` `model-url`. | - |
 | `spring.ai.jitllm.chat.thinking` | Whether a model with a reasoning phase, such as Qwen 3, uses it: `default` (the model's own behaviour), `enabled` or `disabled`. A model that cannot represent the control rejects `enabled` and `disabled`. | `default` |
 | `spring.ai.jitllm.chat.model-name` | The model name reported in response metadata. | the model file name |
 | `spring.ai.jitllm.chat.on-gpu` | Run on a GPU through TornadoVM. The JVM must be started through TornadoVM with `-Duse.tornadovm=true`; the backend is whichever one the SDK provides. | `false` |
