@@ -38,7 +38,7 @@ jobs:
       github.repository == 'beehive-lab/jitllm' &&
       (github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success')
     runs-on: [self-hosted, Linux, x64]
-    timeout-minutes: 15
+    timeout-minutes: 25
     strategy:
       fail-fast: false  # if one JDK fails, still attempt the other
       matrix:
@@ -115,10 +115,17 @@ jobs:
           VERSION=$(./mvnw -q -P release help:evaluate -Dexpression=project.version -DforceStdout)
           python3 scripts/check_library_jar.py "target/jitllm-${VERSION}.jar"
 
+      # The Spring AI integration (spring-ai/) is released with jitllm, at the same version and
+      # JDK line. It compiles against the jitllm that the deploy above also installed locally,
+      # since Central takes a while to serve a new release.
       - name: Deploy to Maven Central
         if: ${{ !inputs.dry_run }}
         run: |
           ./mvnw clean deploy \
+            -P release \
+            -DskipTests \
+            --batch-mode
+          ./mvnw -f spring-ai/pom.xml clean deploy \
             -P release \
             -DskipTests \
             --batch-mode
@@ -128,10 +135,15 @@ jobs:
           GPG_KEYNAME: ${{ secrets.GPG_KEYNAME }}
           GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
 
+      # install, not just verify: the Spring AI integration builds against this jitllm.
       - name: Dry Run - Verify build only
         if: ${{ inputs.dry_run }}
         run: |
-          ./mvnw clean verify \
+          ./mvnw clean install \
+            -P release \
+            -DskipTests \
+            --batch-mode
+          ./mvnw -f spring-ai/pom.xml clean verify \
             -P release \
             -DskipTests \
             --batch-mode
@@ -151,6 +163,7 @@ jobs:
           echo "| Version | ${DEPLOYED_VERSION} |" >> $GITHUB_STEP_SUMMARY
           echo "| GroupId | io.github.beehive-lab |" >> $GITHUB_STEP_SUMMARY
           echo "| ArtifactId | jitllm |" >> $GITHUB_STEP_SUMMARY
+          echo "| Spring AI | jitllm-spring-ai, jitllm-spring-ai-autoconfigure, jitllm-spring-ai-spring-boot-starter |" >> $GITHUB_STEP_SUMMARY
           echo "| Status | ✅ Deployed |" >> $GITHUB_STEP_SUMMARY
           echo "" >> $GITHUB_STEP_SUMMARY
           echo "📍 [View on Maven Central](https://central.sonatype.com/artifact/io.github.beehive-lab/jitllm/${DEPLOYED_VERSION})" >> $GITHUB_STEP_SUMMARY

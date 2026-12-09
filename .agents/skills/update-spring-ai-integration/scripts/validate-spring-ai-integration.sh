@@ -1,18 +1,23 @@
 #!/usr/bin/env bash
-# Runs the unit tests and real-model ITs of spring-ai-jitllm and its autoconfigure module in a
-# TornadoVM JVM, on the GPU. Build the modules with the same JDK first.
+# Runs the unit tests and real-model ITs of jitllm-spring-ai and its autoconfigure module (the
+# nested build in <jitllm-checkout>/spring-ai) in a TornadoVM JVM, on the GPU. Build them with the
+# same JDK first: ./mvnw -f spring-ai/pom.xml verify. TORNADO_DEVICE_MEMORY (default 20GB) caps
+# TornadoVM's device heap; lower it when another process holds the GPU.
 set -euo pipefail
 
 if [[ $# -ne 4 ]]; then
-    echo "Usage: $0 <spring-ai-checkout> <java-home> <tornadovm-home> <model.gguf>" >&2
+    echo "Usage: $0 <jitllm-checkout> <java-home> <tornadovm-home> <model.gguf>" >&2
     exit 2
 fi
 
-spring_ai_dir=$(realpath "$1")
+jitllm_dir=$(realpath "$1")
+spring_ai_dir="$jitllm_dir/spring-ai"
+mvnw="$jitllm_dir/mvnw"
+device_memory=${TORNADO_DEVICE_MEMORY:-20GB}
 export JAVA_HOME=$(realpath "$2") TORNADOVM_HOME=$(realpath "$3") MODEL=$(realpath "$4")
 export PATH="$JAVA_HOME/bin:$TORNADOVM_HOME/bin:$PATH"
 
-[[ -x "$spring_ai_dir/mvnw" ]] || { echo "Spring AI Maven wrapper not found in $spring_ai_dir" >&2; exit 2; }
+[[ -x "$mvnw" && -f "$spring_ai_dir/pom.xml" ]] || { echo "Not a jitllm checkout with spring-ai/: $jitllm_dir" >&2; exit 2; }
 [[ -x "$TORNADOVM_HOME/bin/tornado" ]] || { echo "Not a TornadoVM SDK: $TORNADOVM_HOME" >&2; exit 2; }
 [[ -f "$MODEL" ]] || { echo "MODEL must name an existing GGUF file" >&2; exit 2; }
 
@@ -29,24 +34,26 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
 status=0
-for module in models/spring-ai-jitllm auto-configurations/models/spring-ai-autoconfigure-model-jitllm; do
+for module in jitllm-spring-ai jitllm-spring-ai-autoconfigure; do
     module_dir="$spring_ai_dir/$module"
     [[ -d "$module_dir/target/test-classes" ]] || { echo "Build $module first" >&2; exit 2; }
-    (cd "$module_dir" && "$spring_ai_dir/mvnw" -B -q dependency:build-classpath \
-        -Dmdep.includeScope=test -Dmdep.outputFile="$work/cp.txt" >/dev/null)
+    # Through the reactor (-am), so the autoconfigure module sees jitllm-spring-ai's target/classes
+    # without an install; the module itself runs last and writes cp.txt last.
+    "$mvnw" -B -q -f "$spring_ai_dir/pom.xml" -pl "$module" -am compile dependency:build-classpath \
+        -Dmdep.includeScope=test -Dmdep.outputFile="$work/cp.txt" >/dev/null
     platform=$(tr ':' '\n' < "$work/cp.txt" | sed -n 's|.*/junit-platform-engine/\([^/]*\)/.*|\1|p' | head -1)
     launcher="$work/junit-platform-console-standalone-$platform.jar"
     if [[ ! -f $launcher ]]; then
-        (cd "$module_dir" && "$spring_ai_dir/mvnw" -B -q dependency:copy \
+        (cd "$module_dir" && "$mvnw" -B -q dependency:copy \
             -Dartifact="org.junit.platform:junit-platform-console-standalone:$platform" \
             -DoutputDirectory="$work" >/dev/null)
     fi
     log="$work/$(basename "$module").log"
     set +e
     "$TORNADOVM_HOME/bin/tornado" \
-        --jvm="-Duse.tornadovm=true $preview --add-modules jdk.incubator.vector -Dtornado.device.memory=20GB -Xmx8g" \
+        --jvm="-Duse.tornadovm=true $preview --add-modules jdk.incubator.vector -Dtornado.device.memory=$device_memory -Xmx8g" \
         -cp "$module_dir/target/classes:$module_dir/target/test-classes:$(cat "$work/cp.txt"):$launcher" \
-        --params="execute --scan-classpath $module_dir/target/test-classes --include-classname=.*Tests --include-classname=.*IT --details=tree" \
+        --params="execute --include-engine=junit-jupiter --scan-classpath $module_dir/target/test-classes --include-classname=.*Tests --include-classname=.*IT --details=tree" \
         org.junit.platform.console.ConsoleLauncher > "$log" 2>&1
     set -e
     found=$(sed -n 's/^\[[[:space:]]*\([0-9][0-9]*\) tests found[[:space:]]*\]$/\1/p' "$log" | tail -1)

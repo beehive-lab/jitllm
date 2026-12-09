@@ -1,6 +1,6 @@
 ---
 name: update-spring-ai-integration
-description: Create or update the Spring AI jitllm integration (spring-ai-jitllm, spring-ai-autoconfigure-model-jitllm, spring-ai-starter-model-jitllm) for a jitllm release. Use when bumping io.github.beehive-lab:jitllm in spring-ai, adapting JitLlmChatModel to API or capability changes, validating JDK/TornadoVM combinations on a GPU, running the Spring Boot smoke app, or updating the Spring AI docs page. See also update-langchain4j-integration and update-quarkus-langchain4j-integration.
+description: Update the Spring AI jitllm integration in spring-ai/ (jitllm-spring-ai, jitllm-spring-ai-autoconfigure, jitllm-spring-ai-spring-boot-starter) for a jitllm or Spring AI release. Use when adapting JitLlmChatModel to jitllm API or capability changes, bumping Spring AI / Spring Boot, validating JDK/TornadoVM combinations on a GPU, running the Spring Boot smoke app, or updating spring-ai/README.md and the community docs page in spring-projects/spring-ai. See also update-langchain4j-integration and update-quarkus-langchain4j-integration.
 ---
 
 # Update the Spring AI jitllm integration
@@ -12,8 +12,8 @@ unrelated changes.
 
 Determine or ask for:
 
-- jitllm base version
-- jitllm and spring-ai checkout paths
+- the jitllm checkout (the integration is its `spring-ai/` directory) and, for docs changes, a
+  spring-projects/spring-ai checkout
 - exact GGUF paths (a small reasoning model such as `Qwen3-0.6B-F16` and a non-reasoning one such
   as `Llama-3.2-3B-Instruct-Q8_0`)
 - the TornadoVM SDKs to validate: one per JDK line (`jdk21`, `jdk22plus`) and per backend
@@ -33,28 +33,44 @@ Check what changed in `GenerationRequest` (sampling, stop sequences, tools, even
 `GenerationResult` (finish reasons, tool calls, timings), `ChatMessage`/`ChatContent`/`ChatRole`,
 `ModelOptions` and session lifecycle.
 
-## 2. Inspect and update Spring AI
+## 2. Inspect and update the integration
 
-The integration was proposed in spring-projects/spring-ai as a new set of modules (it
-supersedes the GPULlama3 proposal, #6840). Re-read the layout rather than assuming it:
+The integration lives in this repository, in `spring-ai/`: a Maven build of its own (the root pom
+is not its parent) with three modules. Spring AI declined it as core modules (JDK 17 baseline, no
+GPU runners) and lists it as a community-maintained integration instead, like Quixotic AI Jinfer.
+Re-read the layout rather than assuming it:
 
 ```bash
-rg -n "jitllm" pom.xml spring-ai-bom/pom.xml spring-ai-model/src/main/java/org/springframework/ai/model/SpringAIModels.java \
-  spring-ai-docs/src/main/antora/modules/ROOT/nav.adoc
-ls models/spring-ai-jitllm auto-configurations/models/spring-ai-autoconfigure-model-jitllm \
-  starters/spring-ai-starter-model-jitllm
+rg -n "revision|tornadovm.release.version|spring-ai.version|spring-boot.version" spring-ai/pom.xml
+ls spring-ai/*/src/main/java/org/beehive/jitllm/springai
 ```
 
-- The version is `jitllm.base.version` in the root `pom.xml`. The modules add the JDK suffix:
-  `-jdk22plus` by default, `-jdk21` through the `jitllm-jdk21` profile. Bump only the base.
-- The modules build only under the root `jitllm` profile (JDK 21+); Spring AI's baseline and its
-  release/snapshot jobs are JDK 17, so they are not built or published there. Do not change that
-  without the maintainers.
+- **The version is jitllm's.** `spring-ai/pom.xml` has its own `<revision>`, which
+  `prepare-release.yml` sets together with the root pom's, and `${jdk.version.suffix}` from the
+  same `jdk21` / `jdk22plus` profiles. `scripts/set-tornadovm-release.sh` sets
+  `tornadovm.release.version` in both poms. Do not bump them by hand.
+- **Released with jitllm.** `deploy-maven-central.yml` deploys `spring-ai/` after jitllm in each
+  JDK leg. It compiles against the jitllm that the same leg just installed locally.
+- **Tested with jitllm.** CI's `build-linux` (CUDA, OpenCL; JDK 21 and 25) and `build-macos`
+  (Metal) jobs run `./mvnw -f spring-ai/pom.xml verify` and then `validate-spring-ai-integration.sh`
+  on `Qwen3-0.6B-f16.gguf`, against the jitllm the job installed.
+- **Spring AI and Spring Boot** are `spring-ai.version` / `spring-boot.version` in
+  `spring-ai/pom.xml`, as published releases, never snapshots.
+- **Property prefix:** `spring.ai.jitllm.chat.*`, and `spring.ai.model.chat=jitllm`
+  (`JitLlmChatProperties.MODEL_ID`). Keep both. They are what users configure, and community
+  integrations keep the `spring.ai.<name>` prefix (Jinfer uses `spring.ai.jinfer.chat.*`).
+- **The Spring AI docs** live in spring-projects/spring-ai under
+  `spring-ai-docs/src/main/antora/modules/ROOT/pages/integrations/models/jitllm/`. There is an
+  `index.adoc` with the community note (`partial$community-note.adoc`) and a `chat.adoc`, plus rows
+  in `nav.adoc`, `models/comparison.adoc`, `models/index.adoc` and `community/index.adoc`.
+  `spring-ai/README.md` is the source of truth those pages link to. Keep them consistent.
+  Spring AI enforces DCO, so commit there with `git commit -s`.
 
 Rules this integration has already had to learn:
 
-- **Import only `org.beehive.jitllm.api`** (plus `runtime.backend.BackendId`, experimental). Keep
-  `@Experimental` types out of the public Spring API.
+- **Import only `org.beehive.jitllm.api`** (plus `runtime.backend.BackendId` and the preflight's
+  `runtime.memory.MemoryPlan`, both experimental). `JitLlmApiBoundaryTests` (ArchUnit) enforces
+  it. Keep `@Experimental` types out of the public Spring API.
 - **Never name a GPU backend.** `onGpu(true)` leaves `ModelOptions.backend` unset and requires
   `-Duse.tornadovm=true`; naming CUDA makes the engine reject an OpenCL or Metal SDK.
 - **A `ChatModel` is stateless.** One session for the model's life, `reset()` before every
@@ -62,11 +78,10 @@ Rules this integration has already had to learn:
 - **Tool execution is not the model's.** Return `AssistantMessage.ToolCall`s with
   `TOOL_CALLS`; `ToolCallingAdvisor` executes them. Streaming with tools answers in one chunk.
 - **A truncated response is still a response:** full text, `LENGTH`, a warning.
-- **Publication:** Spring AI flattens POMs (`ossrh`), which drops profiles, so the published POM
-  carries `-jdk22plus` whatever JDK built it. Compile to Java 21 bytecode (`java.version=21`) so
-  the jar runs on both lines; JDK 21 users swap in `-jdk21` (documented in `jitllm-chat.adoc`).
-  The autoconfigure module declares jitllm itself (optional) so JDK 21 builds pin `-jdk21`.
-- Every autoconfigure dependency must be `<optional>` (enforcer), and the starter needs
+- **Publication:** the poms are flattened with `resolveCiFriendliesOnly`, so each JDK line's
+  published POMs name the same line of jitllm and of each other. JDK 21 users take `-jdk21`
+  throughout, with no exclusions.
+- Every autoconfigure dependency on the model module must be `<optional>`, and the starter needs
   `spring-boot-starter`.
 - **Thinking is load-time configuration.** jitllm keeps `ThinkingMode` off `GenerationRequest` by
   design; the adapter sets it on `ModelOptions` (`spring.ai.jitllm.chat.thinking`).
@@ -88,19 +103,14 @@ TornadoVM or harness.
 
 ## 4. Curate and report
 
-Update `jitllm-chat.adoc` (and `comparison.adoc` only if a capability changed) with properties
-and commands that actually passed. Finish with:
+Update `spring-ai/README.md`, and the Spring AI community pages if a capability, a property or
+the coordinates changed, with properties and commands that actually passed. Finish with:
 
 ```bash
-./mvnw -pl models/spring-ai-jitllm,auto-configurations/models/spring-ai-autoconfigure-model-jitllm,starters/spring-ai-starter-model-jitllm \
-  spring-javaformat:apply
+./mvnw -f spring-ai/pom.xml -Pspotless spotless:apply   # JDK 21: google-java-format breaks on 25
 git diff --check
 git status --short
 ```
 
-Spring AI requires a DCO `Signed-off-by` on every commit, matching the commit author, and a human
-accountable for AI-assisted changes. Sign off (`git commit -s`, with the maintainer's own git
-identity) only when the maintainer has asked you to sign as them; otherwise commit without it and
-leave the sign-off and the PR to them.
-Report the API changes, exact JDK/backend/models and the counts each produced, the smoke-app
+Report the API changes, the exact JDK/backend/models and the counts each produced, the smoke-app
 output, failures, unsupported capabilities, and publication caveats.

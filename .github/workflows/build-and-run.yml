@@ -77,7 +77,9 @@ jobs:
           java_version: ${{ env.JAVA_VERSION }}
 
       - name: Check code formatting (Spotless)
-        run: ./mvnw -T12C -Pspotless spotless:check
+        run: |
+          ./mvnw -T12C -Pspotless spotless:check
+          ./mvnw -f spring-ai/pom.xml -Pspotless spotless:check
 
       - name: Run the Python tooling tests
         run: make test-scripts
@@ -127,6 +129,18 @@ jobs:
           JITLLM_VERSION=$(./mvnw -q help:evaluate -Dexpression=project.version -DforceStdout)
           echo "jitllm version: $JITLLM_VERSION against TornadoVM $TORNADOVM_RUNTIME_ID"
           echo "JITLLM_VERSION=$JITLLM_VERSION" >> $GITHUB_ENV
+
+      # The Spring AI integration (spring-ai/, a build of its own) against the jitllm just
+      # installed: unit tests on the CPU, then the real-model ITs and the unit tests again in a
+      # TornadoVM JVM on this backend. Spring AI's own CI has no GPU; this is where it is tested.
+      - name: Spring AI integration
+        env:
+          TORNADO_DEVICE_MEMORY: 4GB
+        run: |
+          set -euo pipefail
+          ./mvnw -B -f spring-ai/pom.xml clean verify
+          .agents/skills/update-spring-ai-integration/scripts/validate-spring-ai-integration.sh \
+            . "$JAVA_HOME" "$TORNADOVM_HOME" "$MODELS_DIR/Qwen3-0.6B-f16.gguf"
 
       - name: Check the artifact matches the JDK that built it
         run: |
@@ -206,6 +220,18 @@ jobs:
 
       - name: Build and unit-test jitllm
         run: ./mvnw clean install
+
+      # The Spring AI integration (spring-ai/, a build of its own) against the jitllm just
+      # installed: unit tests on the CPU, then the real-model ITs and the unit tests again in a
+      # TornadoVM JVM on this backend. Spring AI's own CI has no GPU; this is where it is tested.
+      - name: Spring AI integration
+        env:
+          TORNADO_DEVICE_MEMORY: 4GB
+        run: |
+          set -euo pipefail
+          ./mvnw -B -f spring-ai/pom.xml clean verify
+          .agents/skills/update-spring-ai-integration/scripts/validate-spring-ai-integration.sh \
+            . "$JAVA_HOME" "$TORNADOVM_HOME" "$MODELS_DIR/Qwen3-0.6B-f16.gguf"
 
   # What a user gets from `./mvnw package` and `./jitllm`: TornadoVM from Maven Central, no SDK.
   # The jobs above test jitllm against TornadoVM develop built from source (setup-tornadovm adds
