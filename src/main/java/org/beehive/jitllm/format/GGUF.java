@@ -375,6 +375,23 @@ public final class GGUF {
             Map<String, GGUFTensorInfo> tensorInfos,
             Device device)
             throws IOException {
+        return loadTensorsTornado(fileChannel, tensorDataOffset, tensorInfos, device, false);
+    }
+
+    /**
+     * {@link #loadTensorsTornado(FileChannel, long, Map, Device)}, each tensor mapped {@link
+     * FileChannel.MapMode#READ_ONLY} when {@code readOnly}: shared with the file and never written,
+     * so the 16 bytes in front of it, the array header, keep the file's bytes. For a device that
+     * reads the mapping in place ({@link Device#readsReadOnlyMappings}) and kernels that never ask
+     * a weight its length.
+     */
+    public static Map<String, GGMLTensorEntry> loadTensorsTornado(
+            FileChannel fileChannel,
+            long tensorDataOffset,
+            Map<String, GGUFTensorInfo> tensorInfos,
+            Device device,
+            boolean readOnly)
+            throws IOException {
 
         Arena arena = Arena.ofAuto();
         Map<String, GGMLTensorEntry> tensorEntries = HashMap.newHashMap(tensorInfos.size());
@@ -416,10 +433,14 @@ public final class GGUF {
                                 + " bytes) runs past the end of the file");
             }
             MemorySegment memorySegment =
-                    channel.map(FileChannel.MapMode.PRIVATE, offset, size, arena);
+                    channel.map(
+                            readOnly ? FileChannel.MapMode.READ_ONLY : FileChannel.MapMode.PRIVATE,
+                            offset,
+                            size,
+                            arena);
 
             // zero out the 16-byte header
-            for (int i = 0; i < headerBytes; i++) {
+            for (int i = 0; i < headerBytes && !readOnly; i++) {
                 memorySegment.set(ValueLayout.JAVA_BYTE, i, (byte) 0);
             }
 

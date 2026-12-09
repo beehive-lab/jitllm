@@ -73,6 +73,12 @@ public final class Qwen4ExpModelLoader extends Qwen35MoeModelLoader {
         super(fileChannel, gguf, contextLength, useTornadovm);
     }
 
+    /** Its 19 GiB of weights fit a 24 GiB Mac only as the file's own pages. */
+    @Override
+    protected boolean mapsWeightsReadOnly() {
+        return true;
+    }
+
     @Override
     protected Qwen35Configuration createConfiguration(Map<String, Object> metadata) {
         Qwen35Configuration config = super.createConfiguration(metadata);
