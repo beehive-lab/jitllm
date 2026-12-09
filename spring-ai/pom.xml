@@ -1,0 +1,355 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <!-- The Spring AI integration of jitllm: a chat model, its Spring Boot auto-configuration and a
+         starter. A build of its own, next to jitllm's (the root pom is not its parent), released
+         with jitllm in lockstep: same version, same JDK lines.
+
+             ./mvnw -q install -DskipTests              # jitllm itself, into ~/.m2
+             ./mvnw -f spring-ai/pom.xml verify          # this build, on the CPU
+
+         The version comes from <revision> below, which prepare-release.yml sets together with the
+         root pom's; tornadovm.release.version follows scripts/set-tornadovm-release.sh. -->
+    <groupId>io.github.beehive-lab</groupId>
+    <artifactId>jitllm-spring-ai-parent</artifactId>
+    <version>${revision}${jdk.version.suffix}</version>
+    <packaging>pom</packaging>
+
+    <name>jitllm Spring AI</name>
+    <description>Spring AI chat model, auto-configuration and starter for jitllm</description>
+    <url>https://github.com/beehive-lab/jitllm/tree/main/spring-ai</url>
+
+    <licenses>
+        <license>
+            <name>Apache License, Version 2.0</name>
+            <url>https://www.apache.org/licenses/LICENSE-2.0.txt</url>
+            <distribution>repo</distribution>
+        </license>
+    </licenses>
+
+    <developers>
+        <developer>
+            <id>mikepapadim</id>
+            <name>Michalis Papadimitriou</name>
+            <url>https://github.com/mikepapadim</url>
+        </developer>
+    </developers>
+
+    <scm>
+        <connection>scm:git:git://github.com/beehive-lab/jitllm.git</connection>
+        <developerConnection>scm:git:ssh://github.com/beehive-lab/jitllm.git</developerConnection>
+        <tag>HEAD</tag>
+        <url>https://github.com/beehive-lab/jitllm</url>
+    </scm>
+
+    <modules>
+        <module>jitllm-spring-ai</module>
+        <module>jitllm-spring-ai-autoconfigure</module>
+        <module>jitllm-spring-ai-spring-boot-starter</module>
+    </modules>
+
+    <properties>
+        <!-- Kept equal to the root pom's <revision> (prepare-release.yml sets both). -->
+        <revision>3.1.0</revision>
+        <jdk.version.suffix>-jdk22plus</jdk.version.suffix>
+        <!-- Kept equal to the root pom's (scripts/set-tornadovm-release.sh sets both). Only the
+             tests use it: TornadoVM's array types for the CPU path, without an SDK. -->
+        <tornadovm.release.version>8.2.0</tornadovm.release.version>
+        <tornadovm.version>${tornadovm.release.version}${jdk.version.suffix}</tornadovm.version>
+        <spring-ai.version>2.1.0</spring-ai.version>
+        <spring-boot.version>4.2.0</spring-boot.version>
+        <maven.compiler.release>22</maven.compiler.release>
+        <jitllm.jvm.args>--add-modules jdk.incubator.vector</jitllm.jvm.args>
+        <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+        <maven.javadoc.skip>true</maven.javadoc.skip>
+        <gpg.skip>true</gpg.skip>
+    </properties>
+
+    <dependencyManagement>
+        <dependencies>
+            <dependency>
+                <groupId>org.springframework.boot</groupId>
+                <artifactId>spring-boot-dependencies</artifactId>
+                <version>${spring-boot.version}</version>
+                <type>pom</type>
+                <scope>import</scope>
+            </dependency>
+            <dependency>
+                <groupId>org.springframework.ai</groupId>
+                <artifactId>spring-ai-bom</artifactId>
+                <version>${spring-ai.version}</version>
+                <type>pom</type>
+                <scope>import</scope>
+            </dependency>
+            <dependency>
+                <groupId>io.github.beehive-lab</groupId>
+                <artifactId>jitllm</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>io.github.beehive-lab</groupId>
+                <artifactId>jitllm-spring-ai</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>io.github.beehive-lab</groupId>
+                <artifactId>jitllm-spring-ai-autoconfigure</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>io.github.beehive-lab</groupId>
+                <artifactId>tornado-api</artifactId>
+                <version>${tornadovm.version}</version>
+            </dependency>
+        </dependencies>
+    </dependencyManagement>
+
+    <build>
+        <pluginManagement>
+            <plugins>
+                <plugin>
+                    <groupId>org.apache.maven.plugins</groupId>
+                    <artifactId>maven-compiler-plugin</artifactId>
+                    <version>3.13.0</version>
+                    <configuration>
+                        <parameters>true</parameters>
+                        <!-- jitllm uses the Vector API, an incubator module on every supported JDK. -->
+                        <compilerArgs>
+                            <arg>--add-modules</arg>
+                            <arg>jdk.incubator.vector</arg>
+                        </compilerArgs>
+                    </configuration>
+                </plugin>
+                <plugin>
+                    <groupId>org.apache.maven.plugins</groupId>
+                    <artifactId>maven-surefire-plugin</artifactId>
+                    <version>3.5.2</version>
+                    <configuration>
+                        <argLine>${jitllm.jvm.args}</argLine>
+                    </configuration>
+                </plugin>
+                <!-- The real-model ITs (*IT) run with `verify` and skip themselves unless MODEL
+                     names a GGUF file. -->
+                <plugin>
+                    <groupId>org.apache.maven.plugins</groupId>
+                    <artifactId>maven-failsafe-plugin</artifactId>
+                    <version>3.5.2</version>
+                    <configuration>
+                        <argLine>${jitllm.jvm.args}</argLine>
+                    </configuration>
+                    <executions>
+                        <execution>
+                            <goals>
+                                <goal>integration-test</goal>
+                                <goal>verify</goal>
+                            </goals>
+                        </execution>
+                    </executions>
+                </plugin>
+                <plugin>
+                    <groupId>org.apache.maven.plugins</groupId>
+                    <artifactId>maven-jar-plugin</artifactId>
+                    <version>3.4.2</version>
+                </plugin>
+            </plugins>
+        </pluginManagement>
+        <plugins>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-enforcer-plugin</artifactId>
+                <version>3.5.0</version>
+                <executions>
+                    <execution>
+                        <id>enforce-supported-jdk</id>
+                        <goals>
+                            <goal>enforce</goal>
+                        </goals>
+                        <configuration>
+                            <rules>
+                                <requireJavaVersion>
+                                    <version>[21,)</version>
+                                    <message>jitllm needs JDK 21 or newer.</message>
+                                </requireJavaVersion>
+                            </rules>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
+            <!-- Flatten: resolves ${revision}${jdk.version.suffix} in the published POMs, so each
+                 JDK line's artifacts depend on the same line of jitllm and of each other. -->
+            <plugin>
+                <groupId>org.codehaus.mojo</groupId>
+                <artifactId>flatten-maven-plugin</artifactId>
+                <version>1.6.0</version>
+                <configuration>
+                    <updatePomFile>true</updatePomFile>
+                    <flattenMode>resolveCiFriendliesOnly</flattenMode>
+                </configuration>
+                <executions>
+                    <execution>
+                        <id>flatten</id>
+                        <goals>
+                            <goal>flatten</goal>
+                        </goals>
+                        <phase>process-resources</phase>
+                    </execution>
+                    <execution>
+                        <id>flatten.clean</id>
+                        <goals>
+                            <goal>clean</goal>
+                        </goals>
+                        <phase>clean</phase>
+                    </execution>
+                </executions>
+            </plugin>
+        </plugins>
+    </build>
+
+    <profiles>
+        <!-- The same two JDK lines as jitllm (and TornadoVM): -jdk21 on JDK 21, -jdk22plus
+             (release 22) on JDK 22 and newer. -->
+        <profile>
+            <id>jdk21</id>
+            <activation>
+                <jdk>[21,22)</jdk>
+            </activation>
+            <properties>
+                <jdk.version.suffix>-jdk21</jdk.version.suffix>
+                <maven.compiler.release>21</maven.compiler.release>
+                <!-- jitllm:*-jdk21 uses java.lang.foreign, a preview API on JDK 21 -->
+                <jitllm.jvm.args>--enable-preview --add-modules jdk.incubator.vector</jitllm.jvm.args>
+            </properties>
+            <build>
+                <pluginManagement>
+                    <plugins>
+                        <plugin>
+                            <groupId>org.apache.maven.plugins</groupId>
+                            <artifactId>maven-compiler-plugin</artifactId>
+                            <configuration>
+                                <compilerArgs combine.children="append">
+                                    <arg>--enable-preview</arg>
+                                </compilerArgs>
+                            </configuration>
+                        </plugin>
+                    </plugins>
+                </pluginManagement>
+            </build>
+        </profile>
+        <profile>
+            <id>jdk22plus</id>
+            <activation>
+                <jdk>[22,)</jdk>
+            </activation>
+            <properties>
+                <jdk.version.suffix>-jdk22plus</jdk.version.suffix>
+                <maven.compiler.release>22</maven.compiler.release>
+            </properties>
+        </profile>
+
+        <!-- Maven Central: sources, javadoc, signatures; mirrors the root pom's release profile. -->
+        <profile>
+            <id>release</id>
+            <properties>
+                <maven.javadoc.skip>false</maven.javadoc.skip>
+                <gpg.skip>false</gpg.skip>
+            </properties>
+            <build>
+                <plugins>
+                    <plugin>
+                        <groupId>org.apache.maven.plugins</groupId>
+                        <artifactId>maven-source-plugin</artifactId>
+                        <version>3.3.1</version>
+                        <executions>
+                            <execution>
+                                <id>attach-sources</id>
+                                <goals>
+                                    <goal>jar-no-fork</goal>
+                                </goals>
+                            </execution>
+                        </executions>
+                    </plugin>
+                    <plugin>
+                        <groupId>org.apache.maven.plugins</groupId>
+                        <artifactId>maven-javadoc-plugin</artifactId>
+                        <version>3.6.3</version>
+                        <configuration>
+                            <release>${maven.compiler.release}</release>
+                            <additionalJOptions>
+                                <additionalJOption>--add-modules</additionalJOption>
+                                <additionalJOption>jdk.incubator.vector</additionalJOption>
+                            </additionalJOptions>
+                            <additionalOptions>
+                                <additionalOption>--add-modules jdk.incubator.vector</additionalOption>
+                            </additionalOptions>
+                            <failOnError>false</failOnError>
+                            <failOnWarnings>false</failOnWarnings>
+                            <doclint>none</doclint>
+                        </configuration>
+                        <executions>
+                            <execution>
+                                <id>attach-javadocs</id>
+                                <goals>
+                                    <goal>jar</goal>
+                                </goals>
+                                <phase>package</phase>
+                            </execution>
+                        </executions>
+                    </plugin>
+                    <plugin>
+                        <groupId>org.apache.maven.plugins</groupId>
+                        <artifactId>maven-gpg-plugin</artifactId>
+                        <version>3.2.4</version>
+                        <executions>
+                            <execution>
+                                <id>sign-artifacts</id>
+                                <goals>
+                                    <goal>sign</goal>
+                                </goals>
+                                <phase>verify</phase>
+                            </execution>
+                        </executions>
+                    </plugin>
+                    <plugin>
+                        <groupId>org.sonatype.central</groupId>
+                        <artifactId>central-publishing-maven-plugin</artifactId>
+                        <version>0.8.0</version>
+                        <extensions>true</extensions>
+                        <configuration>
+                            <publishingServerId>central</publishingServerId>
+                            <autoPublish>true</autoPublish>
+                        </configuration>
+                    </plugin>
+                </plugins>
+            </build>
+        </profile>
+
+        <!-- Spotless, as for jitllm: mvn -f spring-ai/pom.xml -Pspotless spotless:check|apply -->
+        <profile>
+            <id>spotless</id>
+            <build>
+                <plugins>
+                    <plugin>
+                        <groupId>com.diffplug.spotless</groupId>
+                        <artifactId>spotless-maven-plugin</artifactId>
+                        <version>2.44.4</version>
+                        <configuration>
+                            <java>
+                                <includes>
+                                    <include>src/main/java/**/*.java</include>
+                                    <include>src/test/java/**/*.java</include>
+                                </includes>
+                                <googleJavaFormat>
+                                    <version>1.19.2</version>
+                                    <style>AOSP</style>
+                                </googleJavaFormat>
+                                <endWithNewline/>
+                                <trimTrailingWhitespace/>
+                            </java>
+                        </configuration>
+                    </plugin>
+                </plugins>
+            </build>
+        </profile>
+    </profiles>
+</project>
