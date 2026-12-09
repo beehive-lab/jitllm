@@ -55,4 +55,13 @@ public interface Qwen35FeedForward {
     default Qwen35LayerFrame frame() {
         return null;
     }
+
+    /**
+     * Whether its tasks read the 32-block quantization of {@code wrapXb}, which only a device with
+     * packed integer dot products writes. {@code qwen35moe}'s experts do; {@code qwen4exp}'s read
+     * {@code wrapXb} itself.
+     */
+    default boolean readsQuantizedActivation() {
+        return true;
+    }
 }

@@ -239,7 +239,7 @@ public class Qwen35FFNLayers
             int endLayer,
             Qwen35FeedForward feedForward) {
         super(state, weights, config, schedulerType);
-        if (feedForward != null && !dp4a()) {
+        if (feedForward != null && feedForward.readsQuantizedActivation() && !dp4a()) {
             throw new UnsupportedOperationException(
                     "this feed-forward reads a quantized activation, which needs a device with"
                             + " packed integer dot products");

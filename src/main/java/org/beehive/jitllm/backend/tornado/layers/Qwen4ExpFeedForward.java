@@ -118,6 +118,11 @@ public final class Qwen4ExpFeedForward implements Qwen35FeedForward {
     }
 
     @Override
+    public boolean readsQuantizedActivation() {
+        return false;
+    }
+
+    @Override
     public void appendTasks(
             TaskGraph layer, KernelContext context, int layerIndex, UnaryOperator<String> tn) {
         int hidden = experts.hiddenDim();
