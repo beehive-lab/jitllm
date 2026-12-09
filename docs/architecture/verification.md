@@ -440,6 +440,12 @@ unsupported, with its own diagnostic. The rest of its acceptance — teacher-for
 logit parity, reset and multi-turn behaviour, memory-preflight accuracy — is **unrun**, and
 Devstral is not claimed as verified. It blocks nothing.
 
+**Qwen4 (`qwen4exp`) on Metal.** Qwen4-35B-A3B IQ4_XS on an Apple M4 Pro (24 GiB), FP32 cache,
+greedy: single-token and sequential prefill/decode both open "The user asks a simple factual",
+as the CPU reference and CUDA do. No CPU/Metal logits parity was run: the CPU reference and the
+Metal plan cannot hold the file together in 24 GiB. Batched prefill and the FP16 cache are
+refused by name. Throughput is disk-bound there (0.15 tok/s).
+
 **LFM2 MoE (`lfm2moe`).** LFM2-8B-A1B and LFM2.5-24B-A2B run on Metal and CUDA in all three
 modes and on OpenCL in the two single-token ones, with the FP16 key/value cache, their weights read
 in place on Metal; the batched prefill groups each chunk's
