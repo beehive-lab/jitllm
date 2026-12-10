@@ -79,7 +79,7 @@ public final class Qwen4ExpFeedForward implements Qwen35FeedForward {
             Qwen4ExpExpertStaging staging) {
         this.staging = staging;
         if (staging != null) {
-            frame.combinesFeedForwardElsewhere();
+            frame.combinesFeedForwardElsewhere(staging::stages);
         }
         this.ws = ws;
         this.experts = experts;
@@ -124,6 +124,11 @@ public final class Qwen4ExpFeedForward implements Qwen35FeedForward {
     @Override
     public boolean stagesExperts() {
         return staging != null;
+    }
+
+    @Override
+    public boolean stagesExperts(int layerIndex) {
+        return staging != null && staging.stages(layerIndex);
     }
 
     @Override
@@ -563,7 +568,7 @@ public final class Qwen4ExpFeedForward implements Qwen35FeedForward {
 
     @Override
     public List<Object> layerWeights(int layerIndex) {
-        if (staging != null) {
+        if (stagesExperts(layerIndex)) {
             // The routed experts are staged, and the shared expert is read by the expert graph.
             return List.of(tensors.router()[layerIndex], tensors.sharedGateInput()[layerIndex]);
         }
@@ -601,16 +606,19 @@ public final class Qwen4ExpFeedForward implements Qwen35FeedForward {
     public void addWorkerGrids(GridScheduler scheduler, String prefix, int layerIndex) {
         scheduler.addWorkerGrid(prefix + "moe_router", warpWorker(experts.count() + 1));
         scheduler.addWorkerGrid(prefix + "moe_topk", WorkerGridFactory.genericWorker(32, 32));
-        if (staging == null) {
-            addExpertWorkerGrids(scheduler, prefix, layerIndex);
+        if (!stagesExperts(layerIndex)) {
+            addExpertTaskGrids(scheduler, prefix, layerIndex);
         }
     }
 
     @Override
     public void addExpertWorkerGrids(GridScheduler scheduler, String prefix, int layerIndex) {
-        if (staging != null) {
-            frame.addFeedForwardCombineGrid(scheduler, prefix);
-        }
+        frame.addFeedForwardCombineGrid(scheduler, prefix);
+        addExpertTaskGrids(scheduler, prefix, layerIndex);
+    }
+
+    /** Grids of layer {@code layerIndex}'s expert tasks, in whichever graph runs them. */
+    private void addExpertTaskGrids(GridScheduler scheduler, String prefix, int layerIndex) {
         int routedRows = experts.used() * experts.hiddenDim();
         scheduler.addWorkerGrid(
                 prefix + "moe_gate_up",

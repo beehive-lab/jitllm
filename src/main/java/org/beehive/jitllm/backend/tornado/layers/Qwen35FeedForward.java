@@ -84,6 +84,11 @@ public interface Qwen35FeedForward {
         return false;
     }
 
+    /** Whether layer {@code layerIndex} is one of the staged layers ({@link #stagesExperts()}). */
+    default boolean stagesExperts(int layerIndex) {
+        return stagesExperts();
+    }
+
     /** The routing tasks, which end the layer's first graph. */
     default void appendRoutingTasks(
             TaskGraph layer, KernelContext context, int layerIndex, UnaryOperator<String> tn) {

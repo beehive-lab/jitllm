@@ -42,8 +42,7 @@ public class Qwen35FFNLayersGrouped extends Qwen35FFNLayers {
 
     @Override
     protected int layersPerGraph() {
-        // A layer whose experts are staged is two graphs with a host step between.
-        return feedForward != null && feedForward.stagesExperts() ? 1 : LAYERS_PER_GRAPH;
+        return LAYERS_PER_GRAPH;
     }
 
     public Qwen35FFNLayersGrouped(
