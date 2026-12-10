@@ -441,10 +441,14 @@ logit parity, reset and multi-turn behaviour, memory-preflight accuracy — is *
 Devstral is not claimed as verified. It blocks nothing.
 
 **Qwen4 (`qwen4exp`) on Metal.** Qwen4-35B-A3B IQ4_XS on an Apple M4 Pro (24 GiB), FP32 cache,
-greedy: single-token and sequential prefill/decode both open "The user asks a simple factual",
-as the CPU reference and CUDA do. No CPU/Metal logits parity was run: the CPU reference and the
-Metal plan cannot hold the file together in 24 GiB. Batched prefill and the FP16 cache are
-refused by name. Throughput is disk-bound there (0.15 tok/s).
+greedy, experts staged: single-token and sequential prefill/decode answer the short prompt as the
+CPU reference does, word for word, and the 1941-token recall prompt as CUDA does, word for word
+("Maria's three cats are named Pip, Odo and Rook, and the train to Leeds leaves at 7:42").
+Prompt 20.3 / 18.1 tok/s and decode 14.0 / 11.1 tok/s in the two modes; llama.cpp 0bc838c7 runs
+the file there only with its experts on the CPU (`--n-cpu-moe 41`: pp128 33.4, tg32 13.3 tok/s)
+and fails with its layers all on the GPU (`kIOGPUCommandBufferCallbackErrorOutOfMemory`). No
+CPU/Metal logits parity was run: the CPU reference and the Metal plan cannot hold the file
+together in 24 GiB. Batched prefill and the FP16 cache are refused by name.
 
 **LFM2 MoE (`lfm2moe`).** LFM2-8B-A1B and LFM2.5-24B-A2B run on Metal and CUDA in all three
 modes and on OpenCL in the two single-token ones, with the FP16 key/value cache, their weights read
