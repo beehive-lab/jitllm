@@ -120,13 +120,7 @@ public class Phi3ModelLoader extends AbstractModelLoader<Phi3, Phi3Configuration
         return RopeFrequencies.precomputeFreqsCis(
                 modelContextLength, // Use model context length for RoPE precomputation
                 headSize, // Calculated head size
-                config.ropeTheta(),
-                false, // Phi3 uses standard RoPE, not neox-style based on reference
-                8,
-                1,
-                3,
-                8192 // Additional RoPE parameters from reference
-                );
+                config.ropeTheta());
     }
 
     // @formatter:off

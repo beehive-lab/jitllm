@@ -60,14 +60,7 @@ public class Qwen2MoEModelLoader extends AbstractModelLoader<Qwen2MoE, Qwen2MoEC
     @Override
     protected Pair<float[], float[]> precomputeRopeFrequencies(Qwen2MoEConfiguration config) {
         return RopeFrequencies.precomputeFreqsCis(
-                config.contextLengthModel(),
-                config.headSize(),
-                config.ropeTheta(),
-                false,
-                8,
-                1,
-                3,
-                8192);
+                config.contextLengthModel(), config.headSize(), config.ropeTheta());
     }
 
     @Override

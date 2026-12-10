@@ -181,7 +181,7 @@ public final class ModelLoader {
                 Qwen4ExpModelLoader.hostOnlyTensors(gguf.getMetadata());
         for (GGUF.GGUFTensorInfo info : gguf.getTensorInfos().values()) {
             if (info.name().equals("rope_freqs.weight")) {
-                continue; // not materialized — every loader skips it
+                continue; // not materialized: folded into the host-built RoPE table
             }
             if (hostOnly.test(info.name())) {
                 continue; // read on the host, never uploaded

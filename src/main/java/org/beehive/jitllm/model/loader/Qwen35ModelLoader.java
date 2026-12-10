@@ -272,14 +272,7 @@ public class Qwen35ModelLoader extends AbstractModelLoader<Qwen35, Qwen35Configu
     @Override
     protected Pair<float[], float[]> precomputeRopeFrequencies(Qwen35Configuration config) {
         return RopeFrequencies.precomputeFreqsCis(
-                config.contextLength(),
-                config.ropeDimensionCount(),
-                config.ropeTheta(),
-                false,
-                0,
-                0,
-                0,
-                0);
+                config.contextLength(), config.ropeDimensionCount(), config.ropeTheta());
     }
 
     @Override

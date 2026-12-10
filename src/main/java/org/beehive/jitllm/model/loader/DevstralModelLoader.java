@@ -124,14 +124,7 @@ public class DevstralModelLoader extends AbstractModelLoader<Devstral, DevstralC
         }
 
         return RopeFrequencies.precomputeFreqsCis(
-                config.contextLength(),
-                config.headDim(),
-                config.ropeTheta(),
-                false,
-                1.0f,
-                1.0f,
-                1.0f,
-                config.contextLength());
+                config.contextLength(), config.headDim(), config.ropeTheta());
     }
 
     // @formatter:on

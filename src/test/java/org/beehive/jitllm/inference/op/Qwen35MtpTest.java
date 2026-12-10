@@ -168,7 +168,7 @@ public class Qwen35MtpTest {
         output = noise(VOCAB * DIM, 0.2f);
         outputNorm = normWeights(DIM);
 
-        var freqs = RopeFrequencies.precomputeFreqsCis(CONTEXT, 4, THETA, false, 0, 0, 0, 0);
+        var freqs = RopeFrequencies.precomputeFreqsCis(CONTEXT, 4, THETA);
         freqReal = freqs.first();
         freqImag = freqs.second();
 

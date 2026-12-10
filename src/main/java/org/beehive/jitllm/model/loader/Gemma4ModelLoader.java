@@ -21,10 +21,6 @@ import static org.beehive.jitllm.model.loader.ModelLoader.*;
 import static org.beehive.jitllm.model.loader.ModelLoader.loadArrayOfTensors;
 import static org.beehive.jitllm.model.loader.ModelLoader.loadTensor;
 
-import java.io.EOFException;
-import java.io.IOException;
-import java.nio.ByteBuffer;
-import java.nio.ByteOrder;
 import java.nio.channels.FileChannel;
 import java.util.Map;
 import java.util.function.IntFunction;
@@ -33,16 +29,13 @@ import org.beehive.jitllm.backend.tornado.tensor.TornadoTensor;
 import org.beehive.jitllm.backend.tornado.tensor.TornadoTensorLoader;
 import org.beehive.jitllm.format.DataTypeMapping;
 import org.beehive.jitllm.format.GGMLTensorEntry;
-import org.beehive.jitllm.format.GGMLType;
 import org.beehive.jitllm.format.GGUF;
-import org.beehive.jitllm.format.GGUF.GGUFTensorInfo;
 import org.beehive.jitllm.inference.weights.Weights;
 import org.beehive.jitllm.inference.weights.standard.Gemma4StandardWeights;
 import org.beehive.jitllm.inference.weights.tornado.Gemma4TornadoWeights;
 import org.beehive.jitllm.model.format.Gemma4ChatFormat;
 import org.beehive.jitllm.model.gemma4.Gemma4;
 import org.beehive.jitllm.model.gemma4.Gemma4Configuration;
-import org.beehive.jitllm.runtime.diagnostics.DiagnosticCode;
 import org.beehive.jitllm.runtime.tensor.DataType;
 import org.beehive.jitllm.runtime.tensor.LongIndexedTensor;
 import org.beehive.jitllm.tensor.standard.ArrayFloatTensor;
@@ -394,97 +387,17 @@ public class Gemma4ModelLoader extends AbstractModelLoader<Gemma4, Gemma4Configu
     private RopeTables computeRopeTables(
             Map<String, GGMLTensorEntry> tensorEntries, Gemma4Configuration config) {
         Pair<float[], float[]> swa =
-                precomputeFreqsCisWithFactors(
+                RopeFrequencies.precomputeFreqsCis(
                         config.contextLength(), config.headDimSwa(), config.ropeThetaSwa(), null);
 
-        // rope_freqs.weight is intentionally excluded from tensorEntries by
-        // GGUF.loadTensorsStandard/
-        // loadTensorsTornado (it isn't needed by most architectures), so read it directly here.
-        float[] freqFactors = readFloat32TensorDirect("rope_freqs.weight");
+        float[] freqFactors = ropeFrequencyFactors();
         Pair<float[], float[]> full =
-                precomputeFreqsCisWithFactors(
+                RopeFrequencies.precomputeFreqsCis(
                         config.contextLength(),
                         config.headDimFull(),
                         config.ropeTheta(),
                         freqFactors);
 
         return new RopeTables(swa.first(), swa.second(), full.first(), full.second());
-    }
-
-    /**
-     * Reads a small F32 tensor's raw data directly from the GGUF file, bypassing the {@code
-     * tensorEntries} map.
-     */
-    private float[] readFloat32TensorDirect(String tensorName) {
-        GGUFTensorInfo info = gguf.getTensorInfos().get(tensorName);
-        if (info == null) {
-            return null;
-        }
-        if (info.ggmlType() != GGMLType.F32) {
-            throw new UnsupportedOperationException(
-                    "Expected F32 tensor for " + tensorName + ", got " + info.ggmlType());
-        }
-
-        int numberOfElements = 1;
-        for (int dimension : info.dimensions()) {
-            numberOfElements *= dimension;
-        }
-
-        // the part of a split model that holds it, or this file
-        java.nio.channels.FileChannel channel =
-                info.shard() == null ? gguf.getFileChannel() : info.shard().channel();
-        long byteOffset =
-                (info.shard() == null
-                                ? gguf.getTensorDataOffset()
-                                : info.shard().tensorDataOffset())
-                        + info.offset();
-        ByteBuffer buffer =
-                ByteBuffer.allocate(numberOfElements * Float.BYTES).order(ByteOrder.LITTLE_ENDIAN);
-        try {
-            while (buffer.hasRemaining()) {
-                if (channel.read(buffer, byteOffset + buffer.position()) < 0) {
-                    throw new EOFException("Unexpected end of file while reading " + tensorName);
-                }
-            }
-        } catch (IOException e) {
-            throw new ModelLoadException(
-                    DiagnosticCode.MODEL_MALFORMED.prefix()
-                            + "Failed to read "
-                            + tensorName
-                            + " from GGUF file",
-                    e);
-        }
-        buffer.flip();
-
-        float[] result = new float[numberOfElements];
-        buffer.asFloatBuffer().get(result);
-        return result;
-    }
-
-    /**
-     * Like {@link RopeFrequencies#precomputeFreqsCis}, but allows dividing each pair's frequency by
-     * a per-dimension scaling factor (NeoX-style RoPE).
-     */
-    private static Pair<float[], float[]> precomputeFreqsCisWithFactors(
-            int contextLength, int headSize, double theta, float[] freqFactors) {
-        assert headSize % 2 == 0;
-        float[] cr = new float[contextLength * (headSize / 2)];
-        float[] ci = new float[contextLength * (headSize / 2)];
-        int n = 0;
-        for (int pos = 0; pos < contextLength; ++pos) {
-            for (int i = 0; i < headSize; i += 2) {
-                int pairIndex = i / 2;
-                float freq = (float) (1.0 / Math.pow(theta, i / (double) headSize));
-                if (freqFactors != null) {
-                    freq = freq / freqFactors[pairIndex];
-                }
-                float val = pos * freq;
-                cr[n] = (float) Math.cos(val);
-                ci[n] = (float) Math.sin(val);
-                n++;
-            }
-        }
-        assert contextLength * (headSize / 2) == n;
-        return new Pair<>(cr, ci);
     }
 }

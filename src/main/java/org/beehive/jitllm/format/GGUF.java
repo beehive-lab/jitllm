@@ -291,7 +291,9 @@ public final class GGUF {
         for (Map.Entry<String, GGUFTensorInfo> entry : tensorInfos.entrySet()) {
             GGUFTensorInfo ti = entry.getValue();
 
-            // skip rope_freqs.weight (not needed for inference)
+            // rope_freqs.weight is not a weight the layers read: the loaders that need it (Llama
+            // 3.1/3.2 long-context scaling, Gemma4 partial RoPE) fold it into the RoPE table
+            // through AbstractModelLoader.ropeFrequencyFactors
             if (ti.name().equals("rope_freqs.weight")) {
                 continue;
             }
@@ -380,7 +382,7 @@ public final class GGUF {
         for (Map.Entry<String, GGUFTensorInfo> entry : tensorInfos.entrySet()) {
             GGUFTensorInfo ti = entry.getValue();
 
-            // skip rope_freqs.weight (not required for inference)
+            // rope_freqs.weight: folded into the RoPE table, see loadTensorsStandard
             if (ti.name().equals("rope_freqs.weight")) {
                 continue;
             }
