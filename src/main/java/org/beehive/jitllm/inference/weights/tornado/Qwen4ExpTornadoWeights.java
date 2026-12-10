@@ -59,13 +59,18 @@ public final class Qwen4ExpTornadoWeights extends Qwen35MoeTornadoWeights {
     /** The PLE module, or {@code null} for a model without one. */
     public final Ple ple;
 
+    /** Bytes of the device's tensors besides the routed experts, which always stay mapped. */
+    public final long residentBytes;
+
     public Qwen4ExpTornadoWeights(
             Qwen35MoeTornadoWeights trunk,
             HyperConnection[] hcAttn,
             HyperConnection[] hcFfn,
             HyperConnection hcHead,
-            Ple ple) {
+            Ple ple,
+            long residentBytes) {
         super(trunk, trunk.experts());
+        this.residentBytes = residentBytes;
         this.hcAttn = hcAttn;
         this.hcFfn = hcFfn;
         this.hcHead = hcHead;

@@ -1055,7 +1055,7 @@ public class Qwen35FFNLayers
             normedActivationQuantized = true;
         }
 
-        if (staged()) {
+        if (stagedLayer(layerIndex)) {
             feedForward.appendRoutingTasks(layer, context, layerIndex, this::tn);
             layer.transferToHost(DataTransferMode.EVERY_EXECUTION, feedForward.routingResult());
             persistLayerOutputs(layer);
@@ -1095,9 +1095,55 @@ public class Qwen35FFNLayers
     /** Each layer's second graph, when the feed-forward stages its experts. */
     private final java.util.Map<Integer, TaskGraph> expertGraphs = new java.util.HashMap<>();
 
-    /** Whether each layer runs as a routing graph and an expert graph ({@link #expertGraph}). */
+    /** Whether any layer runs as a routing graph and an expert graph ({@link #expertGraph}). */
     private boolean staged() {
         return feedForward != null && feedForward.stagesExperts();
+    }
+
+    /** Whether layer {@code layerIndex} runs as a routing graph and an expert graph. */
+    private boolean stagedLayer(int layerIndex) {
+        return feedForward != null && feedForward.stagesExperts(layerIndex);
+    }
+
+    /** The first layer of the run of unstaged layers that {@code layerIndex} is in. */
+    private int residentRunStart(int layerIndex) {
+        int start = layerIndex;
+        while (start > firstLayer && !stagedLayer(start - 1)) {
+            start--;
+        }
+        return start;
+    }
+
+    // @formatter:off
+    /**
+     * With staged layers, each staged layer is its own graph and the layers between them are
+     * grouped as the family groups them, counted from the start of their run. Example: 33 resident
+     * layers then 7 staged ones make {@code layer_0} (layers 0-32), then {@code layer_33} and
+     * {@code layer_33_experts}, and so on.
+     */
+    // @formatter:on
+    @Override
+    protected String layerGraphName(int layerIndex) {
+        if (!staged()) {
+            return super.layerGraphName(layerIndex);
+        }
+        if (stagedLayer(layerIndex)) {
+            return GraphNames.layer(layerIndex);
+        }
+        int start = residentRunStart(layerIndex);
+        return GraphNames.layer(layerIndex - (layerIndex - start) % layersPerGraph());
+    }
+
+    @Override
+    protected String layerTaskPrefix(int layerIndex) {
+        if (!staged()) {
+            return super.layerTaskPrefix(layerIndex);
+        }
+        if (stagedLayer(layerIndex)) {
+            return "";
+        }
+        int slot = (layerIndex - residentRunStart(layerIndex)) % layersPerGraph();
+        return slot == 0 ? "" : "l" + slot + "_";
     }
 
     /** The second graph of {@code layerIndex}, when staged. */
@@ -1107,7 +1153,7 @@ public class Qwen35FFNLayers
 
     /** The graph that leaves {@code layerIndex}'s output for the next layer. */
     private String outputGraphName(int layerIndex) {
-        return staged() ? expertsGraphName(layerIndex) : layerGraphName(layerIndex);
+        return stagedLayer(layerIndex) ? expertsGraphName(layerIndex) : layerGraphName(layerIndex);
     }
 
     // @formatter:off
@@ -1152,19 +1198,37 @@ public class Qwen35FFNLayers
             return;
         }
         List<ImmutableTaskGraph> graphs = new ArrayList<>();
+        List<Integer> staging = new ArrayList<>();
+        TaskGraph open = null;
         for (int layer = firstLayer; layer < endLayer(config.numberOfLayers()); layer++) {
-            graphs.add(createFFNLayerTaskGraph(layer).snapshot());
-            graphs.add(expertGraphs.get(layer).snapshot());
-            lastFFNLayerTaskGraphID = expertsGraphName(layer);
+            if (stagedLayer(layer)) {
+                graphs.add(createFFNLayerTaskGraph(layer).snapshot());
+                staging.add(layer);
+                graphs.add(expertGraphs.get(layer).snapshot());
+                staging.add(-1);
+                lastFFNLayerTaskGraphID = expertsGraphName(layer);
+                continue;
+            }
+            open = appendFFNLayer(open, layer);
+            if (lastLayerOfGraph(layer)) {
+                graphs.add(open.snapshot());
+                staging.add(-1);
+                lastFFNLayerTaskGraphID = open.getTaskGraphName();
+                open = null;
+            }
         }
         this.ffnLayerITGs = List.copyOf(graphs);
+        this.stagingAfterGraph = staging.stream().mapToInt(Integer::intValue).toArray();
     }
 
-    /** Stages layer {@code i}'s experts after its routing graph, graph {@code 2i}. */
+    /** The layer whose experts are staged after each layer graph, or -1. */
+    private int[] stagingAfterGraph = new int[0];
+
+    /** Stages the experts of the layer whose routing graph {@code graphIndex} is. */
     @Override
     public void afterLayerGraph(int graphIndex) {
-        if (staged() && graphIndex % 2 == 0) {
-            feedForward.stageExperts(firstLayer + graphIndex / 2);
+        if (graphIndex < stagingAfterGraph.length && stagingAfterGraph[graphIndex] >= 0) {
+            feedForward.stageExperts(stagingAfterGraph[graphIndex]);
         }
     }
 
@@ -2390,8 +2454,8 @@ public class Qwen35FFNLayers
                 scheduler.addWorkerGrid(prefix + "ffn_frame_quantize", frameQuantize);
             }
             if (feedForward != null) {
-                feedForward.addWorkerGrids(scheduler, prefix);
-                if (staged()) {
+                feedForward.addWorkerGrids(scheduler, prefix, layer);
+                if (stagedLayer(layer)) {
                     feedForward.addExpertWorkerGrids(
                             scheduler, expertsGraphName(layer) + "." + layerTaskPrefix(layer));
                 }

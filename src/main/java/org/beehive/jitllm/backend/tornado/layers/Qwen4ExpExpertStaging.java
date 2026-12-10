@@ -24,6 +24,7 @@ import org.beehive.jitllm.backend.tornado.plan.UnifiedMemoryWeights;
 import org.beehive.jitllm.backend.tornado.tensor.TornadoTensor;
 import org.beehive.jitllm.inference.weights.Qwen35ExpertWeights;
 import org.beehive.jitllm.model.qwen35moe.Qwen35Experts;
+import uk.ac.manchester.tornado.api.runtime.TornadoRuntimeProvider;
 import uk.ac.manchester.tornado.api.types.arrays.ByteArray;
 import uk.ac.manchester.tornado.api.types.arrays.IntArray;
 import uk.ac.manchester.tornado.api.types.arrays.TornadoNativeArray;
@@ -47,6 +48,18 @@ public final class Qwen4ExpExpertStaging {
 
     /** Property that turns staging off: {@code -Djitllm.qwen4exp.stageExperts=false}. */
     public static final String PROPERTY = "jitllm.qwen4exp.stageExperts";
+
+    /** Property that sets how many layers keep their experts resident, in place of the budget. */
+    public static final String RESIDENT_LAYERS = "jitllm.qwen4exp.residentExpertLayers";
+
+    /**
+     * What the budget leaves free on the device besides the weights: the workspace, the key/value
+     * cache and the system's own margin. llama.cpp's fit keeps 1 GiB free.
+     */
+    private static final long MARGIN = 3L << 29;
+
+    /** Whether each layer's experts are staged; the others stay mapped whole. */
+    private final boolean[] staged;
 
     private static final long PAGE = 16384;
 
@@ -73,13 +86,14 @@ public final class Qwen4ExpExpertStaging {
     }
 
     public Qwen4ExpExpertStaging(
-            Qwen35ExpertWeights<TornadoTensor> tensors, Qwen35Experts experts, int layers) {
+            Qwen35ExpertWeights<TornadoTensor> tensors, Qwen35Experts experts, boolean[] staged) {
         this.tensors = tensors;
         this.used = experts.used();
         this.count = experts.count();
-        this.gate = pool(maxStride(tensors.gateExperts(), layers));
-        this.up = pool(maxStride(tensors.upExperts(), layers));
-        this.down = pool(maxStride(tensors.downExperts(), layers));
+        this.staged = staged;
+        this.gate = pool(maxStride(tensors.gateExperts()));
+        this.up = pool(maxStride(tensors.upExperts()));
+        this.down = pool(maxStride(tensors.downExperts()));
         this.slots = new IntArray(used);
         for (int s = 0; s < used; s++) {
             slots.set(s, s);
@@ -127,12 +141,70 @@ public final class Qwen4ExpExpertStaging {
         MemorySegment.copy(from, expert * stride, pool.getSegment(), slot * stride, stride);
     }
 
-    private long maxStride(TornadoTensor[] perLayer, int layers) {
+    private long maxStride(TornadoTensor[] perLayer) {
         long max = 0;
-        for (int l = 0; l < layers; l++) {
-            max = Math.max(max, perLayer[l].asByteArray().getSegment().byteSize() / count);
+        for (int l = 0; l < staged.length; l++) {
+            if (staged[l]) {
+                max = Math.max(max, perLayer[l].asByteArray().getSegment().byteSize() / count);
+            }
         }
         return max;
+    }
+
+    /** Whether layer {@code layer}'s experts are staged. */
+    public boolean stages(int layer) {
+        return staged[layer];
+    }
+
+    // @formatter:off
+    /**
+     * Which of {@code layers} layers stage their experts: the first ones keep theirs mapped whole
+     * while they fit the device's memory with the tensors that are always mapped ({@code
+     * residentBytes}), and the rest are staged. {@code null} when every layer fits.
+     *
+     * <p>Example: on a 24 GiB M4 Pro the device reports 17.8 GB, the rest of Qwen4-35B-A3B takes
+     * about 2.4 GiB and a layer's experts 0.42 GiB, so about 33 of 40 layers stay resident.
+     */
+    // @formatter:on
+    public static boolean[] stagedLayers(
+            Qwen35ExpertWeights<TornadoTensor> tensors, int layers, long residentBytes) {
+        int resident = 0;
+        String fixed = System.getProperty(RESIDENT_LAYERS);
+        if (fixed != null) {
+            resident = Math.max(0, Math.min(layers, Integer.parseInt(fixed)));
+        } else {
+            long budget =
+                    TornadoRuntimeProvider.getTornadoRuntime()
+                                    .getDefaultDevice()
+                                    .getMaxGlobalMemory()
+                            - MARGIN
+                            - residentBytes;
+            while (resident < layers) {
+                long bytes =
+                        tensors.gateExperts()[resident].asByteArray().getSegment().byteSize()
+                                + tensors.upExperts()[resident]
+                                        .asByteArray()
+                                        .getSegment()
+                                        .byteSize()
+                                + tensors.downExperts()[resident]
+                                        .asByteArray()
+                                        .getSegment()
+                                        .byteSize();
+                if (bytes > budget) {
+                    break;
+                }
+                budget -= bytes;
+                resident++;
+            }
+        }
+        if (resident == layers) {
+            return null;
+        }
+        boolean[] staged = new boolean[layers];
+        for (int l = resident; l < layers; l++) {
+            staged[l] = true;
+        }
+        return staged;
     }
 
     /** {@code used} slots of {@code stride} bytes, on whole pages as Metal maps them in place. */

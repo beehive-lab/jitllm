@@ -76,6 +76,16 @@ public interface Qwen35FeedForward {
         return false;
     }
 
+    /** Whether layer {@code layerIndex} is one of the staged layers ({@link #stagesExperts()}). */
+    default boolean stagesExperts(int layerIndex) {
+        return stagesExperts();
+    }
+
+    /** {@link #addWorkerGrids(GridScheduler, String)} for layer {@code layerIndex}. */
+    default void addWorkerGrids(GridScheduler scheduler, String prefix, int layerIndex) {
+        addWorkerGrids(scheduler, prefix);
+    }
+
     /** The routing tasks, which end the layer's first graph. */
     default void appendRoutingTasks(
             TaskGraph layer, KernelContext context, int layerIndex, UnaryOperator<String> tn) {
