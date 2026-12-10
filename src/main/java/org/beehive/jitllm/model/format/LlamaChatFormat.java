@@ -41,7 +41,22 @@ public class LlamaChatFormat implements ChatFormat {
     protected final int pythonTag;
     protected final Set<Integer> stopTokens;
 
+    /**
+     * Whether the file's template writes the knowledge-cutoff and date lines into the system turn
+     * of every conversation, as Llama 3.2's does (and Meta's published 3.1 template), and not only
+     * when tools are attached, as the plain 3.1 template some GGUF files carry does not.
+     */
+    private final boolean dateHeaderInEveryConversation;
+
     public LlamaChatFormat(Tokenizer tokenizer) {
+        this(tokenizer, null);
+    }
+
+    /**
+     * @param chatTemplate the file's {@code tokenizer.chat_template}, or {@code null}; it decides
+     *     whether a conversation without tools also gets the date lines
+     */
+    public LlamaChatFormat(Tokenizer tokenizer, String chatTemplate) {
         this.tokenizer = tokenizer;
         Map<String, Integer> specialTokens = tokenizer.getSpecialTokens();
         this.beginOfText = specialTokens.get("<|begin_of_text|>");
@@ -52,6 +67,30 @@ public class LlamaChatFormat implements ChatFormat {
         this.endOfMessage = specialTokens.getOrDefault("<|eom_id|>", -1); // only in 3.1
         this.pythonTag = specialTokens.getOrDefault("<|python_tag|>", -1); // only in 3.1
         this.stopTokens = Set.of(endOfText, endOfTurn);
+        this.dateHeaderInEveryConversation =
+                chatTemplate != null && chatTemplate.contains("Cutting Knowledge Date");
+    }
+
+    /**
+     * Llama 3.2's template opens every conversation with a system turn holding the knowledge cutoff
+     * and the date, then the caller's system text, trimmed; with no system message the turn holds
+     * the two lines alone. A template without the lines gets the plain system message.
+     */
+    @Override
+    public java.util.Optional<List<Integer>> encodePlainSystemTurn(String systemContent) {
+        if (!dateHeaderInEveryConversation) {
+            return java.util.Optional.empty();
+        }
+        List<Integer> tokens = new ArrayList<>(encodeHeader(new Message(Role.SYSTEM, "")));
+        tokens.addAll(
+                tokenizer.encodeAsList(
+                        "Cutting Knowledge Date: December 2023\n"
+                                + "Today Date: "
+                                + TEMPLATE_DATE
+                                + "\n\n"
+                                + (systemContent == null ? "" : systemContent.strip())));
+        tokens.add(endOfTurn);
+        return java.util.Optional.of(tokens);
     }
 
     @Override

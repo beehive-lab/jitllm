@@ -108,7 +108,12 @@ public class LlamaModelLoader extends AbstractModelLoader<Llama, LlamaConfigurat
     @Override
     protected Llama createModel(LlamaConfiguration config, Tokenizer tokenizer, Weights weights) {
         return new Llama(
-                config, tokenizer, weights, new LlamaChatFormat((LlamaTokenizer) tokenizer));
+                config,
+                tokenizer,
+                weights,
+                new LlamaChatFormat(
+                        (LlamaTokenizer) tokenizer,
+                        (String) gguf.getMetadata().get("tokenizer.chat_template")));
     }
 
     // @formatter:off
