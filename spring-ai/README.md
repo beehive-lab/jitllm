@@ -41,7 +41,7 @@ Maven:
 ```xml
 <properties>
     <!-- the jitLLM release; -jdk21 on JDK 21 -->
-    <jitllm.version>X.Y.Z-jdk22plus</jitllm.version>
+    <jitllm.version>3.1.1-jdk22plus</jitllm.version>
 </properties>
 
 <dependencyManagement>
@@ -70,7 +70,7 @@ Gradle:
 ```groovy
 dependencies {
     implementation platform('org.springframework.ai:spring-ai-bom:2.1.0')
-    implementation 'io.github.beehive-lab:jitllm-spring-ai-spring-boot-starter:X.Y.Z-jdk22plus'
+    implementation 'io.github.beehive-lab:jitllm-spring-ai-spring-boot-starter:3.1.1-jdk22plus'
 }
 ```
 
