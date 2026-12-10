@@ -1120,10 +1120,20 @@ public class Qwen35FFNLayers
         TaskGraph experts = new TaskGraph(expertsGraphName(layerIndex));
         experts.consumeFromDevice(routing, qwen35State.workspace.wrapX);
         consumeWorkspace(experts, routing);
-        state.workspace.prepacker.configureGraphInputs(
-                experts,
-                state.workspace.prepacking,
-                feedForward.expertGraphWeights(layerIndex).toArray());
+        Object[] weights = feedForward.expertGraphWeights(layerIndex).toArray();
+        String source = weightSourceGraphName(layerIndex);
+        if (source != null) {
+            // As the routing graph binds its own: from the graph that already holds them.
+            Object[] provided =
+                    UnifiedMemoryWeights.consume(
+                            experts, state.workspace, WeightPrepacker.deviceArrays(weights));
+            if (provided.length > 0) {
+                experts.consumeFromDevice(source, provided);
+            }
+        } else {
+            state.workspace.prepacker.configureGraphInputs(
+                    experts, state.workspace.prepacking, weights);
+        }
         experts.consumeFromUnifiedMemory(feedForward.stagedArrays());
         experts.transferToDevice(
                 DataTransferMode.FIRST_EXECUTION, feedForward.expertGraphConstants());

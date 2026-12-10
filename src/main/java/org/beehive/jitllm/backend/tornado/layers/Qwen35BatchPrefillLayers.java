@@ -974,7 +974,9 @@ public class Qwen35BatchPrefillLayers
                         state.workspace.prepacking);
         allocateQ8Scratch();
         allocateKQuantScratch();
-        if (feedForward != null && !int8Quantizes(config.dim())) {
+        if (feedForward != null
+                && feedForward.readsInt8Activation()
+                && !int8Quantizes(config.dim())) {
             throw new UnsupportedOperationException(
                     "this feed-forward runs on the int8 tensor cores, at widths that are a"
                             + " multiple of 128; this width is "
@@ -3353,7 +3355,7 @@ public class Qwen35BatchPrefillLayers
             scheduler.addWorkerGrid(prefix + "attn_rms_apply", rmsApply);
             scheduler.addWorkerGrid(prefix + "ffn_rms_apply", rmsApply);
             if (feedForward != null) {
-                feedForward.addWorkerGrids(scheduler, prefix);
+                feedForward.addWorkerGrids(scheduler, prefix, layer);
             }
             if (frame() != null) {
                 frame().addWorkerGrids(scheduler, prefix, layer);
