@@ -105,7 +105,8 @@ public class Qwen35FFNLayersBatchDecode extends Qwen35FFNLayers {
     /** How many layers this family puts in one decode graph. Read by the topology tests. */
     @Override
     protected int layersPerGraph() {
-        return LAYERS_PER_GRAPH;
+        // A layer whose experts are staged is two graphs with a host step between.
+        return feedForward != null && feedForward.stagesExperts() ? 1 : LAYERS_PER_GRAPH;
     }
 
     /** The batch-prefill graph for the same block already uploaded these weights. */
