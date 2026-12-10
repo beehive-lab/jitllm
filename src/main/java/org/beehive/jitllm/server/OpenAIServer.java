@@ -34,7 +34,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicLong;
 import org.beehive.jitllm.api.ChatContent;
 import org.beehive.jitllm.api.ChatMessage;
-import org.beehive.jitllm.api.ChatRole;
+import org.beehive.jitllm.api.FinishReason;
 import org.beehive.jitllm.api.LocalModel;
 import org.beehive.jitllm.api.LocalModels;
 import org.beehive.jitllm.api.ModelOptions;
@@ -97,6 +97,15 @@ public final class OpenAIServer implements AutoCloseable {
 
     /** {@code POST /v1/systemone}; null when the serving mode cannot host a decision session. */
     private SystemOneService systemOne;
+
+    /**
+     * {@code POST /v1/embeddings}; null unless the server was started with {@code --embeddings}.
+     */
+    private org.beehive.jitllm.api.EmbeddingSession embeddings;
+
+    private final Object embeddingsLock = new Object();
+
+    private final ServerMetrics metrics = new ServerMetrics();
 
     private boolean closed;
     private final AtomicLong seq = new AtomicLong();
@@ -336,7 +345,7 @@ public final class OpenAIServer implements AutoCloseable {
         if (java.util.Arrays.asList(args).contains("--help")
                 || java.util.Arrays.asList(args).contains("-h")) {
             System.out.println(
-                    "Usage: OpenAIServer [serve] --model FILE [--ctx-size|--ctx N (default: model's own)] [--host 127.0.0.1] [--port 8080] [--gpu] [--continuous-batching SLOTS (experimental)] [-v]");
+                    "Usage: OpenAIServer [serve] --model FILE [--ctx-size|--ctx N (default: model's own)] [--host 127.0.0.1] [--port 8080] [--gpu] [--embeddings] [--continuous-batching SLOTS (experimental)] [-v]");
             return;
         }
         ServerOptions options = ServerOptions.parse(args);
@@ -392,7 +401,12 @@ public final class OpenAIServer implements AutoCloseable {
             // One more session than the chat path uses: /v1/systemone scores on its own session, so
             // a decision request never rewinds a conversation the chat endpoint is in the middle
             // of.
-            LocalModel model = LocalModels.load(path, withExtraSession(modelOptions));
+            ModelOptions loadOptions = withExtraSession(modelOptions);
+            if (options.embeddings()) {
+                // /v1/embeddings runs on a session of its own, like /v1/systemone.
+                loadOptions = withExtraSession(loadOptions);
+            }
+            LocalModel model = LocalModels.load(path, loadOptions);
             long loadNs = System.nanoTime() - startedNs;
             InferenceService service;
             try {
@@ -409,6 +423,18 @@ public final class OpenAIServer implements AutoCloseable {
                 } catch (RuntimeException unavailable) {
                     System.err.println(
                             "jitllm serve: /v1/systemone disabled: " + unavailable.getMessage());
+                }
+                if (options.embeddings()) {
+                    try {
+                        server.embeddings = org.beehive.jitllm.api.EmbeddingSession.open(generator);
+                        // Not every plan can hand back the hidden state; find out now, not on the
+                        // first client request.
+                        server.embeddings.embed("probe");
+                    } catch (RuntimeException unavailable) {
+                        server.close();
+                        throw new IllegalArgumentException(
+                                "--embeddings: " + unavailable.getMessage(), unavailable);
+                    }
                 }
             }
             try {
@@ -455,6 +481,8 @@ public final class OpenAIServer implements AutoCloseable {
         http.createContext("/v1/chat/completions", ex -> handleCompletion(ex, true));
         http.createContext("/v1/completions", ex -> handleCompletion(ex, false));
         http.createContext("/v1/systemone", this::handleSystemOne);
+        http.createContext("/v1/embeddings", this::handleEmbeddings);
+        http.createContext("/metrics", this::handleMetrics);
         httpWorkers = Executors.newFixedThreadPool(8);
         http.setExecutor(httpWorkers);
         http.start();
@@ -482,6 +510,7 @@ public final class OpenAIServer implements AutoCloseable {
         if (httpWorkers != null) httpWorkers.shutdownNow();
         try {
             if (systemOne != null) systemOne.close();
+            if (embeddings != null) embeddings.close();
             service.close();
         } finally {
             if (ownedModel != null) ownedModel.close();
@@ -564,6 +593,9 @@ public final class OpenAIServer implements AutoCloseable {
                 <li><code>GET  /v1/models</code> — list the served model</li>
                 <li><code>POST /v1/chat/completions</code> — chat completions (supports <code>"stream": true</code> SSE)</li>
                 <li><code>POST /v1/completions</code> — text completions (supports <code>"stream": true</code> SSE)</li>
+                <li><code>POST /v1/embeddings</code> — embeddings (with <code>--embeddings</code>)</li>
+                <li><code>POST /v1/systemone</code> — decisions: typed questions answered with probabilities</li>
+                <li><code>GET  /metrics</code> — Prometheus metrics</li>
               </ul>
 
               <h3>Quick test</h3>
@@ -595,7 +627,6 @@ public final class OpenAIServer implements AutoCloseable {
         sendJson(ex, 200, modelsPayload(servedModel, contextLength));
     }
 
-    @SuppressWarnings("unchecked")
     private void handleCompletion(HttpExchange ex, boolean chat) throws IOException {
         if (!"POST".equals(ex.getRequestMethod())) {
             sendError(ex, 405, "Method not allowed — use POST");
@@ -610,61 +641,48 @@ public final class OpenAIServer implements AutoCloseable {
             return;
         }
 
-        List<ChatMessage> messages = new ArrayList<>();
-        try {
-            if (chat) {
-                Object msgs = body.get("messages");
-                if (!(msgs instanceof List) || ((List<?>) msgs).isEmpty()) {
-                    sendError(ex, 400, "'messages' must be a non-empty array");
-                    return;
-                }
-                for (Object o : (List<Object>) msgs) {
-                    Map<String, Object> m = (Map<String, Object>) o;
-                    String role = Json.str(m, "role", "user");
-                    String content = Json.str(m, "content", "");
-                    messages.add(ChatMessage.of(chatRole(role), content));
-                }
-            } else {
-                Object prompt = body.get("prompt");
-                String text =
-                        prompt instanceof String s ? s : prompt == null ? "" : prompt.toString();
-                if (text.isEmpty()) {
-                    sendError(ex, 400, "'prompt' must be a non-empty string");
-                    return;
-                }
-                messages.add(ChatMessage.of(ChatRole.USER, text));
-            }
-        } catch (Exception e) {
-            sendError(ex, 400, "Malformed request: " + e.getMessage());
-            return;
-        }
-
-        int maxTokens =
-                Json.intVal(
-                        body,
-                        "max_tokens",
-                        chat ? Json.intVal(body, "max_completion_tokens", 256) : 256);
-        float temperature = (float) Json.num(body, "temperature", 0.0);
-        float topP = (float) Json.num(body, "top_p", 0.95);
-        long seed = (long) Json.num(body, "seed", 1234);
-        boolean stream = Json.bool(body, "stream", false);
-        boolean includeUsage = stream && includeUsage(body);
-
-        String requestedModel = Json.str(body, "model", null);
-        int promptChars = promptCharacters(messages);
         String path = chat ? "POST /v1/chat/completions" : "POST /v1/completions";
-
-        var req = new InferenceService.Request(messages, maxTokens, temperature, topP, seed);
         String id = (chat ? "chatcmpl-" : "cmpl-") + seq.incrementAndGet();
         long created = System.currentTimeMillis() / 1000;
-        String summary = requestSummary(id, path, requestedModel, promptChars, maxTokens, stream);
+
+        ChatRequests.Parsed parsed;
+        try {
+            parsed = ChatRequests.parse(body, chat);
+        } catch (IllegalArgumentException | ClassCastException e) {
+            metrics.rejected();
+            System.err.println("[req " + id + "] " + path + " -> 400 " + e.getMessage());
+            sendError(ex, 400, e.getMessage());
+            return;
+        }
+        InferenceService.Request req = parsed.request();
+        int promptChars = promptCharacters(req.messages());
+        String summary =
+                requestSummary(
+                        id, path, parsed.model(), promptChars, req.maxTokens(), parsed.stream());
 
         String rejection =
-                validationError(requestedModel, servedModel, maxTokens, promptChars, contextLength);
-        if (rejection == null && service.greedyOnly() && temperature != 0.0f) {
-            rejection = "Continuous batching currently requires temperature=0 (greedy sampling)";
+                validationError(
+                        parsed.model(), servedModel, req.maxTokens(), promptChars, contextLength);
+        if (rejection == null && service.greedyOnly()) {
+            if (req.temperature() != 0.0f) {
+                rejection =
+                        "Continuous batching currently requires temperature=0 (greedy sampling)";
+            } else if (!req.options().isPlain()) {
+                rejection =
+                        "Continuous batching supports plain greedy requests only: no tools, stop,"
+                                + " response_format, grammar, top_k, min_p or penalties";
+            }
+        }
+        if (rejection == null && !service.greedyOnly()) {
+            try {
+                // Every option the facade would refuse, refused before anything is sent.
+                InferenceService.toGenerationRequest(req, null);
+            } catch (IllegalArgumentException invalid) {
+                rejection = invalid.getMessage();
+            }
         }
         if (rejection != null) {
+            metrics.rejected();
             System.err.println(summary + " -> 400 " + rejection);
             sendError(ex, 400, rejection);
             return;
@@ -673,10 +691,10 @@ public final class OpenAIServer implements AutoCloseable {
         System.err.println(summary);
         long startNanos = System.nanoTime();
         try {
-            if (stream) {
-                streamResponse(ex, req, id, created, chat, includeUsage);
+            if (parsed.stream()) {
+                streamResponse(ex, req, id, created, chat, parsed.includeUsage(), startNanos);
             } else {
-                fullResponse(ex, req, id, created, chat);
+                fullResponse(ex, req, id, created, chat, startNanos);
             }
         } finally {
             // Generation is serialized, so this covers queue wait as well as the work itself —
@@ -686,42 +704,88 @@ public final class OpenAIServer implements AutoCloseable {
         }
     }
 
-    /**
-     * The OpenAI role names, mapped onto the facade's roles. An unknown role is a client error, not
-     * a silent downgrade to "user": a request whose role the server does not understand would be
-     * rendered into the wrong place in the chat template.
-     */
-    private static ChatRole chatRole(String role) {
-        return switch (role) {
-            case "system" -> ChatRole.SYSTEM;
-            case "user" -> ChatRole.USER;
-            case "assistant" -> ChatRole.ASSISTANT;
-            case "tool" -> ChatRole.TOOL;
-            default -> throw new IllegalArgumentException("unknown role: " + role);
+    /** The OpenAI {@code finish_reason} for how a generation ended. */
+    static String finishReason(InferenceService.Result r) {
+        return switch (r.finishReason()) {
+            case TOOL_CALL -> "tool_calls";
+            case STOP_TOKEN, STOP_SEQUENCE -> "stop";
+            case CANCELLED -> "stop";
+            case MAX_TOKENS, CONTEXT_FULL -> "length";
         };
+    }
+
+    /** The OpenAI {@code tool_calls} array for the calls the model asked for. */
+    static List<Map<String, Object>> toolCalls(List<ChatContent.ToolCall> calls) {
+        List<Map<String, Object>> out = new ArrayList<>();
+        for (int i = 0; i < calls.size(); i++) {
+            ChatContent.ToolCall call = calls.get(i);
+            Map<String, Object> function = new LinkedHashMap<>();
+            function.put("name", call.name());
+            function.put("arguments", call.argumentsJson());
+            Map<String, Object> entry = new LinkedHashMap<>();
+            entry.put("index", i);
+            entry.put("id", call.id());
+            entry.put("type", "function");
+            entry.put("function", function);
+            out.add(entry);
+        }
+        return out;
+    }
+
+    /** The prompt did not fit: the session refused it before generating anything. */
+    private static boolean promptDidNotFit(InferenceService.Result r) {
+        return r.finishReason() == FinishReason.CONTEXT_FULL && r.completionTokens() == 0;
+    }
+
+    private String contextError(InferenceService.Result r) {
+        return "prompt is "
+                + r.promptTokens()
+                + " tokens, which does not fit a context of "
+                + contextLength
+                + " tokens.";
     }
 
     // ── Non-streaming ─────────────────────────────────────────────────────────
 
     private void fullResponse(
-            HttpExchange ex, InferenceService.Request req, String id, long created, boolean chat)
+            HttpExchange ex,
+            InferenceService.Request req,
+            String id,
+            long created,
+            boolean chat,
+            long startNanos)
             throws IOException {
         InferenceService.Result r;
         try {
             r = service.generate(req, null);
         } catch (Exception e) {
+            metrics.failed();
             sendError(ex, 500, "Generation failed: " + e);
             return;
         }
-        String finish = r.stopped() ? "stop" : "length";
+        if (promptDidNotFit(r)) {
+            metrics.rejected();
+            sendError(ex, 400, contextError(r));
+            return;
+        }
+        metrics.completed(r, System.nanoTime() - startNanos, -1);
         Map<String, Object> choice = new LinkedHashMap<>();
         choice.put("index", 0);
         if (chat) {
-            choice.put("message", Map.of("role", "assistant", "content", r.text()));
+            Map<String, Object> message = new LinkedHashMap<>();
+            message.put("role", "assistant");
+            if (r.toolCalls().isEmpty()) {
+                message.put("content", r.text());
+            } else {
+                // The text holds the model's tool-call markup, which the calls below restate.
+                message.put("content", null);
+                message.put("tool_calls", toolCalls(r.toolCalls()));
+            }
+            choice.put("message", message);
         } else {
             choice.put("text", r.text());
         }
-        choice.put("finish_reason", finish);
+        choice.put("finish_reason", finishReason(r));
 
         Map<String, Object> resp = new LinkedHashMap<>();
         resp.put("id", id);
@@ -743,46 +807,108 @@ public final class OpenAIServer implements AutoCloseable {
 
     // ── Streaming (Server-Sent Events) ────────────────────────────────────────
 
+    /**
+     * Streams the reply. Headers go out with the first token, not before, so a prompt that does not
+     * fit can still be answered with a 400 instead of an empty stream.
+     *
+     * <p>With tools, text is not streamed as it comes: until the end it is not known whether the
+     * text is an answer or a tool call's markup, and a client must never be shown the markup as
+     * content. Such a reply arrives as one content delta, or as {@code tool_calls} deltas.
+     */
     private void streamResponse(
             HttpExchange ex,
             InferenceService.Request req,
             String id,
             long created,
             boolean chat,
-            boolean includeUsage)
+            boolean includeUsage,
+            long startNanos)
             throws IOException {
-        ex.getResponseHeaders().set("Content-Type", "text/event-stream; charset=utf-8");
-        ex.getResponseHeaders().set("Cache-Control", "no-cache");
-        ex.getResponseHeaders().set("Connection", "keep-alive");
-        ex.sendResponseHeaders(200, 0);
-        OutputStream os = ex.getResponseBody();
-
         String object = chat ? "chat.completion.chunk" : "text_completion";
+        boolean buffered = chat && !req.options().tools().isEmpty();
+        OutputStream[] stream = new OutputStream[1];
+        long[] firstTokenNanos = {-1};
+        java.util.function.Supplier<OutputStream> open =
+                () -> {
+                    if (stream[0] == null) {
+                        try {
+                            ex.getResponseHeaders()
+                                    .set("Content-Type", "text/event-stream; charset=utf-8");
+                            ex.getResponseHeaders().set("Cache-Control", "no-cache");
+                            ex.getResponseHeaders().set("Connection", "keep-alive");
+                            ex.sendResponseHeaders(200, 0);
+                            stream[0] = ex.getResponseBody();
+                            if (chat) {
+                                // First chunk carries the assistant role.
+                                writeSse(
+                                        stream[0],
+                                        chunk(
+                                                id,
+                                                object,
+                                                created,
+                                                roleDelta(),
+                                                null,
+                                                includeUsage));
+                            }
+                        } catch (IOException io) {
+                            throw new java.io.UncheckedIOException(io);
+                        }
+                    }
+                    return stream[0];
+                };
         try {
-            if (chat) {
-                // First chunk carries the assistant role.
-                writeSse(os, chunk(id, object, created, roleDelta(), null, includeUsage));
+            InferenceService.Result r;
+            try {
+                r =
+                        service.generate(
+                                req,
+                                piece -> {
+                                    if (firstTokenNanos[0] < 0) {
+                                        firstTokenNanos[0] = System.nanoTime() - startNanos;
+                                    }
+                                    if (buffered) {
+                                        return;
+                                    }
+                                    try {
+                                        writeSse(
+                                                open.get(),
+                                                chunk(
+                                                        id,
+                                                        object,
+                                                        created,
+                                                        chat
+                                                                ? contentDelta(piece)
+                                                                : textField(piece),
+                                                        null,
+                                                        includeUsage));
+                                    } catch (IOException io) {
+                                        // client disconnected — abort generation
+                                        throw new java.io.UncheckedIOException(io);
+                                    }
+                                });
+            } catch (RuntimeException failure) {
+                metrics.failed();
+                if (stream[0] == null) {
+                    sendError(ex, 500, "Generation failed: " + failure);
+                }
+                return;
             }
-            InferenceService.Result r =
-                    service.generate(
-                            req,
-                            piece -> {
-                                try {
-                                    writeSse(
-                                            os,
-                                            chunk(
-                                                    id,
-                                                    object,
-                                                    created,
-                                                    chat ? contentDelta(piece) : textField(piece),
-                                                    null,
-                                                    includeUsage));
-                                } catch (IOException io) {
-                                    throw new RuntimeException(
-                                            io); // client disconnected — abort generation
-                                }
-                            });
-            String finish = r.stopped() ? "stop" : "length";
+            if (stream[0] == null && promptDidNotFit(r)) {
+                metrics.rejected();
+                sendError(ex, 400, contextError(r));
+                return;
+            }
+            metrics.completed(r, System.nanoTime() - startNanos, firstTokenNanos[0]);
+            OutputStream os = open.get();
+            if (buffered) {
+                Map<String, Object> delta = new LinkedHashMap<>();
+                if (r.toolCalls().isEmpty()) {
+                    delta.put("content", r.text());
+                } else {
+                    delta.put("tool_calls", toolCalls(r.toolCalls()));
+                }
+                writeSse(os, chunk(id, object, created, delta, null, includeUsage));
+            }
             writeSse(
                     os,
                     chunk(
@@ -790,7 +916,7 @@ public final class OpenAIServer implements AutoCloseable {
                             object,
                             created,
                             chat ? Map.of() : textField(""),
-                            finish,
+                            finishReason(r),
                             includeUsage));
             if (includeUsage) {
                 writeSse(
@@ -809,7 +935,9 @@ public final class OpenAIServer implements AutoCloseable {
         } catch (Exception e) {
             // Best-effort: nothing more we can send on a half-written SSE stream.
         } finally {
-            os.close();
+            if (stream[0] != null) {
+                stream[0].close();
+            }
         }
     }
 
@@ -941,6 +1069,134 @@ public final class OpenAIServer implements AutoCloseable {
         } catch (RuntimeException failure) {
             sendError(ex, 500, "decision failed: " + failure.getMessage());
         }
+    }
+
+    /** {@code GET /metrics}: Prometheus text format. */
+    private void handleMetrics(HttpExchange ex) throws IOException {
+        byte[] bytes = metrics.render().getBytes(StandardCharsets.UTF_8);
+        ex.getResponseHeaders().set("Content-Type", "text/plain; version=0.0.4; charset=utf-8");
+        ex.sendResponseHeaders(200, bytes.length);
+        try (OutputStream os = ex.getResponseBody()) {
+            os.write(bytes);
+        }
+    }
+
+    /**
+     * {@code POST /v1/embeddings}: last-token embeddings of the served model (see {@link
+     * org.beehive.jitllm.api.EmbeddingSession}), one per input, as floats or base64 of
+     * little-endian float32.
+     */
+    private void handleEmbeddings(HttpExchange ex) throws IOException {
+        if (!"POST".equals(ex.getRequestMethod())) {
+            sendError(ex, 405, "Method not allowed — use POST");
+            return;
+        }
+        if (embeddings == null) {
+            sendError(
+                    ex,
+                    501,
+                    "/v1/embeddings is off; start the server with --embeddings (it needs --gpu and"
+                            + " one more session of memory)");
+            return;
+        }
+        Map<String, Object> body;
+        List<String> inputs;
+        try {
+            body =
+                    Json.parseObject(
+                            new String(ex.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
+            inputs = embeddingInputs(body);
+        } catch (IllegalArgumentException | ClassCastException e) {
+            sendError(ex, 400, e.getMessage());
+            return;
+        }
+        String model = Json.str(body, "model", null);
+        if (model != null && !model.isBlank() && !model.equals(servedModel)) {
+            sendError(ex, 400, "This server serves '" + servedModel + "', not '" + model + "'.");
+            return;
+        }
+        String encoding = Json.str(body, "encoding_format", "float");
+        if (!encoding.equals("float") && !encoding.equals("base64")) {
+            sendError(ex, 400, "'encoding_format' must be 'float' or 'base64'");
+            return;
+        }
+        Object dimensions = body.get("dimensions");
+        if (dimensions != null && ((Number) dimensions).intValue() != embeddings.dimension()) {
+            sendError(
+                    ex,
+                    400,
+                    "'dimensions' must be "
+                            + embeddings.dimension()
+                            + ": this model's vectors cannot be shortened");
+            return;
+        }
+        List<Map<String, Object>> data = new ArrayList<>();
+        int tokens = 0;
+        try {
+            synchronized (embeddingsLock) {
+                for (int i = 0; i < inputs.size(); i++) {
+                    float[] vector = embeddings.embed(inputs.get(i));
+                    tokens += embeddings.tokens(inputs.get(i)).size();
+                    Map<String, Object> entry = new LinkedHashMap<>();
+                    entry.put("object", "embedding");
+                    entry.put("index", i);
+                    entry.put(
+                            "embedding",
+                            encoding.equals("base64") ? base64(vector) : floats(vector));
+                    data.add(entry);
+                }
+            }
+        } catch (RuntimeException failure) {
+            sendError(ex, 500, "embedding failed: " + failure.getMessage());
+            return;
+        }
+        metrics.embedded(inputs.size());
+        Map<String, Object> resp = new LinkedHashMap<>();
+        resp.put("object", "list");
+        resp.put("data", data);
+        resp.put("model", servedModel);
+        resp.put("usage", Map.of("prompt_tokens", tokens, "total_tokens", tokens));
+        sendJson(ex, 200, resp);
+    }
+
+    /** {@code input}: one string or an array of strings; token arrays are refused. */
+    static List<String> embeddingInputs(Map<String, Object> body) {
+        Object input = body.get("input");
+        if (input instanceof String s) {
+            return List.of(s);
+        }
+        if (input instanceof List<?> list && !list.isEmpty()) {
+            List<String> out = new ArrayList<>();
+            for (Object o : list) {
+                if (!(o instanceof String s)) {
+                    throw new IllegalArgumentException(
+                            "'input' must be a string or an array of strings; token arrays are"
+                                    + " not supported");
+                }
+                out.add(s);
+            }
+            return out;
+        }
+        throw new IllegalArgumentException(
+                "'input' must be a string or a non-empty array of strings");
+    }
+
+    private static List<Double> floats(float[] vector) {
+        List<Double> out = new ArrayList<>(vector.length);
+        for (float v : vector) {
+            out.add((double) v);
+        }
+        return out;
+    }
+
+    static String base64(float[] vector) {
+        java.nio.ByteBuffer buffer =
+                java.nio.ByteBuffer.allocate(vector.length * Float.BYTES)
+                        .order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        for (float v : vector) {
+            buffer.putFloat(v);
+        }
+        return java.util.Base64.getEncoder().encodeToString(buffer.array());
     }
 
     /** {@code options} with room for one more concurrent session. */

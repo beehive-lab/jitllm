@@ -191,8 +191,12 @@ startup timings. `./jitllm COMMAND --help` lists every option.
 
 <p align="center"><img src="docs/inter-output.gif" alt="jitllm chat on an RTX 5090, with nvtop showing GPU use" width="800"></p>
 
-`jitllm serve` exposes `/v1/chat/completions`, `/v1/completions` and `/v1/models`, with streaming.
-`--continuous-batching N` (experimental) decodes up to N requests together.
+`jitllm serve` exposes `/v1/chat/completions`, `/v1/completions` and `/v1/models`, with streaming,
+tool calls (`tools`, `tool_choice` `auto`/`none`), `stop`, `response_format` (`json_object`,
+`json_schema`), a GBNF `grammar`, and `top_k`, `min_p` and repeat/presence/frequency penalties.
+`--embeddings` adds `/v1/embeddings` (Q8_0 models on the GPU), and `/metrics` serves Prometheus
+counters. A field the server cannot honour (`n` > 1, `logit_bias`, `logprobs`, image parts) is a 400
+naming it. `--continuous-batching N` (experimental) decodes up to N plain greedy requests together.
 
 ### Java
 
