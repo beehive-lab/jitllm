@@ -77,13 +77,21 @@ public final class Qwen4ExpFeedForward implements Qwen35FeedForward {
      */
     private final boolean warpShared;
 
+    /** Where the chosen experts are copied for the expert graph, or {@code null} to bind all. */
+    private final Qwen4ExpExpertStaging staging;
+
     public Qwen4ExpFeedForward(
             TornadoWorkspace ws,
             Qwen35Experts experts,
             Qwen35ExpertWeights<TornadoTensor> tensors,
             int dim,
             int layers,
-            Qwen4ExpFrame frame) {
+            Qwen4ExpFrame frame,
+            Qwen4ExpExpertStaging staging) {
+        this.staging = staging;
+        if (staging != null) {
+            frame.combinesFeedForwardElsewhere();
+        }
         this.ws = ws;
         this.experts = experts;
         this.tensors = tensors;
@@ -125,9 +133,26 @@ public final class Qwen4ExpFeedForward implements Qwen35FeedForward {
     @Override
     public void appendTasks(
             TaskGraph layer, KernelContext context, int layerIndex, UnaryOperator<String> tn) {
-        int hidden = experts.hiddenDim();
-        int shared = experts.sharedHiddenDim();
-        int used = experts.used();
+        appendRoutingTasks(layer, context, layerIndex, tn);
+        experts(
+                layer,
+                context,
+                layerIndex,
+                tn,
+                tensors.gateExperts()[layerIndex].asByteArray(),
+                tensors.upExperts()[layerIndex].asByteArray(),
+                tensors.downExperts()[layerIndex].asByteArray(),
+                ws.wrapSelectedExperts);
+    }
+
+    @Override
+    public boolean stagesExperts() {
+        return staging != null;
+    }
+
+    @Override
+    public void appendRoutingTasks(
+            TaskGraph layer, KernelContext context, int layerIndex, UnaryOperator<String> tn) {
         layer.task(
                 tn.apply("moe_router"),
                 Qwen35MoeKernels::routerAndSharedGate,
@@ -148,19 +173,82 @@ public final class Qwen4ExpFeedForward implements Qwen35FeedForward {
                 ws.wrapRoutingWeights,
                 experts.count(),
                 experts.used());
+    }
 
-        TornadoTensor gate = tensors.gateExperts()[layerIndex];
-        TornadoTensor up = tensors.upExperts()[layerIndex];
-        requireSameType(layerIndex, "routed gate/up", gate, up);
+    @Override
+    public Object[] routingResult() {
+        return new Object[] {ws.wrapSelectedExperts};
+    }
+
+    @Override
+    public void stageExperts(int layerIndex) {
+        staging.stage(layerIndex, ws.wrapSelectedExperts);
+    }
+
+    @Override
+    public void appendExpertTasks(
+            TaskGraph layer, KernelContext context, int layerIndex, UnaryOperator<String> tn) {
+        experts(
+                layer,
+                context,
+                layerIndex,
+                tn,
+                staging.gate,
+                staging.up,
+                staging.down,
+                staging.slots);
+    }
+
+    @Override
+    public List<Object> expertGraphWeights(int layerIndex) {
+        return List.of(
+                tensors.sharedGate()[layerIndex],
+                tensors.sharedUp()[layerIndex],
+                tensors.sharedDown()[layerIndex]);
+    }
+
+    @Override
+    public Object[] stagedArrays() {
+        return staging.pools();
+    }
+
+    @Override
+    public Object[] expertGraphConstants() {
+        return new Object[] {staging.slots};
+    }
+
+    /**
+     * The routed experts {@code selected} picks out of {@code gate}, {@code up} and {@code down}
+     * (layer {@code layerIndex}'s tensors, or the slots they were staged into), the shared expert,
+     * and both added into {@code wrapX}.
+     */
+    private void experts(
+            TaskGraph layer,
+            KernelContext context,
+            int layerIndex,
+            UnaryOperator<String> tn,
+            ByteArray gate,
+            ByteArray up,
+            ByteArray down,
+            IntArray selected) {
+        int hidden = experts.hiddenDim();
+        int shared = experts.sharedHiddenDim();
+        int used = experts.used();
+        requireSameType(
+                layerIndex,
+                "routed gate/up",
+                tensors.gateExperts()[layerIndex],
+                tensors.upExperts()[layerIndex]);
         gateUp(
                 layer,
                 tn.apply("moe_gate_up"),
                 layerIndex,
                 context,
                 ws.wrapMoeHidden,
+                tensors.gateExperts()[layerIndex].dataType(),
                 gate,
                 up,
-                ws.wrapSelectedExperts,
+                selected,
                 hidden,
                 used);
 
@@ -186,8 +274,9 @@ public final class Qwen4ExpFeedForward implements Qwen35FeedForward {
                     layerIndex,
                     context,
                     ws.wrapQwen4SharedHidden,
-                    sharedGate,
-                    sharedUp,
+                    sharedGate.dataType(),
+                    sharedGate.asByteArray(),
+                    sharedUp.asByteArray(),
                     ws.wrapQwen4SharedSlot,
                     shared,
                     1);
@@ -199,8 +288,9 @@ public final class Qwen4ExpFeedForward implements Qwen35FeedForward {
                 layerIndex,
                 context,
                 ws.wrapMoeHidden,
-                tensors.downExperts()[layerIndex],
-                ws.wrapSelectedExperts,
+                tensors.downExperts()[layerIndex].dataType(),
+                down,
+                selected,
                 ws.wrapRoutingWeights,
                 hidden,
                 used);
@@ -223,7 +313,8 @@ public final class Qwen4ExpFeedForward implements Qwen35FeedForward {
                     layerIndex,
                     context,
                     ws.wrapQwen4SharedHidden,
-                    tensors.sharedDown()[layerIndex],
+                    tensors.sharedDown()[layerIndex].dataType(),
+                    tensors.sharedDown()[layerIndex].asByteArray(),
                     ws.wrapQwen4SharedSlot,
                     ws.wrapSharedGate,
                     shared,
@@ -238,14 +329,13 @@ public final class Qwen4ExpFeedForward implements Qwen35FeedForward {
             int layerIndex,
             KernelContext c,
             FloatArray hb,
-            TornadoTensor gate,
-            TornadoTensor up,
+            DataType type,
+            ByteArray g,
+            ByteArray u,
             IntArray selected,
             int hidden,
             int slots) {
         FloatArray x = ws.wrapXb;
-        ByteArray g = gate.asByteArray();
-        ByteArray u = up.asByteArray();
         // The routed experts only: the shared expert comes through here too, as one slot.
         if (warpGateUp && slots == experts.used() && hidden == experts.hiddenDim()) {
             layer.task(
@@ -262,7 +352,7 @@ public final class Qwen4ExpFeedForward implements Qwen35FeedForward {
                     slots);
             return;
         }
-        switch (gate.dataType()) {
+        switch (type) {
             case IQ4_XS ->
                     layer.task(
                             name,
@@ -333,7 +423,7 @@ public final class Qwen4ExpFeedForward implements Qwen35FeedForward {
                             hidden,
                             slots,
                             LOCAL);
-            default -> throw unsupported(layerIndex, name, gate.dataType().toString());
+            default -> throw unsupported(layerIndex, name, type.toString());
         }
     }
 
@@ -344,15 +434,15 @@ public final class Qwen4ExpFeedForward implements Qwen35FeedForward {
             int layerIndex,
             KernelContext c,
             FloatArray hb,
-            TornadoTensor down,
+            DataType type,
+            ByteArray d,
             IntArray selected,
             FloatArray weights,
             int hidden,
             int slots) {
         FloatArray x = ws.wrapX;
-        ByteArray d = down.asByteArray();
         // The routed experts only: the shared expert comes through here too, as one slot.
-        if (warpDown && down.dataType() == DataType.Q4_K && slots == experts.used()) {
+        if (warpDown && type == DataType.Q4_K && slots == experts.used()) {
             // A SIMD group per slot over four rows (grid: downGrid).
             layer.task(
                     name,
@@ -368,7 +458,7 @@ public final class Qwen4ExpFeedForward implements Qwen35FeedForward {
                     slots);
             return;
         }
-        switch (down.dataType()) {
+        switch (type) {
             case IQ4_XS ->
                     layer.task(
                             name,
@@ -439,7 +529,7 @@ public final class Qwen4ExpFeedForward implements Qwen35FeedForward {
                             hidden,
                             slots,
                             LOCAL);
-            default -> throw unsupported(layerIndex, name, down.dataType().toString());
+            default -> throw unsupported(layerIndex, name, type.toString());
         }
     }
 
@@ -456,6 +546,10 @@ public final class Qwen4ExpFeedForward implements Qwen35FeedForward {
 
     @Override
     public List<Object> layerWeights(int layerIndex) {
+        if (staging != null) {
+            // The routed experts are staged, and the shared expert is read by the expert graph.
+            return List.of(tensors.router()[layerIndex], tensors.sharedGateInput()[layerIndex]);
+        }
         return List.of(
                 tensors.router()[layerIndex],
                 tensors.sharedGateInput()[layerIndex],
@@ -484,6 +578,16 @@ public final class Qwen4ExpFeedForward implements Qwen35FeedForward {
     public void addWorkerGrids(GridScheduler scheduler, String prefix) {
         scheduler.addWorkerGrid(prefix + "moe_router", warpWorker(experts.count() + 1));
         scheduler.addWorkerGrid(prefix + "moe_topk", WorkerGridFactory.genericWorker(32, 32));
+        if (staging == null) {
+            addExpertWorkerGrids(scheduler, prefix);
+        }
+    }
+
+    @Override
+    public void addExpertWorkerGrids(GridScheduler scheduler, String prefix) {
+        if (staging != null) {
+            frame.addFeedForwardCombineGrid(scheduler, prefix);
+        }
         int routedRows = experts.used() * experts.hiddenDim();
         scheduler.addWorkerGrid(
                 prefix + "moe_gate_up",

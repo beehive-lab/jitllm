@@ -53,6 +53,7 @@ import org.beehive.jitllm.runtime.backend.Device;
 import org.beehive.jitllm.runtime.backend.DeviceCapability;
 import org.beehive.jitllm.runtime.tensor.DataType;
 import uk.ac.manchester.tornado.api.GridScheduler;
+import uk.ac.manchester.tornado.api.ImmutableTaskGraph;
 import uk.ac.manchester.tornado.api.TaskGraph;
 import uk.ac.manchester.tornado.api.WorkerGrid;
 import uk.ac.manchester.tornado.api.enums.DataTransferMode;
@@ -991,7 +992,9 @@ public class Qwen35FFNLayers
         // store of wrapX is an ordinary dependency between tasks and consuming it would be wrong.
         if (firstLayerOfGraph(layerIndex)) {
             String predecessor =
-                    layerIndex == firstLayer ? activationGraphName : layerGraphName(layerIndex - 1);
+                    layerIndex == firstLayer
+                            ? activationGraphName
+                            : outputGraphName(layerIndex - 1);
             layer.consumeFromDevice(predecessor, qwen35State.workspace.wrapX);
             configureLayerDataTransfers(layer, layerIndex);
         }
@@ -1052,6 +1055,13 @@ public class Qwen35FFNLayers
             normedActivationQuantized = true;
         }
 
+        if (staged()) {
+            feedForward.appendRoutingTasks(layer, context, layerIndex, this::tn);
+            layer.transferToHost(DataTransferMode.EVERY_EXECUTION, feedForward.routingResult());
+            persistLayerOutputs(layer);
+            expertGraphs.put(layerIndex, expertGraph(layer.getTaskGraphName(), layerIndex));
+            return layer;
+        }
         if (feedForward != null) {
             feedForward.appendTasks(layer, context, layerIndex, this::tn);
         } else {
@@ -1062,17 +1072,90 @@ public class Qwen35FFNLayers
         }
 
         if (lastLayerOfGraph(layerIndex)) {
-            layer.persistOnDevice(
-                    qwen35State.workspace.wrapX,
-                    keyStore(),
-                    valueStore(),
-                    qwen35State.workspace.wrapConvState,
-                    qwen35State.workspace.wrapDeltaState);
-            if (frame != null) {
-                layer.persistOnDevice(frame.persisted());
-            }
+            persistLayerOutputs(layer);
         }
         return layer;
+    }
+
+    /** What a layer graph leaves on the device for the next one. */
+    private void persistLayerOutputs(TaskGraph layer) {
+        layer.persistOnDevice(
+                qwen35State.workspace.wrapX,
+                keyStore(),
+                valueStore(),
+                qwen35State.workspace.wrapConvState,
+                qwen35State.workspace.wrapDeltaState);
+        if (frame() != null) {
+            layer.persistOnDevice(frame().persisted());
+        }
+    }
+
+    // ── staged experts ────────────────────────────────────────────────────────
+
+    /** Each layer's second graph, when the feed-forward stages its experts. */
+    private final java.util.Map<Integer, TaskGraph> expertGraphs = new java.util.HashMap<>();
+
+    /** Whether each layer runs as a routing graph and an expert graph ({@link #expertGraph}). */
+    private boolean staged() {
+        return feedForward != null && feedForward.stagesExperts();
+    }
+
+    /** The second graph of {@code layerIndex}, when staged. */
+    private String expertsGraphName(int layerIndex) {
+        return layerGraphName(layerIndex) + "_experts";
+    }
+
+    /** The graph that leaves {@code layerIndex}'s output for the next layer. */
+    private String outputGraphName(int layerIndex) {
+        return staged() ? expertsGraphName(layerIndex) : layerGraphName(layerIndex);
+    }
+
+    // @formatter:off
+    /**
+     * The layer's second graph: the experts the host staged after {@code routing} ended, the shared
+     * expert, and the frame's combine, in the order the unstaged layer runs them.
+     */
+    // @formatter:on
+    private TaskGraph expertGraph(String routing, int layerIndex) {
+        TaskGraph experts = new TaskGraph(expertsGraphName(layerIndex));
+        experts.consumeFromDevice(routing, qwen35State.workspace.wrapX);
+        consumeWorkspace(experts, routing);
+        state.workspace.prepacker.configureGraphInputs(
+                experts,
+                state.workspace.prepacking,
+                feedForward.expertGraphWeights(layerIndex).toArray());
+        experts.consumeFromUnifiedMemory(feedForward.stagedArrays());
+        experts.transferToDevice(
+                DataTransferMode.FIRST_EXECUTION, feedForward.expertGraphConstants());
+        feedForward.appendExpertTasks(experts, context, layerIndex, this::tn);
+        if (frame() != null) {
+            frame().appendBlockOutput(experts, context, layerIndex, true, this::tn);
+        }
+        persistLayerOutputs(experts);
+        return experts;
+    }
+
+    @Override
+    protected void setupFFNLayers() {
+        if (!staged()) {
+            super.setupFFNLayers();
+            return;
+        }
+        List<ImmutableTaskGraph> graphs = new ArrayList<>();
+        for (int layer = firstLayer; layer < endLayer(config.numberOfLayers()); layer++) {
+            graphs.add(createFFNLayerTaskGraph(layer).snapshot());
+            graphs.add(expertGraphs.get(layer).snapshot());
+            lastFFNLayerTaskGraphID = expertsGraphName(layer);
+        }
+        this.ffnLayerITGs = List.copyOf(graphs);
+    }
+
+    /** Stages layer {@code i}'s experts after its routing graph, graph {@code 2i}. */
+    @Override
+    public void afterLayerGraph(int graphIndex) {
+        if (staged() && graphIndex % 2 == 0) {
+            feedForward.stageExperts(firstLayer + graphIndex / 2);
+        }
     }
 
     /**
@@ -2145,54 +2228,58 @@ public class Qwen35FFNLayers
         } else {
             // The graph holding the previous layer, which is not "layer_{i-1}" when a family
             // puts several layers in one graph.
-            String predecessor = layerGraphName(layerIndex - 1);
-            layer.consumeFromDevice(
-                    predecessor,
-                    context,
-                    qwen35State.workspace.wrapXb,
-                    qwen35State.workspace.wrapQ,
-                    qwen35State.workspace.wrapAttnQ,
-                    qwen35State.workspace.wrapAttnGate,
-                    qwen35State.workspace.wrapK,
-                    qwen35State.workspace.wrapV,
-                    keyStore(),
-                    valueStore(),
-                    qwen35State.workspace.wrapAtt,
-                    qwen35State.workspace.wrapAttSplit,
-                    qwen35State.workspace.wrapHb,
-                    qwen35State.workspace.positionHolder);
-            layer.consumeFromDevice(predecessor, qwen35State.workspace.wrapBlockTable);
-            if (dp4a()) {
-                layer.consumeFromDevice(
-                        predecessor,
-                        qwen35State.workspace.wrapXbQuants,
-                        qwen35State.workspace.wrapXbScales,
-                        qwen35State.workspace.wrapXbSums);
-            }
-            if (feedForward != null) {
-                layer.consumeFromDevice(predecessor, feedForward.scratch());
-            }
-            if (frame() != null) {
-                layer.consumeFromDevice(predecessor, frame().perExecution());
-                layer.consumeFromDevice(predecessor, frame().scratch());
-            }
-            layer.consumeFromDevice(
-                    predecessor,
-                    qwen35State.workspace.temp,
-                    qwen35State.workspace.tempFFN,
-                    qwen35State.workspace.wrapSsmQkv,
-                    qwen35State.workspace.wrapSsmConvOut,
-                    qwen35State.workspace.wrapSsmZ,
-                    qwen35State.workspace.wrapSsmAlpha,
-                    qwen35State.workspace.wrapSsmBeta,
-                    qwen35State.workspace.wrapSsmQ,
-                    qwen35State.workspace.wrapSsmK,
-                    qwen35State.workspace.wrapSsmV,
-                    qwen35State.workspace.wrapSsmOut,
-                    qwen35State.workspace.wrapConvState,
-                    qwen35State.workspace.wrapDeltaState);
+            consumeWorkspace(layer, outputGraphName(layerIndex - 1));
         }
         return layer;
+    }
+
+    /** Every buffer the layer graphs share, consumed from {@code predecessor}. */
+    private void consumeWorkspace(TaskGraph layer, String predecessor) {
+        layer.consumeFromDevice(
+                predecessor,
+                context,
+                qwen35State.workspace.wrapXb,
+                qwen35State.workspace.wrapQ,
+                qwen35State.workspace.wrapAttnQ,
+                qwen35State.workspace.wrapAttnGate,
+                qwen35State.workspace.wrapK,
+                qwen35State.workspace.wrapV,
+                keyStore(),
+                valueStore(),
+                qwen35State.workspace.wrapAtt,
+                qwen35State.workspace.wrapAttSplit,
+                qwen35State.workspace.wrapHb,
+                qwen35State.workspace.positionHolder);
+        layer.consumeFromDevice(predecessor, qwen35State.workspace.wrapBlockTable);
+        if (dp4a()) {
+            layer.consumeFromDevice(
+                    predecessor,
+                    qwen35State.workspace.wrapXbQuants,
+                    qwen35State.workspace.wrapXbScales,
+                    qwen35State.workspace.wrapXbSums);
+        }
+        if (feedForward != null) {
+            layer.consumeFromDevice(predecessor, feedForward.scratch());
+        }
+        if (frame() != null) {
+            layer.consumeFromDevice(predecessor, frame().perExecution());
+            layer.consumeFromDevice(predecessor, frame().scratch());
+        }
+        layer.consumeFromDevice(
+                predecessor,
+                qwen35State.workspace.temp,
+                qwen35State.workspace.tempFFN,
+                qwen35State.workspace.wrapSsmQkv,
+                qwen35State.workspace.wrapSsmConvOut,
+                qwen35State.workspace.wrapSsmZ,
+                qwen35State.workspace.wrapSsmAlpha,
+                qwen35State.workspace.wrapSsmBeta,
+                qwen35State.workspace.wrapSsmQ,
+                qwen35State.workspace.wrapSsmK,
+                qwen35State.workspace.wrapSsmV,
+                qwen35State.workspace.wrapSsmOut,
+                qwen35State.workspace.wrapConvState,
+                qwen35State.workspace.wrapDeltaState);
     }
 
     // ── worker grids ──────────────────────────────────────────────────────────
@@ -2294,6 +2381,10 @@ public class Qwen35FFNLayers
             }
             if (feedForward != null) {
                 feedForward.addWorkerGrids(scheduler, prefix);
+                if (staged()) {
+                    feedForward.addExpertWorkerGrids(
+                            scheduler, expertsGraphName(layer) + "." + layerTaskPrefix(layer));
+                }
             } else {
                 scheduler.addWorkerGrid(
                         prefix + "ffn_gate_up",

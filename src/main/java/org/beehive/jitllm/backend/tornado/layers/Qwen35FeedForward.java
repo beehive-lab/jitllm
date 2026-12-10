@@ -64,4 +64,53 @@ public interface Qwen35FeedForward {
     default boolean readsQuantizedActivation() {
         return true;
     }
+
+    // ── staged experts: a layer split after routing ───────────────────────────
+
+    /**
+     * Whether each layer runs as two graphs with a host step between: the first ends with the
+     * routing, the host copies the chosen experts' weights where the second reads them ({@link
+     * Qwen4ExpExpertStaging}). The other methods below are asked only when it does.
+     */
+    default boolean stagesExperts() {
+        return false;
+    }
+
+    /** The routing tasks, which end the layer's first graph. */
+    default void appendRoutingTasks(
+            TaskGraph layer, KernelContext context, int layerIndex, UnaryOperator<String> tn) {
+        throw new UnsupportedOperationException(getClass().getSimpleName() + " stages no experts");
+    }
+
+    /** What the first graph copies to the host for the host step. */
+    default Object[] routingResult() {
+        return new Object[0];
+    }
+
+    /** The host step between layer {@code layerIndex}'s two graphs. */
+    default void stageExperts(int layerIndex) {}
+
+    /** The expert tasks, which open the layer's second graph. */
+    default void appendExpertTasks(
+            TaskGraph layer, KernelContext context, int layerIndex, UnaryOperator<String> tn) {
+        throw new UnsupportedOperationException(getClass().getSimpleName() + " stages no experts");
+    }
+
+    /** Layer {@code layerIndex}'s weights the second graph reads. */
+    default List<Object> expertGraphWeights(int layerIndex) {
+        return List.of();
+    }
+
+    /** What the host step writes and the second graph reads in place. */
+    default Object[] stagedArrays() {
+        return new Object[0];
+    }
+
+    /** What the second graph reads and nothing writes, uploaded once. */
+    default Object[] expertGraphConstants() {
+        return new Object[0];
+    }
+
+    /** Grids of the second graph's tasks, whose qualified names start with {@code prefix}. */
+    default void addExpertWorkerGrids(GridScheduler scheduler, String prefix) {}
 }

@@ -19,12 +19,15 @@ package org.beehive.jitllm.backend.tornado.plan.components;
 
 import org.beehive.jitllm.backend.tornado.layers.AbstractLogitsTaskGraph;
 import org.beehive.jitllm.backend.tornado.layers.Qwen35BatchFeedForward;
+import org.beehive.jitllm.backend.tornado.layers.Qwen35FFNLayersBatchDecode;
 import org.beehive.jitllm.backend.tornado.layers.Qwen35FeedForward;
 import org.beehive.jitllm.backend.tornado.layers.Qwen35MoeBatchFeedForward;
 import org.beehive.jitllm.backend.tornado.layers.Qwen4ExpBatchFeedForward;
+import org.beehive.jitllm.backend.tornado.layers.Qwen4ExpExpertStaging;
 import org.beehive.jitllm.backend.tornado.layers.Qwen4ExpFeedForward;
 import org.beehive.jitllm.backend.tornado.layers.Qwen4ExpFrame;
 import org.beehive.jitllm.backend.tornado.layers.Qwen4ExpLogitsLayer;
+import org.beehive.jitllm.backend.tornado.layers.TransformerLayerTaskGraphs;
 import org.beehive.jitllm.backend.tornado.scheduling.SchedulerDetectionService;
 import org.beehive.jitllm.inference.state.Qwen4ExpState;
 import org.beehive.jitllm.inference.weights.tornado.Qwen4ExpTornadoWeights;
@@ -53,15 +56,40 @@ public final class Qwen4ExpPlanComponents extends Qwen35MoePlanComponents {
         return (Qwen35Configuration) model.configuration();
     }
 
+    /**
+     * Stages its routed experts on a device that shares memory with the host ({@link
+     * Qwen4ExpExpertStaging}): bound whole, they do not fit a 24 GiB Mac.
+     */
     @Override
     protected Qwen35FeedForward feedForward() {
+        return feedForward(Qwen4ExpExpertStaging.applies());
+    }
+
+    private Qwen35FeedForward feedForward(boolean stage) {
+        int layers = config().numberOfLayers();
         return new Qwen4ExpFeedForward(
                 state.workspace,
                 model.experts(),
                 weights.experts(),
                 config().dim(),
+                layers,
+                Qwen4ExpFrame.token(state.workspace, weights, config(), model.hyperparameters()),
+                stage
+                        ? new Qwen4ExpExpertStaging(weights.experts(), model.experts(), layers)
+                        : null);
+    }
+
+    /** The batched decode binds every expert: its graphs hold several sequences' routing. */
+    @Override
+    public TransformerLayerTaskGraphs batchDecodeTransformerLayers() {
+        return new Qwen35FFNLayersBatchDecode(
+                state,
+                weights,
+                config(),
+                SchedulerDetectionService.determineSchedulerType(model),
+                0,
                 config().numberOfLayers(),
-                Qwen4ExpFrame.token(state.workspace, weights, config(), model.hyperparameters()));
+                feedForward(false));
     }
 
     @Override

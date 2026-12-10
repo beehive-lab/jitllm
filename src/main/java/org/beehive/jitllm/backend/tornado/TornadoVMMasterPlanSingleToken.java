@@ -181,6 +181,7 @@ public class TornadoVMMasterPlanSingleToken implements TornadoVMMasterPlan {
         // By graph, not by layer: a family may hold several layers in one graph.
         for (int layer = 0; layer < taskGraphLayout.N(); layer++) {
             metrics.report(boundGraph(taskGraphLayout.layerIdx(layer)).execute());
+            tornadoVMForwardPlan.afterLayerGraph(layer);
         }
         state.workspace.tempLogits.clear();
         // Not wrapLogits: the logits graph uploads it once and overwrites all of it every token.
@@ -211,6 +212,7 @@ public class TornadoVMMasterPlanSingleToken implements TornadoVMMasterPlan {
         // By graph, not by layer: a family may hold several layers in one graph.
         for (int layer = 0; layer < taskGraphLayout.N(); layer++) {
             metrics.report(boundGraph(taskGraphLayout.layerIdx(layer)).execute());
+            tornadoVMForwardPlan.afterLayerGraph(layer);
         }
 
         metrics.report(boundGraph(taskGraphLayout.logitsIdx()).execute());

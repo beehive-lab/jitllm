@@ -245,6 +245,7 @@ public class TornadoVMMasterPlanPrefillDecode implements TornadoVMMasterPlan {
                 l.withCUDAGraph();
             }
             metrics.report(l.execute());
+            prefillDecodeForwardPlan.afterLayerGraph(layer);
         }
     }
 
@@ -275,6 +276,7 @@ public class TornadoVMMasterPlanPrefillDecode implements TornadoVMMasterPlan {
                 l.withCUDAGraph();
             }
             metrics.report(l.execute());
+            prefillDecodeForwardPlan.afterLayerGraph(layer);
         }
 
         state.workspace.tempLogits.clear();

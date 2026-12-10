@@ -54,6 +54,12 @@ public final class Qwen4ExpFrame implements Qwen35LayerFrame {
     private final float eps;
     private final boolean batch;
 
+    /**
+     * Whether the feed-forward's combine runs in another graph than the rest of the layer, whose
+     * grid that graph registers ({@link #addFeedForwardCombineGrid}).
+     */
+    private boolean feedForwardCombineElsewhere;
+
     /** Padded rows: the plan's chunk width, or one. */
     private final int rows;
 
@@ -442,6 +448,19 @@ public final class Qwen4ExpFrame implements Qwen35LayerFrame {
         return true;
     }
 
+    /** The feed-forward's combine runs in the layer's second graph, which registers its grid. */
+    void combinesFeedForwardElsewhere() {
+        this.feedForwardCombineElsewhere = true;
+    }
+
+    /**
+     * The grid of the feed-forward's combine, in the graph whose tasks start with {@code prefix}.
+     */
+    void addFeedForwardCombineGrid(GridScheduler scheduler, String prefix) {
+        scheduler.addWorkerGrid(
+                prefix + "ffn_hc_combine", Qwen4ExpTasks.elementwise(rows * hcDim()));
+    }
+
     @Override
     public void addWorkerGrids(GridScheduler scheduler, String prefix, int layerIndex) {
         int hc = hc();
@@ -460,8 +479,10 @@ public final class Qwen4ExpFrame implements Qwen35LayerFrame {
             projectionGrid(scheduler, prefix + p + "up", w.up(), lowRank, hcDim());
             scheduler.addWorkerGrid(prefix + p + "collapse", Qwen4ExpTasks.elementwise(rows * dim));
             projectionGrid(scheduler, prefix + p + "inject", w.inject(), hcDim(), hc);
-            scheduler.addWorkerGrid(
-                    prefix + p + "combine", Qwen4ExpTasks.elementwise(rows * hcDim()));
+            if (!(p.equals("ffn_hc_") && feedForwardCombineElsewhere)) {
+                scheduler.addWorkerGrid(
+                        prefix + p + "combine", Qwen4ExpTasks.elementwise(rows * hcDim()));
+            }
         }
         if (pleAt(layerIndex)) {
             projectionGrid(
