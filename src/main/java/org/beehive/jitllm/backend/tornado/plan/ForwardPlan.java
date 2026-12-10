@@ -19,6 +19,7 @@ package org.beehive.jitllm.backend.tornado.plan;
 
 import java.util.ArrayList;
 import java.util.List;
+import org.beehive.jitllm.backend.tornado.layers.TransformerLayerTaskGraphs;
 import org.beehive.jitllm.backend.tornado.plan.prepacking.WeightPrepacker;
 import org.beehive.jitllm.backend.tornado.plan.prepacking.WeightPrepackingTaskGraphs;
 import uk.ac.manchester.tornado.api.GridScheduler;
@@ -48,6 +49,21 @@ public abstract class ForwardPlan {
 
     protected ForwardPlan(WeightPrepacker prepacker) {
         this.prepacker = prepacker;
+    }
+
+    /** The layer graphs' host work after each of them runs ({@link #afterLayerGraph}). */
+    private TransformerLayerTaskGraphs layers;
+
+    /** Records the layers whose {@code afterLayerGraph} the master plan calls through this plan. */
+    protected final void layers(TransformerLayerTaskGraphs layers) {
+        this.layers = layers;
+    }
+
+    /** Host work after layer graph {@code graphIndex} ran, before the next graph runs. */
+    public void afterLayerGraph(int graphIndex) {
+        if (layers != null) {
+            layers.afterLayerGraph(graphIndex);
+        }
     }
 
     /**
