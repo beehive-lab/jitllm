@@ -456,6 +456,7 @@ public class TornadoVMMasterPlanBatchPrefillDecode implements BatchPrefillDecode
                 decodeLayer.withCUDAGraph();
             }
             metrics.report(decodeLayer.execute());
+            batchPrefillDecodeForwardPlan.afterLayerGraph(g);
         }
 
         state.workspace.tempLogits.clear();

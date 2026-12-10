@@ -60,4 +60,14 @@ public final class Qwen4ExpBatchFeedForward implements Qwen35BatchFeedForward {
     public void addWorkerGrids(GridScheduler scheduler, String prefix) {
         experts.addWorkerGrids(scheduler, prefix);
     }
+
+    @Override
+    public void addWorkerGrids(GridScheduler scheduler, String prefix, int layerIndex) {
+        experts.addWorkerGrids(scheduler, prefix, layerIndex);
+    }
+
+    @Override
+    public boolean readsInt8Activation() {
+        return experts.readsInt8Activation();
+    }
 }
