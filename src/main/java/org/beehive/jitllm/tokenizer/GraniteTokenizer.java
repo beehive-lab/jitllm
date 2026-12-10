@@ -374,4 +374,12 @@ public class GraniteTokenizer implements Tokenizer {
         }
         return map;
     }
+
+    @Override
+    public byte[] tokenBytes(int token) {
+        if (token < 0 || token >= vocabulary.size() || isSpecialToken(token)) {
+            return null;
+        }
+        return Tokenizer.byteLevelBytes(vocabulary.get(token), BYTE_DECODER);
+    }
 }

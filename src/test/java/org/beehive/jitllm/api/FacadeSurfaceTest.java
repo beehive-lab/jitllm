@@ -92,6 +92,8 @@ public class FacadeSurfaceTest {
                         "repeatPenalty",
                         "presencePenalty",
                         "frequencyPenalty",
+                        "grammar",
+                        "jsonSchema",
                         "seed",
                         "stopSequences",
                         "onToken",

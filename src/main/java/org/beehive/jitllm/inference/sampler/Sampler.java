@@ -130,6 +130,17 @@ public interface Sampler {
      * <p>Build one per generation: a sampler with penalties counts the tokens it has returned.
      */
     static Sampler select(int vocabularySize, SamplingParams params) {
+        return select(vocabularySize, params, null);
+    }
+
+    /**
+     * As {@link #select(int, SamplingParams)}, with {@code mask} excluding tokens before every
+     * pick. A mask always needs the {@link ProcessingSampler}.
+     */
+    static Sampler select(int vocabularySize, SamplingParams params, LogitMask mask) {
+        if (mask != null) {
+            return new ProcessingSampler(vocabularySize, params, mask);
+        }
         if (params.isPlain()) {
             return selectSampler(
                     vocabularySize, params.temperature(), params.topP(), params.seed());
