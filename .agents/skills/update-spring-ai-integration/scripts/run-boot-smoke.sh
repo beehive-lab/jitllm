@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Builds the Spring Boot smoke app against the locally installed Spring AI snapshot and runs it
-# on the GPU through TornadoVM. Install spring-ai-bom, spring-ai-model and the jitllm modules first.
+# Builds the Spring Boot smoke app against the locally installed jitllm Spring AI starter and runs
+# it on the GPU through TornadoVM. Install jitllm and the nested build first, with the same JDK:
+#   ./mvnw -q install -DskipTests && ./mvnw -q -f spring-ai/pom.xml install -DskipTests
 set -euo pipefail
 
 if [[ $# -ne 3 ]]; then
@@ -10,22 +11,20 @@ fi
 
 export JAVA_HOME=$(realpath "$1") TORNADOVM_HOME=$(realpath "$2") MODEL=$(realpath "$3")
 export PATH="$JAVA_HOME/bin:$TORNADOVM_HOME/bin:$PATH"
-command -v mvn >/dev/null || { echo "mvn is required on PATH" >&2; exit 2; }
 
 app=$(mktemp -d)
 trap 'rm -rf "$app"' EXIT
 cp -r "$(dirname "$0")/boot-smoke/." "$app"
 
-profile=()
+repo=$(cd "$(dirname "$0")/../../../.." && pwd)
+# The version the nested build resolves on this JDK (-jdk21 on JDK 21, -jdk22plus on 22+).
+version=$("$repo/mvnw" -q -f "$repo/spring-ai/pom.xml" help:evaluate -Dexpression=project.version -DforceStdout)
 preview=""
 if java -version 2>&1 | grep -q '"21\.'; then
-    # The published spring-ai-jitllm POM carries jitllm's JDK 22+ artifact; swap in the JDK 21 one,
-    # as the Spring AI docs tell JDK 21 users to.
-    profile=(-P jdk21)
     preview="--enable-preview"
 fi
 
-mvn -B -q -f "$app/pom.xml" "${profile[@]}" package dependency:build-classpath -Dmdep.outputFile="$app/cp.txt"
+"$repo/mvnw" -B -q -f "$app/pom.xml" -Djitllm.version="$version" package dependency:build-classpath -Dmdep.outputFile="$app/cp.txt"
 tr ':' '\n' < "$app/cp.txt" | grep '/jitllm-' | xargs -n1 basename
 
 output=$("$TORNADOVM_HOME/bin/tornado" \

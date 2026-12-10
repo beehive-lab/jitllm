@@ -96,7 +96,10 @@ jobs:
         run: |
           # Update <revision> property directly; versions:set would overwrite
           # the CI-friendly ${revision}${jdk.version.suffix} expression.
-          sed -i 's|<revision>.*</revision>|<revision>${{ env.VERSION }}</revision>|' pom.xml
+          # spring-ai/pom.xml (the Spring AI integration's own build) is released in lockstep.
+          sed -i 's|<revision>.*</revision>|<revision>${{ env.VERSION }}</revision>|' pom.xml spring-ai/pom.xml
+          grep -q "<revision>${{ env.VERSION }}</revision>" spring-ai/pom.xml \
+            || { echo "❌ spring-ai/pom.xml revision not updated"; exit 1; }
           echo "✅ Maven version updated to ${{ env.VERSION }}"
 
       - name: Select the TornadoVM release this jitllm release depends on

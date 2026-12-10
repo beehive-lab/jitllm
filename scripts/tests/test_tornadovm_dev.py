@@ -122,14 +122,36 @@ class ReleaseVersionSetter(unittest.TestCase):
         <tornadovm.dev.qualifier>-dev</tornadovm.dev.qualifier>
         </properties></project>"""
 
-    def _apply(self, pom_text, version):
+    def _apply(self, pom_text, version, spring_ai_pom_text=None):
         with tempfile.TemporaryDirectory() as d:
             repo = Path(d)
             (repo / "scripts").mkdir()
             shutil.copy(SETTER, repo / "scripts" / "set-tornadovm-release.sh")
             (repo / "pom.xml").write_text(pom_text)
+            if spring_ai_pom_text is not None:
+                (repo / "spring-ai").mkdir()
+                (repo / "spring-ai" / "pom.xml").write_text(spring_ai_pom_text)
             r = run([str(repo / "scripts" / "set-tornadovm-release.sh"), version])
+            if spring_ai_pom_text is not None:
+                return r, (repo / "pom.xml").read_text(), (repo / "spring-ai" / "pom.xml").read_text()
             return r, (repo / "pom.xml").read_text()
+
+    def test_sets_the_spring_ai_build_to_the_same_release(self):
+        # spring-ai/ is a Maven build of its own, released with jitllm against the same TornadoVM.
+        r, pom, spring_ai_pom = self._apply(
+            self._pom_with("<tornadovm.release.version>6.1.0</tornadovm.release.version>"),
+            "6.2.0",
+            "<project><properties><tornadovm.release.version>6.1.0</tornadovm.release.version>"
+            "</properties></project>")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("<tornadovm.release.version>6.2.0</tornadovm.release.version>", pom)
+        self.assertIn("<tornadovm.release.version>6.2.0</tornadovm.release.version>", spring_ai_pom)
+
+    def test_rejects_a_spring_ai_build_without_the_property(self):
+        r, _, _ = self._apply(
+            self._pom_with("<tornadovm.release.version/>"), "6.2.0", "<project></project>")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("spring-ai/pom.xml has no tornadovm.release.version", r.stderr)
 
     def test_sets_an_empty_release_property(self):
         r, pom = self._apply(self._pom_with("<tornadovm.release.version/>"), "6.2.0")

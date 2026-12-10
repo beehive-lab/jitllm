@@ -203,11 +203,17 @@ Three integrations consume the facade and are validated against it:
   `quarkus-langchain4j-jitllm`, configuration `quarkus.langchain4j.jitllm.*`), with the
   version driven by the root `jitllm.version` property and its `jdk22plus` profile
   override. Before jitllm 1.0.2 the extension was named `gpu-llama3`.
-- **Spring AI** — `spring-ai-jitllm`, with its auto-configuration and starter modules
-  (`spring-ai-autoconfigure-model-jitllm`, `spring-ai-starter-model-jitllm`), proposed to
-  spring-projects/spring-ai; `-jdk22plus` by default, `-jdk21` through a profile.
+- **Spring AI** — `jitllm-spring-ai`, with its auto-configuration and starter modules
+  (`jitllm-spring-ai-autoconfigure`, `jitllm-spring-ai-spring-boot-starter`), in this
+  repository under `spring-ai/`: a Maven build of its own, released with jitllm at the same
+  version and JDK line, and tested on the GPU by CI's Linux and macOS build jobs. Spring AI's
+  reference documentation lists it as a community-maintained integration.
 
-All must import only `api/**` types. The repository skills
+All must import only `api/**` types, plus the two runtime types the facade's own signatures
+expose: `runtime.backend.BackendId` (`ModelOptions.Builder.backend`) and
+`runtime.memory.MemoryPlan` (`LocalModels.preflight`,
+`InsufficientDeviceMemoryException.plan`). The Spring AI integration enforces this with an
+ArchUnit test, `JitLlmApiBoundaryTests`. The repository skills
 `update-langchain4j-integration`, `update-quarkus-langchain4j-integration` and
 `update-spring-ai-integration` carry the
 whole-chain validation each one requires; compilation and focused tests do not complete an
