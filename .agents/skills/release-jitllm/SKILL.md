@@ -103,8 +103,9 @@ Then go to step 5.
 
 **Step by step** (otherwise, and always for a major release): run prepare with
 `dry_run=false`. It opens PR `release/X.Y.Z` titled `Release X.Y.Z`. Review its diff: only
-`pom.xml` (`<revision>`, `tornadovm.release.version`), `CITATION.cff`, `README.md` (snippets and
-Quickstart), `JitllmCli.java` and a new `CHANGELOG.md` section should change.
+`pom.xml` and `spring-ai/pom.xml` (`<revision>`, `tornadovm.release.version`), `CITATION.cff`,
+`README.md` (snippets and Quickstart), `spring-ai/README.md` (coordinates), `JitllmCli.java` and a
+new `CHANGELOG.md` section should change.
 
 The changelog groups PRs by label, so unlabelled PRs all land under "Other Changes", and it has no
 section for breaking changes. The GitHub Release notes are this same section (finalize extracts

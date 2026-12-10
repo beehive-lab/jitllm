@@ -232,6 +232,29 @@ jobs:
           print(f"✅ Updated {count} Quickstart dependencies to jitllm {version} and TornadoVM {tornadovm}")
           PY
 
+      # spring-ai/README.md, the Spring AI integration's documentation, shows its own coordinates (the
+      # starter and jitllm.version) and the tornado-api a CPU-only application adds.
+      - name: Update the Spring AI README versions
+        run: |
+          set -euo pipefail
+          VERSION="${{ env.VERSION }}" TORNADOVM="${{ inputs.tornadovm_release }}" python3 -I - <<'PY'
+          import os, re, sys
+          version, tornadovm = os.environ["VERSION"], os.environ["TORNADOVM"]
+          path = "spring-ai/README.md"
+          text = open(path).read()
+          coordinate = r"(?:[0-9]+\.[0-9]+\.[0-9]+|X\.Y\.Z)"
+          text, jitllm = re.subn(
+              rf"(<jitllm\.version>|io\.github\.beehive-lab:jitllm-spring-ai[a-z-]*:){coordinate}(-jdk22plus)",
+              rf"\g<1>{version}\g<2>", text)
+          text, tornado = re.subn(
+              rf"(<artifactId>tornado-api</artifactId>\s*<version>){coordinate}(-jdk22plus</version>\s*<!-- ){coordinate}(-jdk21)",
+              rf"\g<1>{tornadovm}\g<2>{tornadovm}\g<3>", text)
+          if jitllm == 0 or f"{version}-jdk22plus" not in text:
+              sys.exit(f"❌ found no jitllm coordinate to update in {path}")
+          open(path, "w").write(text)
+          print(f"✅ Updated {path}: {jitllm} jitllm and {tornado} tornado-api coordinates")
+          PY
+
       - name: Update CITATION.cff
         run: |
           if [ -f "CITATION.cff" ]; then

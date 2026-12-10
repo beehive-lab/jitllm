@@ -60,7 +60,8 @@ ls spring-ai/*/src/main/java/org/beehive/jitllm/springai
 ```
 
 - **The version is jitllm's.** `spring-ai/pom.xml` has its own `<revision>`, which
-  `prepare-release.yml` sets together with the root pom's, and `${jdk.version.suffix}` from the
+  `prepare-release.yml` sets together with the root pom's (and the coordinates in
+  `spring-ai/README.md`), and `${jdk.version.suffix}` from the
   same `jdk21` / `jdk22plus` profiles. `scripts/set-tornadovm-release.sh` sets
   `tornadovm.release.version` in both poms. Do not bump them by hand.
 - **Released with jitllm.** In each JDK leg, `deploy-maven-central.yml` installs jitllm and
