@@ -98,6 +98,9 @@ public final class OpenAIServer implements AutoCloseable {
     /** {@code POST /v1/systemone}; null when the serving mode cannot host a decision session. */
     private SystemOneService systemOne;
 
+    /** {@code POST /v1/rerank}; shares {@link #systemOne}'s session, null when that is. */
+    private RerankService rerank;
+
     private boolean closed;
     private final AtomicLong seq = new AtomicLong();
 
@@ -406,6 +409,9 @@ public final class OpenAIServer implements AutoCloseable {
             if (model instanceof org.beehive.jitllm.api.TextGenerationModel generator) {
                 try {
                     server.systemOne = new SystemOneService(generator, served);
+                    server.rerank =
+                            new RerankService(
+                                    server.systemOne.decisions(), server.systemOne, served);
                 } catch (RuntimeException unavailable) {
                     System.err.println(
                             "jitllm serve: /v1/systemone disabled: " + unavailable.getMessage());
@@ -455,6 +461,8 @@ public final class OpenAIServer implements AutoCloseable {
         http.createContext("/v1/chat/completions", ex -> handleCompletion(ex, true));
         http.createContext("/v1/completions", ex -> handleCompletion(ex, false));
         http.createContext("/v1/systemone", this::handleSystemOne);
+        http.createContext("/v1/rerank", this::handleRerank);
+        http.createContext("/rerank", this::handleRerank);
         httpWorkers = Executors.newFixedThreadPool(8);
         http.setExecutor(httpWorkers);
         http.start();
@@ -564,6 +572,7 @@ public final class OpenAIServer implements AutoCloseable {
                 <li><code>GET  /v1/models</code> — list the served model</li>
                 <li><code>POST /v1/chat/completions</code> — chat completions (supports <code>"stream": true</code> SSE)</li>
                 <li><code>POST /v1/completions</code> — text completions (supports <code>"stream": true</code> SSE)</li>
+                <li><code>POST /v1/rerank</code> — relevance of documents to a query</li>
               </ul>
 
               <h3>Quick test</h3>
@@ -963,6 +972,43 @@ public final class OpenAIServer implements AutoCloseable {
             sendError(ex, bad.status, bad.getMessage());
         } catch (RuntimeException failure) {
             sendError(ex, 500, "decision failed: " + failure.getMessage());
+        }
+    }
+
+    /** {@code POST /v1/rerank}: see {@link RerankService}. */
+    private void handleRerank(HttpExchange ex) throws IOException {
+        if (!"POST".equals(ex.getRequestMethod())) {
+            sendError(ex, 405, "Method not allowed — use POST");
+            return;
+        }
+        if (rerank == null) {
+            sendError(
+                    ex,
+                    501,
+                    "/v1/rerank is not available in this serving mode"
+                            + " (it needs the per-request session path, not --continuous-batching)");
+            return;
+        }
+        Map<String, Object> body;
+        try {
+            body =
+                    Json.parseObject(
+                            new String(ex.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
+        } catch (Exception e) {
+            sendError(ex, 400, "Invalid JSON body: " + e.getMessage());
+            return;
+        }
+        String model = Json.str(body, "model", null);
+        if (model != null && !model.isBlank() && !model.equals(servedModel)) {
+            sendError(ex, 400, "This server serves '" + servedModel + "', not '" + model + "'.");
+            return;
+        }
+        try {
+            sendJson(ex, 200, rerank.rerank(body));
+        } catch (SystemOneService.BadRequest bad) {
+            sendError(ex, bad.status, bad.getMessage());
+        } catch (RuntimeException failure) {
+            sendError(ex, 500, "rerank failed: " + failure.getMessage());
         }
     }
 
