@@ -1180,9 +1180,7 @@ public class Qwen35FFNLayers
             state.workspace.prepacker.configureGraphInputs(
                     experts, state.workspace.prepacking, weights);
         }
-        experts.consumeFromUnifiedMemory(feedForward.stagedArrays());
-        experts.transferToDevice(
-                DataTransferMode.FIRST_EXECUTION, feedForward.expertGraphConstants());
+        experts.consumeFromUnifiedMemory(feedForward.stagedArrays(layerIndex));
         feedForward.appendExpertTasks(experts, context, layerIndex, this::tn);
         if (frame() != null) {
             frame().appendBlockOutput(experts, context, layerIndex, true, this::tn);

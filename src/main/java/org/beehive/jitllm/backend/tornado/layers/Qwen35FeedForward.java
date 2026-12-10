@@ -111,13 +111,10 @@ public interface Qwen35FeedForward {
         return List.of();
     }
 
-    /** What the host step writes and the second graph reads in place. */
-    default Object[] stagedArrays() {
-        return new Object[0];
-    }
-
-    /** What the second graph reads and nothing writes, uploaded once. */
-    default Object[] expertGraphConstants() {
+    /**
+     * What the host step writes for layer {@code layerIndex} and its second graph reads in place.
+     */
+    default Object[] stagedArrays(int layerIndex) {
         return new Object[0];
     }
 

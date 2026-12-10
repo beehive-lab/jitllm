@@ -58,6 +58,12 @@ public final class Qwen4ExpExpertStaging {
      */
     private static final long MARGIN = 3L << 29;
 
+    /**
+     * Property that sets the slots each staged layer keeps: {@code
+     * -Djitllm.qwen4exp.expertSlots=32}.
+     */
+    public static final String SLOTS = "jitllm.qwen4exp.expertSlots";
+
     /** Whether each layer's experts are staged; the others stay mapped whole. */
     private final boolean[] staged;
 
@@ -66,15 +72,21 @@ public final class Qwen4ExpExpertStaging {
     private final Qwen35ExpertWeights<TornadoTensor> tensors;
     private final int used;
     private final int count;
+    private final int slots;
 
-    /** The selected experts' gate, up and down weights, slot after slot. */
-    public final ByteArray gate;
+    /** Per staged layer: its experts' gate, up and down weights, slot after slot. */
+    private final ByteArray[] gate;
 
-    public final ByteArray up;
-    public final ByteArray down;
+    private final ByteArray[] up;
+    private final ByteArray[] down;
 
-    /** {@code 0 .. used-1}: the slot each selected expert is in. */
-    public final IntArray slots;
+    /**
+     * Per staged layer: the slot of each of the token's selected experts, which the kernels read.
+     */
+    private final IntArray[] slotOfSelected;
+
+    /** Per staged layer: expert to slot, least recently used first. */
+    private final java.util.LinkedHashMap<Integer, Integer>[] cached;
 
     /**
      * Whether a plan stages its experts: on a device that shares memory with the host, unless
@@ -85,70 +97,163 @@ public final class Qwen4ExpExpertStaging {
                 && UnifiedMemoryWeights.deviceSupports();
     }
 
+    /** The slots each staged layer keeps, at least the experts a token uses. */
+    static int slots(int used) {
+        return Math.max(used, Integer.getInteger(SLOTS, 32));
+    }
+
     public Qwen4ExpExpertStaging(
             Qwen35ExpertWeights<TornadoTensor> tensors, Qwen35Experts experts, boolean[] staged) {
+        this(tensors, experts, staged, slots(experts.used()));
+    }
+
+    /** With {@code slots} slots per staged layer. */
+    @SuppressWarnings("unchecked")
+    public Qwen4ExpExpertStaging(
+            Qwen35ExpertWeights<TornadoTensor> tensors,
+            Qwen35Experts experts,
+            boolean[] staged,
+            int slots) {
         this.tensors = tensors;
         this.used = experts.used();
         this.count = experts.count();
+        this.slots = Math.min(count, Math.max(used, slots));
         this.staged = staged;
-        this.gate = pool(maxStride(tensors.gateExperts()));
-        this.up = pool(maxStride(tensors.upExperts()));
-        this.down = pool(maxStride(tensors.downExperts()));
-        this.slots = new IntArray(used);
-        for (int s = 0; s < used; s++) {
-            slots.set(s, s);
+        int layers = staged.length;
+        this.gate = new ByteArray[layers];
+        this.up = new ByteArray[layers];
+        this.down = new ByteArray[layers];
+        this.slotOfSelected = new IntArray[layers];
+        this.cached = new java.util.LinkedHashMap[layers];
+        for (int l = 0; l < layers; l++) {
+            if (!staged[l]) {
+                continue;
+            }
+            gate[l] = pool(stride(tensors.gateExperts()[l]) * slots);
+            up[l] = pool(stride(tensors.upExperts()[l]) * slots);
+            down[l] = pool(stride(tensors.downExperts()[l]) * slots);
+            // A whole page, as Metal maps memory in place; the kernels read its first used entries.
+            slotOfSelected[l] = IntArray.fromSegmentShallow(Arena.ofAuto().allocate(PAGE, PAGE));
+            cached[l] = new java.util.LinkedHashMap<>(slots, 0.75f, true);
         }
     }
 
-    /** Copies layer {@code layer}'s experts {@code selected[0 .. used-1]} into the slots. */
+    // @formatter:off
+    /**
+     * Points layer {@code layer}'s slot table at the experts {@code selected[0 .. used-1]}, copying
+     * from the file's pages only those no slot holds, each into the least recently used slot the
+     * token does not use.
+     */
+    // @formatter:on
     public void stage(int layer, IntArray selected) {
+        var map = cached[layer];
+        IntArray table = slotOfSelected[layer];
+        int[] missing = new int[used];
+        int misses = 0;
+        java.util.Set<Integer> wanted = new java.util.HashSet<>();
+        for (int s = 0; s < used; s++) {
+            int expert = selected.get(s);
+            if (expert < 0 || expert >= count) {
+                throw new IllegalStateException(
+                        "qwen4exp layer " + layer + " routed slot " + s + " to expert " + expert);
+            }
+            wanted.add(expert);
+            Integer slot = map.get(expert); // a hit becomes the most recently used
+            if (slot != null) {
+                table.set(s, slot);
+            } else {
+                missing[misses++] = s;
+            }
+        }
+        int[] copyExpert = new int[misses];
+        int[] copySlot = new int[misses];
+        int n = 0;
+        for (int m = 0; m < misses; m++) {
+            int s = missing[m];
+            int expert = selected.get(s);
+            Integer slot = map.get(expert); // the same expert twice in one token
+            if (slot == null) {
+                slot = map.size() < slots ? map.size() : evict(map, wanted);
+                map.put(expert, slot);
+                copyExpert[n] = expert;
+                copySlot[n++] = slot;
+            }
+            table.set(s, slot);
+        }
+        int copies = n;
+        if (copies == 0) {
+            return;
+        }
         TornadoTensor g = tensors.gateExperts()[layer];
         TornadoTensor u = tensors.upExperts()[layer];
         TornadoTensor d = tensors.downExperts()[layer];
         Parallel.parallelFor(
                 0,
-                3 * used,
+                3 * copies,
                 i -> {
-                    int slot = i % used;
-                    int expert = selected.get(slot);
-                    if (expert < 0 || expert >= count) {
-                        throw new IllegalStateException(
-                                "qwen4exp layer "
-                                        + layer
-                                        + " routed slot "
-                                        + slot
-                                        + " to expert "
-                                        + expert
-                                        + " of "
-                                        + count);
-                    }
-                    switch (i / used) {
-                        case 0 -> copy(g, gate, expert, slot);
-                        case 1 -> copy(u, up, expert, slot);
-                        default -> copy(d, down, expert, slot);
+                    int c = i % copies;
+                    switch (i / copies) {
+                        case 0 -> copy(g, gate[layer], copyExpert[c], copySlot[c]);
+                        case 1 -> copy(u, up[layer], copyExpert[c], copySlot[c]);
+                        default -> copy(d, down[layer], copyExpert[c], copySlot[c]);
                     }
                 });
     }
 
-    /** The arrays the host writes before each expert graph, which the device reads in place. */
-    public Object[] pools() {
-        return new Object[] {gate, up, down};
+    /** Frees the least recently used slot whose expert the token does not want. */
+    private static int evict(
+            java.util.LinkedHashMap<Integer, Integer> map, java.util.Set<Integer> wanted) {
+        var it = map.entrySet().iterator();
+        while (it.hasNext()) {
+            var e = it.next();
+            if (!wanted.contains(e.getKey())) {
+                it.remove();
+                return e.getValue();
+            }
+        }
+        throw new IllegalStateException("no slot to evict");
+    }
+
+    /**
+     * Layer {@code layer}'s slots and slot table, which the host writes and the device reads in
+     * place.
+     */
+    public Object[] arrays(int layer) {
+        return new Object[] {gate[layer], up[layer], down[layer], slotOfSelected[layer]};
+    }
+
+    public ByteArray gate(int layer) {
+        return gate[layer];
+    }
+
+    public ByteArray up(int layer) {
+        return up[layer];
+    }
+
+    public ByteArray down(int layer) {
+        return down[layer];
+    }
+
+    public IntArray slotTable(int layer) {
+        return slotOfSelected[layer];
     }
 
     private void copy(TornadoTensor source, ByteArray pool, int expert, int slot) {
-        MemorySegment from = source.asByteArray().getSegment();
-        long stride = from.byteSize() / count;
-        MemorySegment.copy(from, expert * stride, pool.getSegment(), slot * stride, stride);
+        long stride = stride(source);
+        MemorySegment.copy(
+                source.asByteArray().getSegment(),
+                expert * stride,
+                pool.getSegment(),
+                slot * stride,
+                stride);
     }
 
-    private long maxStride(TornadoTensor[] perLayer) {
-        long max = 0;
-        for (int l = 0; l < staged.length; l++) {
-            if (staged[l]) {
-                max = Math.max(max, perLayer[l].asByteArray().getSegment().byteSize() / count);
-            }
-        }
-        return max;
+    private long stride(TornadoTensor perExperts) {
+        return perExperts.asByteArray().getSegment().byteSize() / count;
+    }
+
+    private static long bytes(TornadoTensor t) {
+        return t.asByteArray().getSegment().byteSize();
     }
 
     /** Whether layer {@code layer}'s experts are staged. */
@@ -167,7 +272,11 @@ public final class Qwen4ExpExpertStaging {
      */
     // @formatter:on
     public static boolean[] stagedLayers(
-            Qwen35ExpertWeights<TornadoTensor> tensors, int layers, long residentBytes) {
+            Qwen35ExpertWeights<TornadoTensor> tensors,
+            int layers,
+            long residentBytes,
+            int experts,
+            int used) {
         int resident = 0;
         String fixed = System.getProperty(RESIDENT_LAYERS);
         if (fixed != null) {
@@ -179,21 +288,21 @@ public final class Qwen4ExpExpertStaging {
                                     .getMaxGlobalMemory()
                             - MARGIN
                             - residentBytes;
-            while (resident < layers) {
-                long bytes =
-                        tensors.gateExperts()[resident].asByteArray().getSegment().byteSize()
-                                + tensors.upExperts()[resident]
-                                        .asByteArray()
-                                        .getSegment()
-                                        .byteSize()
-                                + tensors.downExperts()[resident]
-                                        .asByteArray()
-                                        .getSegment()
-                                        .byteSize();
-                if (bytes > budget) {
-                    break;
-                }
-                budget -= bytes;
+            // Every layer staged first, then layers made resident from the front while the budget
+            // holds: a resident layer gives up its slots and maps its whole experts.
+            long[] whole = new long[layers];
+            long[] slotted = new long[layers];
+            long spent = 0;
+            for (int l = 0; l < layers; l++) {
+                whole[l] =
+                        bytes(tensors.gateExperts()[l])
+                                + bytes(tensors.upExperts()[l])
+                                + bytes(tensors.downExperts()[l]);
+                slotted[l] = whole[l] / experts * Math.min(experts, slots(used));
+                spent += slotted[l];
+            }
+            while (resident < layers && spent - slotted[resident] + whole[resident] <= budget) {
+                spent += whole[resident] - slotted[resident];
                 resident++;
             }
         }
@@ -207,10 +316,10 @@ public final class Qwen4ExpExpertStaging {
         return staged;
     }
 
-    /** {@code used} slots of {@code stride} bytes, on whole pages as Metal maps them in place. */
-    private ByteArray pool(long stride) {
-        long bytes = TornadoNativeArray.ARRAY_HEADER + stride * used;
-        long rounded = (bytes + PAGE - 1) / PAGE * PAGE;
+    /** {@code bytes} of slots, on whole pages as Metal maps them in place. */
+    private static ByteArray pool(long bytes) {
+        long total = TornadoNativeArray.ARRAY_HEADER + bytes;
+        long rounded = (total + PAGE - 1) / PAGE * PAGE;
         return ByteArray.fromSegmentShallow(Arena.ofAuto().allocate(rounded, PAGE));
     }
 }
