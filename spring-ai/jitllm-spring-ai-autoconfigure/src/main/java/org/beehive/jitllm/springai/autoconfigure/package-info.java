@@ -17,7 +17,7 @@
 /**
  * Auto-configuration for the jitLLM chat model.
  *
- * @since 3.2.0
+ * @since 3.1.1
  */
 @NullMarked
 package org.beehive.jitllm.springai.autoconfigure;
