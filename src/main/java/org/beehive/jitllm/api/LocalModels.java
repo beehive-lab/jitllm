@@ -28,6 +28,7 @@ import org.beehive.jitllm.runtime.backend.Device;
 import org.beehive.jitllm.runtime.backend.DeviceResolver;
 import org.beehive.jitllm.runtime.backend.DeviceResolvers;
 import org.beehive.jitllm.runtime.diagnostics.DiagnosticCode;
+import org.beehive.jitllm.runtime.memory.ContextFit;
 import org.beehive.jitllm.runtime.memory.MemoryPlan;
 import org.beehive.jitllm.runtime.policy.ExecutionPolicy;
 
@@ -211,6 +212,22 @@ public final class LocalModels {
         return MemoryPreflight.resolveDecodedProjections(modelFile, contextLength, options, policy);
     }
 
+    /**
+     * The longest context {@code modelFile} can be loaded with under {@code options} (whose own
+     * context length is ignored), from metadata alone: the model's window, unless one sequence's
+     * key/value array cannot address it or the configured memory budget cannot hold it. Load with
+     * {@code ModelOptions.builder().contextLength(fit.contextLength())} to use it.
+     *
+     * @throws IOException if the file cannot be read or is not a model this build understands
+     */
+    @Experimental
+    public static ContextFit largestFittingContext(Path modelFile, ModelOptions options)
+            throws IOException {
+        Objects.requireNonNull(modelFile, "modelFile");
+        Objects.requireNonNull(options, "options");
+        return MemoryPreflight.largestFittingContext(modelFile, options);
+    }
+
     /** Preflights with the model file's own settings. */
     @Experimental
     public static MemoryPlan preflight(Path modelFile) throws IOException {
@@ -249,10 +266,10 @@ public final class LocalModels {
                     DiagnosticCode.DEVICE_SELECTOR_UNSUPPORTED.message(
                             "backend("
                                     + requested
-                                    + ") was requested, but no accelerator backend is"
-                                    + " available in this build — no device resolver was discovered. Requesting an"
-                                    + " accelerator where none can be provided is rejected rather than silently run"
-                                    + " on the host"));
+                                    + ") was requested, but no accelerator backend is available in"
+                                    + " this build — no device resolver was discovered. Requesting"
+                                    + " an accelerator where none can be provided is rejected"
+                                    + " rather than silently run on the host"));
         }
         Device resolved = resolver.resolve();
         BackendId resolvedBackend = resolved.id().backend();
@@ -266,9 +283,10 @@ public final class LocalModels {
                                     + resolved.id()
                                     + " (\""
                                     + resolved.displayName()
-                                    + "\"). Selecting a different backend requires configuring TornadoVM's own"
-                                    + " priority/device properties before this process starts; a request that"
-                                    + " disagrees with the already-resolved device is rejected rather than silently"
+                                    + "\"). Selecting a different backend requires configuring"
+                                    + " TornadoVM's own priority/device properties before this"
+                                    + " process starts; a request that disagrees with the"
+                                    + " already-resolved device is rejected rather than silently"
                                     + " run on it"));
         }
     }

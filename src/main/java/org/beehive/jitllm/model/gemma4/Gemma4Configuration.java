@@ -124,6 +124,11 @@ public record Gemma4Configuration(
         return max;
     }
 
+    @Override
+    public int keyValueAddressingWidth() {
+        return maxKeyValueDim();
+    }
+
     /** Whether the model carries per-layer input embeddings (E2B does; the 31B does not). */
     public boolean hasPerLayerEmbeddings() {
         return embeddingLengthPerLayer > 0;
@@ -155,7 +160,8 @@ public record Gemma4Configuration(
     @Override
     public int kvDim() {
         throw new UnsupportedOperationException(
-                "Gemma4 has per-layer head dimensions; use headDim(layer) * numberOfKeyValueHeads().");
+                "Gemma4 has per-layer head dimensions; use headDim(layer) *"
+                        + " numberOfKeyValueHeads().");
     }
 
     @Override

@@ -58,6 +58,15 @@ public interface Configuration {
 
     int numberOfHeadsKey();
 
+    /**
+     * The key/value width per layer to size the cache's addressing by: {@link #kvDim()} for a model
+     * whose layers all share one width, and the widest layer for one whose layers differ (Gemma 4),
+     * which errs towards a shorter context rather than an array that overflows.
+     */
+    default int keyValueAddressingWidth() {
+        return kvDim();
+    }
+
     // @formatter:off
     /**
      * How many layers hold key/value entries.
