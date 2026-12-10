@@ -378,7 +378,53 @@ public final class Qwen4ExpModelLoader extends Qwen35MoeModelLoader {
                                     DataTypeMapping.sourceType(table.ggmlType())),
                             tableScale);
         }
-        return new Qwen4ExpTornadoWeights(trunk, hcAttn, hcFfn, hcHead, ple);
+        return new Qwen4ExpTornadoWeights(
+                trunk, hcAttn, hcFfn, hcHead, ple, residentBytes(tensorEntries, layers));
+    }
+
+    // @formatter:off
+    /**
+     * The bytes of the tensors the device reads besides the routed experts: what stays mapped
+     * whatever number of layers keeps its experts resident. Leaves out the PLE table (gathered on
+     * the host), the multi-token-prediction block (never run) and each merged projection whose
+     * halves were split out above.
+     */
+    // @formatter:on
+    private static long residentBytes(Map<String, GGMLTensorEntry> entries, int layers) {
+        long bytes = 0;
+        for (GGMLTensorEntry e : entries.values()) {
+            String name = e.name();
+            if (name.contains("_exps.")
+                    || name.equals("per_layer_token_embd.weight")
+                    || (name.startsWith("blk.") && layerOf(name) >= layers)
+                    || isSplitMerged(name, entries)) {
+                continue;
+            }
+            bytes += e.memorySegment().byteSize();
+        }
+        return bytes;
+    }
+
+    private static int layerOf(String name) {
+        int end = name.indexOf('.', 4);
+        return Integer.parseInt(name.substring(4, end));
+    }
+
+    /** Whether {@code name} is a merged projection whose first half is its own entry. */
+    private static boolean isSplitMerged(String name, Map<String, GGMLTensorEntry> entries) {
+        for (String[] pair :
+                new String[][] {
+                    {"attn_qkv_gate", "attn_qkv"},
+                    {"ssm_beta_alpha", "ssm_beta"},
+                    {"hc_attn_down_inject", "hc_attn_down"},
+                    {"hc_ffn_down_inject", "hc_ffn_down"}
+                }) {
+            if (name.endsWith("." + pair[0] + ".weight")
+                    && entries.containsKey(name.replace(pair[0], pair[1]))) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static Qwen4ExpTornadoWeights.HyperConnection deviceHyperConnection(
