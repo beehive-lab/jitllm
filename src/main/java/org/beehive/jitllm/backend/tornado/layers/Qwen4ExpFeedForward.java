@@ -174,10 +174,10 @@ public final class Qwen4ExpFeedForward implements Qwen35FeedForward {
                 context,
                 layerIndex,
                 tn,
-                staging.gate,
-                staging.up,
-                staging.down,
-                staging.slots);
+                staging.gate(layerIndex),
+                staging.up(layerIndex),
+                staging.down(layerIndex),
+                staging.slotTable(layerIndex));
     }
 
     @Override
@@ -189,13 +189,8 @@ public final class Qwen4ExpFeedForward implements Qwen35FeedForward {
     }
 
     @Override
-    public Object[] stagedArrays() {
-        return staging.pools();
-    }
-
-    @Override
-    public Object[] expertGraphConstants() {
-        return new Object[] {staging.slots};
+    public Object[] stagedArrays(int layerIndex) {
+        return staging.arrays(layerIndex);
     }
 
     /**
