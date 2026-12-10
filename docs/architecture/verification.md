@@ -445,9 +445,10 @@ greedy, experts staged, FP16 cache: all three modes answer the short prompt as t
 CPU reference does, word for word, and the 1941-token recall prompt as CUDA does, word for word
 ("Maria's three cats are named Pip, Odo and Rook, and the train to Leeds leaves at 7:42").
 FP16 cache, prompt / decode tok/s: single-token 17.3 / 13.3, sequential 17.9 / 13.5, batched
-(chunks of 512) 63.8 / 8.3; llama.cpp 0bc838c7 runs
-the file there only with its experts on the CPU (`--n-cpu-moe 41`: pp128 33.4, tg32 13.3 tok/s)
-and fails with its layers all on the GPU (`kIOGPUCommandBufferCallbackErrorOutOfMemory`). No
+(chunks of 512) 63.8 / 8.3. llama.cpp 0bc838c7 with its default `--fit` placement keeps all
+41 layers on the GPU as no-copy mappings of the file (~16.4 GiB) and part of the experts of 7
+layers in system memory: prompt 190, decode 30.4 tok/s on the same prompt. With every layer on
+the GPU and no fit (`llama-bench -ngl 99`) it fails (`kIOGPUCommandBufferCallbackErrorOutOfMemory`). No
 CPU/Metal logits parity was run: the CPU reference and the Metal plan cannot hold the file
 together in 24 GiB. The grouped IQ4_XS SIMD-group GEMM is checked against the host decode in
 `Lfm2BatchKernelAccelTest.mixtureHalfTilesIQ4_XS`.
