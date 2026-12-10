@@ -24,6 +24,7 @@ import java.util.Set;
 import java.util.function.IntConsumer;
 import org.beehive.jitllm.inference.CancellableTokenConsumer;
 import org.beehive.jitllm.inference.sampler.Sampler;
+import org.beehive.jitllm.inference.sampler.SamplingParams;
 import org.beehive.jitllm.model.Model;
 import org.beehive.jitllm.model.format.ChatFormat;
 import org.beehive.jitllm.runtime.diagnostics.DiagnosticCode;
@@ -199,6 +200,34 @@ final class DelegatingSession implements GenerationSession {
                     new GenerationTimings(Duration.ZERO, Duration.ZERO, 0, 0));
         }
 
+        // Checked before the prompt is encoded or any history is consumed, so a refused request
+        // leaves the session as it found it.
+        SamplingParams sampling =
+                new SamplingParams(
+                        request.temperature(),
+                        request.topP(),
+                        request.topK(),
+                        request.minP(),
+                        request.repeatPenalty(),
+                        request.presencePenalty(),
+                        request.frequencyPenalty(),
+                        request.seed() != null ? request.seed() : System.nanoTime());
+        // Device-side argmax returns a token id and never shows the host the scores, so a
+        // processor here would be skipped without a word. Refuse instead. The session's policy is
+        // the one the generation loops and logits layers read, after DeviceSamplingSupport has
+        // sent a family that cannot sample on the device back to the host; the system property
+        // is neither.
+        if (!sampling.isPlain()
+                && executionPolicy.samplingResidency()
+                        == org.beehive.jitllm.runtime.policy.ExecutionPolicy.SamplingResidency
+                                .DEVICE) {
+            throw new IllegalArgumentException(
+                    DiagnosticCode.REQUEST_INVALID.prefix()
+                            + "topK, minP and the penalties need host sampling, but this session"
+                            + " samples on the device (-Djitllm.deviceSample=true or"
+                            + " SamplingResidency.DEVICE)");
+        }
+
         boolean promptForm = request.messages() == null;
         List<Integer> promptTokens =
                 promptForm ? encodePrompt(request) : encodeConversation(request);
@@ -214,12 +243,7 @@ final class DelegatingSession implements GenerationSession {
         // Consumed by this turn's prompt, or superseded by a conversation-form request.
         carriedHistory = List.of();
 
-        Sampler sampler =
-                Sampler.selectSampler(
-                        model.configuration().vocabularySize(),
-                        request.temperature(),
-                        request.topP(),
-                        request.seed() != null ? request.seed() : System.nanoTime());
+        Sampler sampler = Sampler.select(model.configuration().vocabularySize(), sampling);
 
         // Tool-aware stop handling is a consequence of attaching tools, never an independent
         // choice, and the facade never exposes a stop-token set [§6].

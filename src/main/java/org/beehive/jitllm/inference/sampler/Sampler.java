@@ -122,6 +122,21 @@ public interface Sampler {
         return sampler;
     }
 
+    /**
+     * The sampler for {@code params}. With only temperature and top-p set this is exactly {@link
+     * #selectSampler}, so those requests keep the arithmetic and the output they always had; any
+     * other processor switches to a {@link ProcessingSampler}.
+     *
+     * <p>Build one per generation: a sampler with penalties counts the tokens it has returned.
+     */
+    static Sampler select(int vocabularySize, SamplingParams params) {
+        if (params.isPlain()) {
+            return selectSampler(
+                    vocabularySize, params.temperature(), params.topP(), params.seed());
+        }
+        return new ProcessingSampler(vocabularySize, params);
+    }
+
     static Sampler createSampler(Model model, Options options) {
         float temperature =
                 Float.isNaN(options.temperature())

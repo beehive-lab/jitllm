@@ -45,6 +45,11 @@ public final class GenerationRequest {
     private final int maxNewTokens;
     private final float temperature;
     private final float topP;
+    private final int topK;
+    private final float minP;
+    private final float repeatPenalty;
+    private final float presencePenalty;
+    private final float frequencyPenalty;
     private final Long seed;
     private final List<String> stopSequences;
     private final Consumer<String> onToken;
@@ -62,6 +67,11 @@ public final class GenerationRequest {
         this.maxNewTokens = builder.maxNewTokens;
         this.temperature = builder.temperature;
         this.topP = builder.topP;
+        this.topK = builder.topK;
+        this.minP = builder.minP;
+        this.repeatPenalty = builder.repeatPenalty;
+        this.presencePenalty = builder.presencePenalty;
+        this.frequencyPenalty = builder.frequencyPenalty;
         this.seed = builder.seed;
         this.stopSequences = List.copyOf(builder.stopSequences);
         this.onToken = builder.onToken;
@@ -96,6 +106,36 @@ public final class GenerationRequest {
 
     public float topP() {
         return topP;
+    }
+
+    /** The top-k cutoff, or 0 when it is off. */
+    @Experimental
+    public int topK() {
+        return topK;
+    }
+
+    /** The min-p threshold, or 0 when it is off. */
+    @Experimental
+    public float minP() {
+        return minP;
+    }
+
+    /** The repetition penalty, or 1 when it is off. */
+    @Experimental
+    public float repeatPenalty() {
+        return repeatPenalty;
+    }
+
+    /** The presence penalty, or 0 when it is off. */
+    @Experimental
+    public float presencePenalty() {
+        return presencePenalty;
+    }
+
+    /** The frequency penalty, or 0 when it is off. */
+    @Experimental
+    public float frequencyPenalty() {
+        return frequencyPenalty;
     }
 
     /**
@@ -195,6 +235,11 @@ public final class GenerationRequest {
         private int maxNewTokens = 512;
         private float temperature = 0.1f;
         private float topP = 0.95f;
+        private int topK;
+        private float minP;
+        private float repeatPenalty = 1f;
+        private float presencePenalty;
+        private float frequencyPenalty;
         private Long seed;
         private List<String> stopSequences = List.of();
         private Consumer<String> onToken;
@@ -229,6 +274,57 @@ public final class GenerationRequest {
 
         public Builder topP(float topP) {
             this.topP = topP;
+            return this;
+        }
+
+        /**
+         * Samples only among the {@code topK} most likely tokens; 0, the default, is off. Applied
+         * before temperature, so it also bounds what top-p and min-p see.
+         */
+        @Experimental
+        public Builder topK(int topK) {
+            this.topK = topK;
+            return this;
+        }
+
+        /**
+         * Drops every token less than {@code minP} times as likely as the most likely one; 0, the
+         * default, is off. Typical values are 0.05 to 0.1.
+         */
+        @Experimental
+        public Builder minP(float minP) {
+            this.minP = minP;
+            return this;
+        }
+
+        /**
+         * Discourages tokens among the last 64 generated: a positive score is divided by the
+         * penalty and a negative one multiplied. 1, the default, is off; 1.1 is a common choice.
+         * Applies at temperature 0 too, where it can change the greedy pick.
+         */
+        @Experimental
+        public Builder repeatPenalty(float repeatPenalty) {
+            this.repeatPenalty = repeatPenalty;
+            return this;
+        }
+
+        /**
+         * Subtracted once from the score of every token generated so far, as in the OpenAI API;
+         * positive values push towards new tokens. 0, the default, is off.
+         */
+        @Experimental
+        public Builder presencePenalty(float presencePenalty) {
+            this.presencePenalty = presencePenalty;
+            return this;
+        }
+
+        /**
+         * Subtracted from a token's score once per time it was generated so far, as in the OpenAI
+         * API. 0, the default, is off.
+         */
+        @Experimental
+        public Builder frequencyPenalty(float frequencyPenalty) {
+            this.frequencyPenalty = frequencyPenalty;
             return this;
         }
 
@@ -317,6 +413,25 @@ public final class GenerationRequest {
             }
             if (!(topP > 0 && topP <= 1)) {
                 throw new IllegalArgumentException("topP must be in (0, 1]: " + topP);
+            }
+            if (topK < 0) {
+                throw new IllegalArgumentException("topK must be 0 (off) or positive: " + topK);
+            }
+            if (!(minP >= 0 && minP < 1)) {
+                throw new IllegalArgumentException("minP must be in [0, 1): " + minP);
+            }
+            if (!(repeatPenalty > 0 && Float.isFinite(repeatPenalty))) {
+                throw new IllegalArgumentException(
+                        "repeatPenalty must be positive (1 is off): " + repeatPenalty);
+            }
+            // The OpenAI API bounds both to [-2, 2]; wider values only saturate the distribution.
+            if (!(presencePenalty >= -2 && presencePenalty <= 2)) {
+                throw new IllegalArgumentException(
+                        "presencePenalty must be in [-2, 2]: " + presencePenalty);
+            }
+            if (!(frequencyPenalty >= -2 && frequencyPenalty <= 2)) {
+                throw new IllegalArgumentException(
+                        "frequencyPenalty must be in [-2, 2]: " + frequencyPenalty);
             }
             return new GenerationRequest(this);
         }
