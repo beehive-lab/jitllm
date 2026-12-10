@@ -188,3 +188,19 @@ that ran out while loading or building a session's plan, `GPUL-LIFE-001` and `GP
 for lifecycle misuse.
 Device-memory exhaustion surfaces as `InsufficientDeviceMemoryException` rather than a
 backend exception: backend exception types stop at the backend boundary.
+
+## The file's own chat template
+
+`-Djitllm.chatTemplate=gguf` makes conversation-form requests render through the chat template the
+GGUF file carries (`tokenizer.chat_template`), with jitllm's Jinja renderer
+(`model/template/ChatTemplate`), instead of the family's built-in format. Use it for a fine-tune whose
+template differs from the family's stock one. The context is the one `apply_chat_template` builds
+(OpenAI-shaped messages, tool-call arguments as objects, `tools`, `add_generation_prompt`, the file's
+`bos_token`/`eos_token`, `enable_thinking` and `reasoning_effort` when the session sets them); control
+and added tokens written in the prompt (`<|im_start|>`, `<think>`) encode as their single ids.
+`strftime_now` is not defined, so date-stamping templates use their fallback date, as the built-in
+formats do. Tool-call parsing, stop tokens and the prompt form stay with the family.
+
+The renderer covers the Jinja subset chat templates use and refuses anything else with the template
+line; `ChatTemplateConformanceTest` holds it to the Jinja2 renders under
+`src/test/resources/chat-templates` byte for byte.

@@ -45,14 +45,26 @@ final class ConversationEncoder {
     private final ThinkingMode thinkingMode;
     private final ReasoningEffort reasoningEffort;
 
+    /** The file's own template, when the session renders with it; {@code null} otherwise. */
+    private final EmbeddedTemplateEncoder embedded;
+
     ConversationEncoder(Model model, ThinkingMode thinkingMode) {
         this(model, thinkingMode, ReasoningEffort.DEFAULT);
     }
 
     ConversationEncoder(Model model, ThinkingMode thinkingMode, ReasoningEffort reasoningEffort) {
+        this(model, thinkingMode, reasoningEffort, null);
+    }
+
+    ConversationEncoder(
+            Model model,
+            ThinkingMode thinkingMode,
+            ReasoningEffort reasoningEffort,
+            EmbeddedTemplateEncoder embedded) {
         this.model = model;
         this.thinkingMode = thinkingMode;
         this.reasoningEffort = reasoningEffort;
+        this.embedded = embedded;
     }
 
     /**
@@ -85,6 +97,16 @@ final class ConversationEncoder {
      */
     List<Integer> encode(List<ChatMessage> messages, List<ToolSpec> tools) {
         ChatFormat chatFormat = model.chatFormat();
+        if (embedded != null) {
+            if (!tools.isEmpty() && !chatFormat.supportsToolCalling()) {
+                // The template could render the tools, but nothing would read the calls back.
+                throw new UnsupportedOperationException(
+                        DiagnosticCode.TOOLS_UNSUPPORTED.message(
+                                        "tool calling is not supported by ")
+                                + model.getModelType());
+            }
+            return embedded.encode(messages, tools, thinkingMode, reasoningEffort);
+        }
         String toolsJson = tools.isEmpty() ? null : buildToolsJson(tools);
         if (toolsJson != null && !chatFormat.supportsToolCalling()) {
             throw new UnsupportedOperationException(
