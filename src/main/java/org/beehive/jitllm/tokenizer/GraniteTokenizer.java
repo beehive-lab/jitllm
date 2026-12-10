@@ -259,11 +259,7 @@ public class GraniteTokenizer implements Tokenizer {
         }
 
         assert specialTokens.keySet().containsAll(allowedSpecial);
-        String specialPattern =
-                allowedSpecial.stream()
-                        .map(Pattern::quote)
-                        .collect(Collectors.joining("|", "(", ")"));
-        String[] specialChunks = text.split(specialPattern);
+        List<String> specialChunks = Tokenizer.splitOnSpecials(text, allowedSpecial);
 
         List<Integer> ids = new ArrayList<>();
         for (String part : specialChunks) {
