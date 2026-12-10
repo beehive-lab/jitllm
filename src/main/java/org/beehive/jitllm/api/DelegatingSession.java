@@ -91,6 +91,17 @@ final class DelegatingSession implements GenerationSession {
      */
     private List<Integer> carriedHistory = List.of();
 
+    /** Prompt tokens the current request found already in the cache; for the timings. */
+    private int reusedPromptTokens;
+
+    /**
+     * Whether the last turn ended on a stop token. Only then is every retained token in the
+     * key/value cache: a turn cut short by {@code maxNewTokens}, a stop sequence or a cancellation
+     * ends with a sampled token the model has not consumed, and continuing from it resumes one
+     * position off. A conversation request after such a turn starts over.
+     */
+    private boolean lastTurnComplete = true;
+
     /**
      * How this session executes, resolved once at construction.
      *
@@ -328,6 +339,7 @@ final class DelegatingSession implements GenerationSession {
 
         boolean hitStopToken =
                 !responseTokens.isEmpty() && stopTokens.contains(responseTokens.getLast());
+        lastTurnComplete = hitStopToken;
         if (hitStopToken) {
             responseTokens.removeLast();
         }
@@ -380,7 +392,7 @@ final class DelegatingSession implements GenerationSession {
                 promptTokens.size(),
                 responseTokens.size(),
                 reason,
-                timings(promptTokens.size(), responseTokens.size()),
+                timings(promptTokens.size(), responseTokens.size(), reusedPromptTokens),
                 toolCalls);
     }
 
@@ -390,13 +402,14 @@ final class DelegatingSession implements GenerationSession {
      * process-global, so a second session generating concurrently would overwrite these — one more
      * thing the engine tier fixes.
      */
-    private GenerationTimings timings(int promptTokens, int generatedTokens) {
+    private GenerationTimings timings(int promptTokens, int generatedTokens, int reused) {
         MetricsReport report = org.beehive.jitllm.auxiliary.RunMetrics.report();
         return new GenerationTimings(
                 Duration.ofNanos(report.valueOr(MetricKey.PREFILL_TIME, 0L)),
                 Duration.ofNanos(report.valueOr(MetricKey.DECODE_TIME, 0L)),
                 promptTokens,
-                generatedTokens);
+                generatedTokens,
+                reused);
     }
 
     /**
@@ -405,6 +418,8 @@ final class DelegatingSession implements GenerationSession {
      * and not per request.
      */
     private List<Integer> encodePrompt(GenerationRequest request) {
+        // A turn continues the session: everything it already holds is reused.
+        reusedPromptTokens = position;
         ChatFormat chatFormat = model.chatFormat();
         List<Integer> tokens = new ArrayList<>();
         tokens.addAll(carriedHistory);
@@ -523,15 +538,26 @@ final class DelegatingSession implements GenerationSession {
      */
     private List<Integer> encodeConversation(GenerationRequest request) {
         List<Integer> full = encoder.encode(request.messages(), request.tools());
+        reusedPromptTokens = 0;
         if (encodedContext.isEmpty()) {
             // Nothing retained: a fresh session, or one just reset. There is nothing to diverge
             // from and nothing to undo, so the sequence is left exactly as the model set it up.
             return full;
         }
+        if (!lastTurnComplete) {
+            resetForDivergence();
+            return full;
+        }
+        int retained = encodedContext.size();
         List<Integer> suffix = encodedContext.reusableSuffixOf(full);
         if (suffix != null) {
+            reusedPromptTokens = retained;
             return suffix;
         }
+        // Diverged: an edited turn, a different conversation, or history the template renders
+        // differently from what was generated. Rewinding to the shared part would need the seed
+        // token and position offset each generation loop uses, which differ between loops, so
+        // the whole input is fed again.
         resetForDivergence();
         return full;
     }
