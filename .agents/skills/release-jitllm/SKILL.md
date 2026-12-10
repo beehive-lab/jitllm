@@ -1,6 +1,6 @@
 ---
 name: release-jitllm
-description: Cut a jitllm release (patch, minor or major) to Maven Central through the repo's release workflows, then verify the published artifacts and hand off to the framework integrations. Use when asked to "release jitllm X.Y.Z", "do a minor/patch release", bump the published version, retry a failed Maven Central deploy, fix a release's GitHub notes, or check whether a release is on Maven Central yet. See also update-langchain4j-integration, update-spring-ai-integration and update-quarkus-langchain4j-integration for what comes after.
+description: Cut a jitllm release (patch, minor or major) to Maven Central through the repo's release workflows, then verify the published artifacts and hand off to the framework integrations. Use when asked to "release jitllm X.Y.Z", "do a minor/patch release", bump the published version, retry a failed Maven Central deploy, fix a release's GitHub notes, or check whether a release is on Maven Central yet. See also update-langchain4j-integration, update-spring-ai-integration, update-quarkus-langchain4j-integration and update-fornax4j-integration for what comes after.
 ---
 
 # Release jitllm
@@ -183,8 +183,8 @@ gh workflow run deploy-maven-central.yml -R beehive-lab/jitllm -f tag=jitllm-vX.
 
 Once both artifacts resolve, update the framework integrations to the new version with their
 skills (`update-langchain4j-integration`, `update-spring-ai-integration`,
-`update-quarkus-langchain4j-integration`), and update the integrations' tracking issue (#178) with
-the new version.
+`update-quarkus-langchain4j-integration`, `update-fornax4j-integration`), and update the
+integrations' tracking issue (#178) with the new version.
 
 ## Report
 
