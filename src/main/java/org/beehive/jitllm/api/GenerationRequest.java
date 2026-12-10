@@ -333,7 +333,12 @@ public final class GenerationRequest {
             return this;
         }
 
-        /** Generation stops when one of these appears in the output. */
+        /**
+         * Generation stops when one of these appears in the output, and the text ends where it
+         * begins. Checked while generating: decoding stops within a token of the match, and a
+         * streaming consumer never sees the stop sequence, because text that could begin one is
+         * held until it is known not to.
+         */
         public Builder stopSequences(List<String> stopSequences) {
             this.stopSequences = stopSequences == null ? List.of() : List.copyOf(stopSequences);
             return this;
