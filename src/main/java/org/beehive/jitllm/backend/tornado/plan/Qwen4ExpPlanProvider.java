@@ -109,4 +109,10 @@ public final class Qwen4ExpPlanProvider implements TornadoPlanProvider {
     public Optional<String> fp16KeyValueUnsupported(Combination c) {
         return Optional.empty();
     }
+
+    /** The qwen35 attention kernels it runs read and write the FP16 cache on Metal too. */
+    @Override
+    public Optional<String> metalFp16KeyValueUnsupported(Combination c) {
+        return Optional.empty();
+    }
 }
