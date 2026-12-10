@@ -51,7 +51,7 @@
 
     <properties>
         <!-- Kept equal to the root pom's <revision> (prepare-release.yml sets both). -->
-        <revision>3.1.0</revision>
+        <revision>3.1.1</revision>
         <jdk.version.suffix>-jdk22plus</jdk.version.suffix>
         <!-- Kept equal to the root pom's (scripts/set-tornadovm-release.sh sets both). Only the
              tests use it: TornadoVM's array types for the CPU path, without an SDK. -->
