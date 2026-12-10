@@ -64,6 +64,44 @@ public final class LocalModels {
     public static LocalModel load(Path modelFile, ModelOptions options) throws IOException {
         Objects.requireNonNull(modelFile, "modelFile");
         Objects.requireNonNull(options, "options");
+        // The event spans the whole call, the memory preflight's parse included, and is committed
+        // whether the load returns or throws.
+        org.beehive.jitllm.runtime.diagnostics.JitllmEvents.ModelLoad loadEvent =
+                new org.beehive.jitllm.runtime.diagnostics.JitllmEvents.ModelLoad();
+        loadEvent.begin();
+        DelegatingModel loaded = null;
+        Throwable failure = null;
+        try {
+            loaded = loadUnrecorded(modelFile, options);
+            return loaded;
+        } catch (IOException | RuntimeException | Error thrown) {
+            failure = thrown;
+            throw thrown;
+        } finally {
+            loadEvent.end();
+            if (loadEvent.shouldCommit()) {
+                loadEvent.file = modelFile.toString();
+                loadEvent.gpu = useGpu(options);
+                if (loaded != null) {
+                    Model model = loaded.delegate();
+                    loadEvent.architecture = model.getModelType().name();
+                    loadEvent.weights = String.valueOf(model.weights().dataType());
+                    loadEvent.contextLength = model.configuration().contextLength();
+                } else {
+                    loadEvent.failure = String.valueOf(failure);
+                }
+                try {
+                    loadEvent.fileBytes = java.nio.file.Files.size(modelFile);
+                } catch (IOException unknown) {
+                    loadEvent.fileBytes = -1;
+                }
+                loadEvent.commit();
+            }
+        }
+    }
+
+    private static DelegatingModel loadUnrecorded(Path modelFile, ModelOptions options)
+            throws IOException {
 
         // A context length of 0 means "whatever the model says"; the loader reads a negative
         // value as "no override", which is the same intent spelled differently.

@@ -201,9 +201,64 @@ final class DelegatingSession implements GenerationSession {
                 false);
     }
 
+    /** Whether this session has checked its plan for performance cliffs. */
+    private boolean cliffsChecked;
+
+    /**
+     * Reports the performance cliffs this session's plan falls into, the first time it is about to
+     * generate. Only after the early returns: a request that returns without generating must not
+     * build, or fail to build, a plan.
+     */
+    private void checkCliffsOnce() {
+        if (cliffsChecked) {
+            return;
+        }
+        cliffsChecked = true;
+        org.beehive.jitllm.runtime.diagnostics.PerformanceCliffs.report(
+                org.beehive.jitllm.runtime.diagnostics.PerformanceCliffs.detect(
+                        org.beehive.jitllm.runtime.diagnostics.PerformanceCliffs.factsOf(
+                                prepare(), gpu, owner.storageOptions())));
+    }
+
     @Override
     public GenerationResult generate(GenerationRequest request) {
         ensureUsable();
+        org.beehive.jitllm.runtime.diagnostics.JitllmEvents.Generation event =
+                new org.beehive.jitllm.runtime.diagnostics.JitllmEvents.Generation();
+        event.begin();
+        GenerationResult result = null;
+        Throwable failure = null;
+        try {
+            result = generateUnrecorded(request);
+            return result;
+        } catch (RuntimeException | Error thrown) {
+            failure = thrown;
+            throw thrown;
+        } finally {
+            // Committed whether the call returned or threw, so a failed generation still shows
+            // on the timeline, with how long it ran before it failed.
+            event.end();
+            if (event.shouldCommit()) {
+                event.architecture = model.getModelType().name();
+                event.gpu = gpu;
+                if (result != null) {
+                    event.promptTokens = result.promptTokens();
+                    event.generatedTokens = result.generatedTokens();
+                    GenerationTimings t = result.timings();
+                    event.prefillNanos = t.prefill().toNanos();
+                    event.decodeNanos = t.decode().toNanos();
+                    event.decodeTokensPerSecond = t.generatedTokensPerSecond();
+                    event.finishReason = result.finishReason().name();
+                } else {
+                    event.finishReason = org.beehive.jitllm.runtime.diagnostics.JitllmEvents.ERROR;
+                    event.failure = String.valueOf(failure);
+                }
+                event.commit();
+            }
+        }
+    }
+
+    private GenerationResult generateUnrecorded(GenerationRequest request) {
 
         // Cancelled before it started: return without touching the session's state.
         CancellationToken cancellation = request.cancellation();
@@ -255,6 +310,9 @@ final class DelegatingSession implements GenerationSession {
                     FinishReason.CONTEXT_FULL,
                     new GenerationTimings(Duration.ZERO, Duration.ZERO, promptTokens.size(), 0));
         }
+
+        // The first generation is where a plan gets built; that is when its cliffs are reported.
+        checkCliffsOnce();
 
         // Consumed by this turn's prompt, or superseded by a conversation-form request.
         carriedHistory = List.of();
