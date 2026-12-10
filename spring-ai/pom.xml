@@ -55,7 +55,7 @@
         <jdk.version.suffix>-jdk22plus</jdk.version.suffix>
         <!-- Kept equal to the root pom's (scripts/set-tornadovm-release.sh sets both). Only the
              tests use it: TornadoVM's array types for the CPU path, without an SDK. -->
-        <tornadovm.release.version>8.2.0</tornadovm.release.version>
+        <tornadovm.release.version>8.3.0</tornadovm.release.version>
         <tornadovm.version>${tornadovm.release.version}${jdk.version.suffix}</tornadovm.version>
         <spring-ai.version>2.1.0</spring-ai.version>
         <spring-boot.version>4.2.0</spring-boot.version>
