@@ -1,6 +1,6 @@
 ///usr/bin/env jbang "$0" "$@" ; exit $?
 //JAVA 22+
-//DEPS io.github.beehive-lab:jitllm:3.1.0-jdk22plus
+//DEPS io.github.beehive-lab:jitllm:3.1.1-jdk22plus
 //DEPS io.github.beehive-lab:tornado-runtime:8.2.0-jdk22plus
 //DEPS io.github.beehive-lab:tornado-drivers-cuda:8.2.0-jdk22plus
 //DEPS io.github.beehive-lab:tornado-drivers-opencl:8.2.0-jdk22plus

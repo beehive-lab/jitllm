@@ -8,6 +8,22 @@ Releases up to and including 1.0.0 of 2026-07-28 are GPULlama3.java releases (ar
 `llama-tornado` and `llamaTornado` launchers are now `jitllm` and `jitllm4j`, and `-Dllama.*`
 properties are now `-Djitllm.*`.
 
+## [3.1.1] - 2026-12-10
+
+### Other Changes
+
+- Spring AI integration: @since 3.1.1 ([#323](https://github.com/beehive-lab/jitllm/pull/323))
+- Add a release-jitllm skill ([#192](https://github.com/beehive-lab/jitllm/pull/192))
+- Add the Spring AI integration under spring-ai/ ([#321](https://github.com/beehive-lab/jitllm/pull/321))
+- [docs] Update the LangChain4j integration skill from the jitllm 3.1.0 upgrade ([#285](https://github.com/beehive-lab/jitllm/pull/285))
+- Port Qwen4 (qwen4exp) ([#299](https://github.com/beehive-lab/jitllm/pull/299))
+- Build and run jitllm without a TornadoVM SDK: TornadoVM from Maven Central by default ([#297](https://github.com/beehive-lab/jitllm/pull/297))
+- JBang: default to CUDA only where it can run, else OpenCL ([#298](https://github.com/beehive-lab/jitllm/pull/298))
+- Build native images without shared arenas, and give the real reason the CPU path is scalar ([#292](https://github.com/beehive-lab/jitllm/pull/292))
+- Use split-KV lane attention for FP16-cache decode on Metal (Granite, Llama Q8_0/Q4_0, 64-wide heads) ([#291](https://github.com/beehive-lab/jitllm/pull/291))
+- Restore attribution for code derived from Llama3.java ([#286](https://github.com/beehive-lab/jitllm/pull/286))
+- Accept TornadoVM HIP SDKs in the jitllm and jitllm4j launchers ([#284](https://github.com/beehive-lab/jitllm/pull/284))
+
 ## [3.1.0] - 2026-11-25
 
 ### Other Changes
