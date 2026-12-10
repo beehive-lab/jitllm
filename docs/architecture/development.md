@@ -195,7 +195,7 @@ makes a divergence reviewable instead of looking like a bug.
 artifacts. `deploy-maven-central.yml` runs the JDK 21 and JDK 25 legs separately, because
 each JDK produces exactly one of the two.
 
-Three integrations consume the facade and are validated against it:
+Four integrations consume the facade and are validated against it:
 
 - **LangChain4j** — `langchain4j-jitllm`, selecting `-jdk21`/`-jdk22plus` from JDK-specific
   profiles.
@@ -208,14 +208,18 @@ Three integrations consume the facade and are validated against it:
   repository under `spring-ai/`: a Maven build of its own, released with jitllm at the same
   version and JDK line, and tested on the GPU by CI's Linux and macOS build jobs. Spring AI's
   reference documentation lists it as a community-maintained integration.
+- **Fornax4j** — `fornax-jitllm` in `liberation-data/fornax4j`, a second engine next to
+  llama.cpp for its `JitLlmModel`, `fornax chat` and `fornax server --engine jitllm`. A Gradle
+  build pinning `jitllmVersion` to the `-jdk22plus` artifact only; its worker JVM takes
+  TornadoVM from an SDK (`TORNADOVM_HOME`). Fornax4j's CI never loads a jitllm model.
 
 All must import only `api/**` types, plus the two runtime types the facade's own signatures
 expose: `runtime.backend.BackendId` (`ModelOptions.Builder.backend`) and
 `runtime.memory.MemoryPlan` (`LocalModels.preflight`,
 `InsufficientDeviceMemoryException.plan`). The Spring AI integration enforces this with an
 ArchUnit test, `JitLlmApiBoundaryTests`. The repository skills
-`update-langchain4j-integration`, `update-quarkus-langchain4j-integration` and
-`update-spring-ai-integration` carry the
+`update-langchain4j-integration`, `update-quarkus-langchain4j-integration`,
+`update-spring-ai-integration` and `update-fornax4j-integration` carry the
 whole-chain validation each one requires; compilation and focused tests do not complete an
 integration update.
 
