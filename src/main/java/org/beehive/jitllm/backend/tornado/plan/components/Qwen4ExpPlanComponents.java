@@ -79,9 +79,10 @@ public final class Qwen4ExpPlanComponents extends Qwen35MoePlanComponents {
 
     // @formatter:off
     /**
-     * The decode layers after a batched prefill stage every layer. The batch-prefill graphs map all
-     * the experts too, so the resident layers would hold their experts twice: on a 24 GiB M4 Pro,
-     * decode then read the disk at 2.2 GB/s and ran 3.3 tok/s, against 8.3 with every layer staged.
+     * The decode layers after a batched prefill stage every layer, a token's experts at a time. The
+     * batch-prefill graphs map all the experts too, so the resident layers would hold their experts
+     * twice: on a 24 GiB M4 Pro, decode then read the disk at 2.2 GB/s and ran 3.3 tok/s, against
+     * 8.3 with every layer staged.
      */
     // @formatter:on
     @Override
@@ -105,7 +106,11 @@ public final class Qwen4ExpPlanComponents extends Qwen35MoePlanComponents {
                         Qwen4ExpFrame.token(
                                 state.workspace, weights, config(), model.hyperparameters()),
                         Qwen4ExpExpertStaging.applies()
-                                ? new Qwen4ExpExpertStaging(weights.experts(), model.experts(), all)
+                                ? new Qwen4ExpExpertStaging(
+                                        weights.experts(),
+                                        model.experts(),
+                                        all,
+                                        model.experts().used())
                                 : null));
     }
 
@@ -115,7 +120,11 @@ public final class Qwen4ExpPlanComponents extends Qwen35MoePlanComponents {
     private Qwen4ExpExpertStaging staging(int layers) {
         boolean[] staged =
                 Qwen4ExpExpertStaging.stagedLayers(
-                        weights.experts(), layers, weights.residentBytes);
+                        weights.experts(),
+                        layers,
+                        weights.residentBytes,
+                        model.experts().count(),
+                        model.experts().used());
         return staged == null
                 ? null
                 : new Qwen4ExpExpertStaging(weights.experts(), model.experts(), staged);
