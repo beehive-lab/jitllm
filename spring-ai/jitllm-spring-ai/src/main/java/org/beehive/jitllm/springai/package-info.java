@@ -18,7 +18,7 @@
  * Spring AI integration for jitLLM, a GPU-accelerated local LLM inference engine for the JVM built
  * on TornadoVM.
  *
- * @since 3.2.0
+ * @since 3.1.1
  */
 @NullMarked
 package org.beehive.jitllm.springai;

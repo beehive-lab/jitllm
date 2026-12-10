@@ -85,7 +85,7 @@ import reactor.core.scheduler.Schedulers;
  *
  * @author Yuheng Zhou
  * @author Michalis Papadimitriou
- * @since 3.2.0
+ * @since 3.1.1
  */
 public final class JitLlmChatModel implements ChatModel, AutoCloseable {
 

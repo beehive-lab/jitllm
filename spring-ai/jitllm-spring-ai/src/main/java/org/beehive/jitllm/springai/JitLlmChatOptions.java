@@ -34,7 +34,7 @@ import org.springframework.ai.tool.ToolCallback;
  * sampler does not expose them.
  *
  * @author Michalis Papadimitriou
- * @since 3.2.0
+ * @since 3.1.1
  */
 public class JitLlmChatOptions implements ToolCallingChatOptions {
 

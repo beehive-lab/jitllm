@@ -40,7 +40,7 @@ import org.springframework.util.StringUtils;
  * Conversions between Spring AI's message and tool types and jitLLM's public API.
  *
  * @author Michalis Papadimitriou
- * @since 3.2.0
+ * @since 3.1.1
  */
 final class JitLlmConversions {
 

@@ -59,7 +59,7 @@ import org.springframework.util.StringUtils;
  * the host an {@code https} URL names, and not to the host a redirect leads to.
  *
  * @author Michalis Papadimitriou
- * @since 3.2.0
+ * @since 3.1.1
  */
 final class JitLlmModelDownloader {
 

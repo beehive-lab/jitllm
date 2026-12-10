@@ -36,7 +36,7 @@ import org.springframework.context.annotation.Bean;
  *
  * @author Yuheng Zhou
  * @author Michalis Papadimitriou
- * @since 3.2.0
+ * @since 3.1.1
  */
 @AutoConfiguration
 @ConditionalOnClass(JitLlmChatModel.class)
