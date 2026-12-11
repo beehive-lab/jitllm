@@ -72,30 +72,47 @@ final class EncodedPrefix {
     }
 
     /**
-     * What of {@code full} still has to be encoded.
+     * How many leading tokens of {@code full} match what is retained: the longest common prefix.
      *
-     * @param full the complete model input for the request
-     * @return the tokens to feed, or {@code null} if the retained prefix diverges — in which case
-     *     the caller resets and encodes {@code full} from the start. Divergence is not an error and
-     *     not something the caller has to explain; refusing to reuse is the whole of the
-     *     correctness argument
+     * <p>Equal to {@link #size()} exactly when {@code full} extends the retained tokens (or repeats
+     * them). Anything less is where the two diverge, and only a session that can rewind its
+     * key/value cache can keep that much.
      */
-    List<Integer> reusableSuffixOf(List<Integer> full) {
-        if (tokens.isEmpty()) {
-            return null; // nothing retained: not divergence, just no reuse
+    int commonPrefixLength(List<Integer> full) {
+        int limit = Math.min(tokens.size(), full.size());
+        int i = 0;
+        while (i < limit && tokens.get(i).equals(full.get(i))) {
+            i++;
         }
-        if (full.size() < tokens.size()) {
-            // Shorter than what is retained, so it cannot extend it. A caller that dropped a turn
-            // lands here.
-            return null;
+        return i;
+    }
+
+    /**
+     * How many retained tokens a request for {@code full} keeps; the rest of {@code full} is fed.
+     *
+     * <ul>
+     *   <li>An exact extension keeps everything — but only after a complete turn: a turn that ended
+     *       without a stop token (maxNewTokens, a stop sequence, a cancellation) ends with a
+     *       sampled token the model never consumed, so it is not in the key/value cache.
+     *   <li>Otherwise a session that can rewind keeps the longest common prefix, less that
+     *       unconsumed token, and always leaves at least one token of {@code full} to feed.
+     *   <li>One that cannot rewind keeps nothing, and starts over.
+     * </ul>
+     *
+     * @param lastTurnComplete whether the last turn ended on a stop token
+     * @param canRewind whether the session can return its cache to an earlier position
+     * @return the tokens to keep; {@code 0} means start over (or, with nothing retained, start)
+     */
+    int keepFor(List<Integer> full, boolean lastTurnComplete, boolean canRewind) {
+        int retained = tokens.size();
+        int common = commonPrefixLength(full);
+        if (retained > 0 && common == retained && lastTurnComplete) {
+            return retained;
         }
-        for (int i = 0; i < tokens.size(); i++) {
-            if (!tokens.get(i).equals(full.get(i))) {
-                return null;
-            }
+        if (!canRewind) {
+            return 0;
         }
-        // An exact prefix. Note the empty case is legitimate: re-sending the identical conversation
-        // with nothing new appended has nothing left to encode.
-        return new ArrayList<>(full.subList(tokens.size(), full.size()));
+        int keep = lastTurnComplete ? common : Math.min(common, retained - 1);
+        return Math.max(0, Math.min(keep, full.size() - 1));
     }
 }

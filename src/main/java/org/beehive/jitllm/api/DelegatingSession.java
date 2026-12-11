@@ -98,7 +98,7 @@ final class DelegatingSession implements GenerationSession {
      * Whether the last turn ended on a stop token. Only then is every retained token in the
      * key/value cache: a turn cut short by {@code maxNewTokens}, a stop sequence or a cancellation
      * ends with a sampled token the model has not consumed, and continuing from it resumes one
-     * position off. A conversation request after such a turn starts over.
+     * position off. A conversation request after such a turn keeps only the tokens before it.
      */
     private boolean lastTurnComplete = true;
 
@@ -534,7 +534,7 @@ final class DelegatingSession implements GenerationSession {
         if (answer == null) {
             return;
         }
-        if (model.configuration().recurrentStateBytes() == 0) {
+        if (canRewind()) {
             position = responseStart;
             encodedContext.truncate(responseStart);
             carriedHistory = answer;
@@ -594,10 +594,15 @@ final class DelegatingSession implements GenerationSession {
      * request and never added to it. So the encoded input is computed in full, every time, and the
      * only question is how much of it has to be sent again.
      *
-     * <p><b>Reuse requires an exact encoded-token prefix.</b> Any divergence — an edited earlier
-     * turn, an assistant turn the caller rewrote, a tool specification that changed the system
-     * content — resets the sequence and re-encodes from the start. Correctness does not depend on
-     * detecting <i>why</i> it diverged, only on refusing to reuse when it did.
+     * <p><b>Reuse keeps the longest common encoded-token prefix.</b> When the input extends what
+     * the session holds, only the new part is fed. When it diverges — an edited earlier turn, an
+     * assistant turn the template renders differently from how it was generated, a different
+     * question after the same system prompt — the session rewinds to where the two part and feeds
+     * the rest (see {@link #rewindTo}). Correctness does not depend on detecting <i>why</i> it
+     * diverged, only on never keeping a token the input does not repeat.
+     *
+     * <p>A family that carries recurrent state cannot rewind, because that state has already
+     * consumed the tokens past the divergence; it starts over instead.
      */
     private List<Integer> encodeConversation(GenerationRequest request) {
         List<Integer> full = encoder.encode(request.messages(), request.tools());
@@ -607,22 +612,43 @@ final class DelegatingSession implements GenerationSession {
             // from and nothing to undo, so the sequence is left exactly as the model set it up.
             return full;
         }
-        if (!lastTurnComplete) {
+        int keep = encodedContext.keepFor(full, lastTurnComplete, canRewind());
+        if (keep == 0) {
             resetForDivergence();
             return full;
         }
-        int retained = encodedContext.size();
-        List<Integer> suffix = encodedContext.reusableSuffixOf(full);
-        if (suffix != null) {
-            reusedPromptTokens = retained;
-            return suffix;
+        if (keep < encodedContext.size()) {
+            rewindTo(keep);
         }
-        // Diverged: an edited turn, a different conversation, or history the template renders
-        // differently from what was generated. Rewinding to the shared part would need the seed
-        // token and position offset each generation loop uses, which differ between loops, so
-        // the whole input is fed again.
-        resetForDivergence();
-        return full;
+        reusedPromptTokens = keep;
+        return new ArrayList<>(full.subList(keep, full.size()));
+    }
+
+    /** Whether this session can return its key/value cache to an earlier position. */
+    private boolean canRewind() {
+        return model.configuration().recurrentStateBytes() == 0;
+    }
+
+    /**
+     * Rewinds the sequence so that the first {@code keep} retained tokens are its whole history.
+     *
+     * <p>The generation loops differ in how they place the seed token they start from — some feed
+     * it again at the start position, one family ingests the prompt there instead, and the first
+     * turn feeds it only when the prompt does not open with it — so the rewind does not reason
+     * about which key/value slot holds which token. It restores the state an <i>extension</i> would
+     * have started from had the session's history ended after {@code keep} tokens: position {@code
+     * keep} and the seed {@code tokens[keep - 1]}, which is the state a turn leaves behind when its
+     * last token is that one. Extension is what every loop already continues correctly, and
+     * attention is causal, so every slot below the new position holds exactly what that shorter
+     * history would have written, and every slot from it on is written again before it is read (see
+     * {@link #reset()}).
+     */
+    private void rewindTo(int keep) {
+        List<Integer> retained = encodedContext.tokens();
+        position -= retained.size() - keep;
+        encodedContext.truncate(keep);
+        runtime.reseed(retained.get(keep - 1));
+        lastTurnComplete = true;
     }
 
     /**
