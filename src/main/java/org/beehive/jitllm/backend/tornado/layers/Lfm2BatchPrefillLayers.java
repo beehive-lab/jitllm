@@ -222,6 +222,8 @@ public class Lfm2BatchPrefillLayers implements BatchPrefillTransformerLayerTaskG
                 fragmentTiles != null
                                 && state.usesFp16KeyValueCache()
                                 && (headSize == 64 || headSize == 96 || headSize == 128)
+                                // The attention and its output GEMM take the queries dim wide.
+                                && config.numberOfHeads() * headSize == config.dim()
                                 && TensorCoreBatchAttention.applies(true, batchSize, headSize)
                                 && !"false"
                                         .equalsIgnoreCase(
@@ -764,7 +766,7 @@ public class Lfm2BatchPrefillLayers implements BatchPrefillTransformerLayerTaskG
     /**
      * Whether projection {@code w}, {@code n} inputs (the model's width) to {@code d} outputs, runs
      * on matrix fragments ({@link FragmentExpertKernels#groupedQ8} over {@link #fragmentTiles}): a
-     * Q8_0 weight in its GGUF layout and whole 128-output blocks.
+     * Q8_0 weight in its GGUF layout, whole 32-wide input steps and whole 128-output blocks.
      */
     private boolean fragmentDense(TornadoTensor w, int n, int d) {
         return fragmentTiles != null
@@ -772,7 +774,7 @@ public class Lfm2BatchPrefillLayers implements BatchPrefillTransformerLayerTaskG
                 && n == config.dim()
                 && mmaWeight(w)
                 && w.dataType() == DataType.Q8_0
-                && d % 128 == 0;
+                && FragmentExpertKernels.fits(n, d);
     }
 
     /**
@@ -934,7 +936,7 @@ public class Lfm2BatchPrefillLayers implements BatchPrefillTransformerLayerTaskG
     private void denseGemm(
             TaskGraph layer, String name, TornadoTensor w, FloatArray out, int n, int d) {
         var ws = state.workspace;
-        if (fragmentQ8(w.dataType(), d)) {
+        if (fragmentQ8(w.dataType(), n, d)) {
             layer.task(
                     name,
                     FragmentExpertKernels::groupedQ8,
@@ -1204,7 +1206,7 @@ public class Lfm2BatchPrefillLayers implements BatchPrefillTransformerLayerTaskG
             int n,
             int d) {
         var ws = state.workspace;
-        if (fragmentQ8(w.dataType(), d)) {
+        if (fragmentQ8(w.dataType(), n, d)) {
             layer.task(
                     name,
                     FragmentExpertKernels::groupedQ8,
@@ -1438,15 +1440,16 @@ public class Lfm2BatchPrefillLayers implements BatchPrefillTransformerLayerTaskG
     }
 
     /**
-     * Whether a grouped expert GEMM over a {@code type} tensor to {@code d} outputs runs on matrix
-     * fragments: Q8_0 and whole 128-output blocks.
+     * Whether a grouped expert GEMM over a {@code type} tensor, {@code n} inputs to {@code d}
+     * outputs, runs on matrix fragments: Q8_0, whole 32-wide input steps and whole 128-output
+     * blocks.
      */
-    private boolean fragmentQ8(DataType type, int d) {
-        return fragmentExperts && type == DataType.Q8_0 && d % 128 == 0;
+    private boolean fragmentQ8(DataType type, int n, int d) {
+        return fragmentExperts && type == DataType.Q8_0 && FragmentExpertKernels.fits(n, d);
     }
 
-    private WorkerGrid groupedWorker(DataType type, int d, int maxTiles) {
-        if (fragmentQ8(type, d)) {
+    private WorkerGrid groupedWorker(DataType type, int n, int d, int maxTiles) {
+        if (fragmentQ8(type, n, d)) {
             int threads = FragmentExpertKernels.LOCAL;
             return WorkerGridFactory.genericWorker(
                     FragmentExpertKernels.workgroups(maxTiles, d) * threads, threads);
@@ -1563,16 +1566,22 @@ public class Lfm2BatchPrefillLayers implements BatchPrefillTransformerLayerTaskG
             scheduler.addWorkerGrid(prefix + "attn_rms_apply", rmsApply);
             if (config.isAttentionLayer(layer)) {
                 projectionGrid(
-                        scheduler, prefix + "attn_q_proj", weights.wqLayered[layer], config.dim());
+                        scheduler,
+                        prefix + "attn_q_proj",
+                        weights.wqLayered[layer],
+                        config.dim(),
+                        config.dim());
                 projectionGrid(
                         scheduler,
                         prefix + "attn_k_proj",
                         weights.wkLayered[layer],
+                        config.dim(),
                         config.kvDim());
                 projectionGrid(
                         scheduler,
                         prefix + "attn_v_proj",
                         weights.wvLayered[layer],
+                        config.dim(),
                         config.kvDim());
                 for (String store : new String[] {"attn_q_proj", "attn_k_proj", "attn_v_proj"}) {
                     scheduler.addWorkerGrid(prefix + store + "_zero", zero);
@@ -1595,12 +1604,14 @@ public class Lfm2BatchPrefillLayers implements BatchPrefillTransformerLayerTaskG
                         scheduler,
                         prefix + "attn_output_proj",
                         weights.woLayered[layer],
+                        config.dim(),
                         config.dim());
             } else {
                 projectionGrid(
                         scheduler,
                         prefix + "conv_in_proj",
                         weights.convInProj[layer],
+                        config.dim(),
                         config.shortConvProjectionDim());
                 scheduler.addWorkerGrid(prefix + "conv_in_proj_zero", zero);
                 scheduler.addWorkerGrid(prefix + "conv", conv);
@@ -1609,6 +1620,7 @@ public class Lfm2BatchPrefillLayers implements BatchPrefillTransformerLayerTaskG
                         scheduler,
                         prefix + "conv_out_proj",
                         weights.convOutProj[layer],
+                        config.dim(),
                         config.dim());
             }
             if (config.isMoeLayer(layer)) {
@@ -1617,7 +1629,11 @@ public class Lfm2BatchPrefillLayers implements BatchPrefillTransformerLayerTaskG
                 scheduler.addWorkerGrid(prefix + "moe_select", select);
                 scheduler.addWorkerGrid(prefix + "moe_group", group);
                 WorkerGrid gateUp =
-                        groupedWorker(weights.ffnGateExps[layer].dataType(), hidden, maxTiles);
+                        groupedWorker(
+                                weights.ffnGateExps[layer].dataType(),
+                                config.dim(),
+                                hidden,
+                                maxTiles);
                 scheduler.addWorkerGrid(prefix + "moe_gate", gateUp);
                 scheduler.addWorkerGrid(prefix + "moe_up", gateUp);
                 scheduler.addWorkerGrid(prefix + "moe_swiglu", swiglu);
@@ -1630,7 +1646,10 @@ public class Lfm2BatchPrefillLayers implements BatchPrefillTransformerLayerTaskG
                 scheduler.addWorkerGrid(
                         prefix + "moe_down",
                         groupedWorker(
-                                weights.ffnDownExps[layer].dataType(), config.dim(), maxTiles));
+                                weights.ffnDownExps[layer].dataType(),
+                                hidden,
+                                config.dim(),
+                                maxTiles));
                 scheduler.addWorkerGrid(prefix + "moe_combine", combine);
             } else if (denseMma(layer)) {
                 int denseHidden = config.hiddenDim();
@@ -1643,15 +1662,24 @@ public class Lfm2BatchPrefillLayers implements BatchPrefillTransformerLayerTaskG
                 scheduler.addWorkerGrid(
                         prefix + "ffn_gate",
                         groupedWorker(
-                                weights.w1Layered[layer].dataType(), denseHidden, denseTileCount));
+                                weights.w1Layered[layer].dataType(),
+                                config.dim(),
+                                denseHidden,
+                                denseTileCount));
                 scheduler.addWorkerGrid(
                         prefix + "ffn_up",
                         groupedWorker(
-                                weights.w3Layered[layer].dataType(), denseHidden, denseTileCount));
+                                weights.w3Layered[layer].dataType(),
+                                config.dim(),
+                                denseHidden,
+                                denseTileCount));
                 scheduler.addWorkerGrid(
                         prefix + "ffn_down",
                         groupedWorker(
-                                weights.w2Layered[layer].dataType(), config.dim(), denseTileCount));
+                                weights.w2Layered[layer].dataType(),
+                                denseHidden,
+                                config.dim(),
+                                denseTileCount));
                 scheduler.addWorkerGrid(
                         prefix + "ffn_swiglu",
                         WorkerGridFactory.genericWorker(
@@ -1707,9 +1735,13 @@ public class Lfm2BatchPrefillLayers implements BatchPrefillTransformerLayerTaskG
                 groups * Lfm2BatchKernels.HALVES_THREADS, Lfm2BatchKernels.HALVES_THREADS);
     }
 
-    /** The grid of projection {@code task}, none for a cuBLAS GEMM (its decode task has one). */
-    private void projectionGrid(GridScheduler scheduler, String task, TornadoTensor w, int rows) {
-        if (fragmentDense(w, config.dim(), rows)) {
+    /**
+     * The grid of projection {@code task}, {@code n} inputs to {@code rows} outputs, none for a
+     * cuBLAS GEMM (its decode task has one).
+     */
+    private void projectionGrid(
+            GridScheduler scheduler, String task, TornadoTensor w, int n, int rows) {
+        if (fragmentDense(w, n, rows)) {
             int threads = FragmentExpertKernels.LOCAL;
             int tiles = batchSize / Qwen35MoeBatchKernels.TILE_ROWS;
             scheduler.addWorkerGrid(
