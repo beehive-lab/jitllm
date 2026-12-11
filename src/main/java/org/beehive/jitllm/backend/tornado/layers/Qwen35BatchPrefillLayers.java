@@ -1122,6 +1122,13 @@ public class Qwen35BatchPrefillLayers
     }
 
     @Override
+    public void beforeLayerGraph(int graphIndex) {
+        if (feedForward != null) {
+            feedForward.beforeLayerGraph(firstLayer + graphIndex);
+        }
+    }
+
+    @Override
     public String getLastLayerTaskGraphID() {
         return lastLayerTaskGraphID;
     }

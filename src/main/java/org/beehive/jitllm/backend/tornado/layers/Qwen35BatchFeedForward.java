@@ -67,4 +67,7 @@ public interface Qwen35BatchFeedForward {
     default Qwen35LayerFrame frame() {
         return null;
     }
+
+    /** Runs on the host before layer {@code layerIndex}'s graph executes. */
+    default void beforeLayerGraph(int layerIndex) {}
 }

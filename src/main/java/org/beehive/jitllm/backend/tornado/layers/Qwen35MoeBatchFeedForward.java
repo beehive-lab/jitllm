@@ -17,7 +17,9 @@
  */
 package org.beehive.jitllm.backend.tornado.layers;
 
+import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.Map;
 import org.beehive.jitllm.backend.tornado.kernels.GroupedExpertSimdgroupKernels;
 import org.beehive.jitllm.backend.tornado.kernels.Int8GemmKernels;
 import org.beehive.jitllm.backend.tornado.kernels.Lfm2BatchKernels;
@@ -36,6 +38,7 @@ import uk.ac.manchester.tornado.api.KernelContext;
 import uk.ac.manchester.tornado.api.TaskGraph;
 import uk.ac.manchester.tornado.api.WorkerGrid;
 import uk.ac.manchester.tornado.api.WorkerGrid2D;
+import uk.ac.manchester.tornado.api.types.arrays.ByteArray;
 import uk.ac.manchester.tornado.api.types.arrays.FloatArray;
 
 // @formatter:off
@@ -257,8 +260,8 @@ public final class Qwen35MoeBatchFeedForward implements Qwen35BatchFeedForward {
                 ws.wrapQ8ActScales,
                 ws.wrapMoeSortedToken,
                 ws.wrapMoeTiles,
-                tensors.gateExperts()[layerIndex].asByteArray(),
-                tensors.upExperts()[layerIndex].asByteArray(),
+                bytes(tensors.gateExperts()[layerIndex]),
+                bytes(tensors.upExperts()[layerIndex]),
                 ws.wrapMoeHiddenBatch,
                 dim,
                 hidden);
@@ -286,7 +289,7 @@ public final class Qwen35MoeBatchFeedForward implements Qwen35BatchFeedForward {
                 ws.wrapMoeHiddenQ8,
                 ws.wrapMoeHiddenScales,
                 ws.wrapMoeTiles,
-                tensors.downExperts()[layerIndex].asByteArray(),
+                bytes(tensors.downExperts()[layerIndex]),
                 ws.wrapMoeOutBatch,
                 dim,
                 hidden);
@@ -459,7 +462,7 @@ public final class Qwen35MoeBatchFeedForward implements Qwen35BatchFeedForward {
                 context,
                 in,
                 out,
-                w.asByteArray(),
+                bytes(w),
                 ws.wrapMoeTiles,
                 ws.wrapMoeSortedToken,
                 gather,
@@ -654,6 +657,19 @@ public final class Qwen35MoeBatchFeedForward implements Qwen35BatchFeedForward {
     private static IllegalStateException unsupported(TornadoTensor w, String which) {
         return new IllegalStateException(
                 "no grouped tensor-core GEMM for " + which + " experts of type " + w.dataType());
+    }
+
+    /** Routed tensors the kernels read from another array: a copy the host made. */
+    private final Map<TornadoTensor, ByteArray> substitutes = new IdentityHashMap<>();
+
+    /** Makes the kernels read {@code tensor}'s bytes from {@code array}. */
+    public void substitute(TornadoTensor tensor, ByteArray array) {
+        substitutes.put(tensor, array);
+    }
+
+    private ByteArray bytes(TornadoTensor tensor) {
+        ByteArray substitute = substitutes.get(tensor);
+        return substitute != null ? substitute : tensor.asByteArray();
     }
 
     /** Layer {@code layerIndex}'s expert tensors, in place of the dense gate, up and down. */
