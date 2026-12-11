@@ -367,8 +367,7 @@ public final class Qwen4ExpFeedForward implements Qwen35FeedForward {
                                 TransformerComputeKernelsQ4_K::expertDownResidualQ4_KWarpPerSlot;
                         case Q5_K ->
                                 TransformerComputeKernelsQ5_K::expertDownResidualQ5_KWarpPerSlot;
-                        default ->
-                                TransformerComputeKernelsQ6_K::expertDownResidualQ6_KWarpPerSlot;
+                        default -> TransformerComputeKernelsQ6_K::expertDownResidualQ6_KWarpPerSlot;
                     },
                     c,
                     hb,

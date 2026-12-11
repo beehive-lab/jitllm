@@ -21,13 +21,13 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.function.UnaryOperator;
 import org.beehive.jitllm.backend.tornado.kernels.Qwen4ExpKernels;
-import org.beehive.jitllm.runtime.tensor.DataType;
 import org.beehive.jitllm.backend.tornado.tensor.TornadoTensor;
 import org.beehive.jitllm.backend.tornado.workspace.TornadoWorkspace;
 import org.beehive.jitllm.inference.weights.tornado.Qwen4ExpTornadoWeights;
 import org.beehive.jitllm.inference.weights.tornado.Qwen4ExpTornadoWeights.HyperConnection;
 import org.beehive.jitllm.model.qwen35.Qwen35Configuration;
 import org.beehive.jitllm.model.qwen4exp.Qwen4ExpHyperparameters;
+import org.beehive.jitllm.runtime.tensor.DataType;
 import uk.ac.manchester.tornado.api.GridScheduler;
 import uk.ac.manchester.tornado.api.KernelContext;
 import uk.ac.manchester.tornado.api.TaskGraph;
@@ -337,9 +337,9 @@ public final class Qwen4ExpFrame implements Qwen35LayerFrame {
     }
 
     /**
-     * Whether a single-token frame computes the down and inject projections in one dispatch
-     * ({@code Qwen4ExpKernels.matVecQ8_0Pair}): both read the normed residual, and the inject's
-     * {@code hc} rows alone leave the device nearly empty. Q8_0 rows longer than a warp's.
+     * Whether a single-token frame computes the down and inject projections in one dispatch ({@code
+     * Qwen4ExpKernels.matVecQ8_0Pair}): both read the normed residual, and the inject's {@code hc}
+     * rows alone leave the device nearly empty. Q8_0 rows longer than a warp's.
      */
     private boolean pairedDownInject(HyperConnection w) {
         return !batch
