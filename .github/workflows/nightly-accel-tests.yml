@@ -1,0 +1,115 @@
+name: Nightly accelerator tests
+
+# The Class B gates (*AccelTest: golden parity, kernels, quality) need a GPU and model files, so
+# the pull-request build excludes them (pom.xml surefire excludes). Here they all run, every night,
+# against TornadoVM develop's head, on CUDA, with the model files of the runner's store.
+#
+# A gate whose GPU, model or native library is missing skips rather than fails, so a green run
+# alone proves nothing about the gates that did not run. scripts/check_accel_skips.py compares
+# the skipped tests with .github/accel-tests-allowed-skips.txt and fails the job on any other.
+# The job uploads the observed list, from which the allow-list is seeded and kept up to date.
+
+on:
+  schedule:
+    - cron: '0 1 * * *'   # 01:00 UTC, when the runner is idle
+  workflow_dispatch:
+    inputs:
+      tornadovm_ref:
+        description: 'Exact TornadoVM commit (40 hex); empty for develop head'
+        required: false
+        default: ''
+
+concurrency:
+  group: nightly-accel-tests
+  cancel-in-progress: false
+
+env:
+  JAVA_VERSION: 21.0.2-open
+  MODELS_DIR: /opt/models
+  ALLOWED_SKIPS: .github/accel-tests-allowed-skips.txt
+
+jobs:
+  accel-tests:
+    if: github.repository == 'beehive-lab/jitllm'
+    runs-on: [self-hosted, Linux]
+    timeout-minutes: 360
+
+    steps:
+      - name: Checkout jitllm
+        uses: actions/checkout@v4
+        with:
+          clean: false
+
+      - name: Set up Java
+        uses: ./.github/actions/setup-java
+        with:
+          java_version: ${{ env.JAVA_VERSION }}
+
+      - name: Resolve TornadoVM
+        id: tornadovm
+        run: |
+          set -euo pipefail
+          REQUESTED="${{ github.event.inputs.tornadovm_ref }}"
+          if [ -n "$REQUESTED" ]; then
+            [[ "$REQUESTED" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::tornadovm_ref must be 40 hex"; exit 1; }
+            echo "sha=$REQUESTED" >> "$GITHUB_OUTPUT"
+          else
+            echo "sha=$(scripts/tornadovm-dev.sh resolve-develop)" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Setup TornadoVM
+        uses: ./.github/actions/setup-tornadovm
+        with:
+          ref: ${{ steps.tornadovm.outputs.sha }}
+          backend: cuda
+          jdk: '21'
+
+      - name: Wait for the GPU
+        run: |
+          for i in $(seq 1 90); do
+            USED=$(nvidia-smi --query-gpu=memory.used,memory.total --format=csv,noheader,nounits \
+              | awk -F', ' 'NR==1 { printf "%d", 100 * $1 / $2 }')
+            [ "$USED" -lt 10 ] && exit 0
+            echo "GPU memory ${USED}% in use; waiting"; sleep 10
+          done
+          echo "::error::the GPU stayed busy"; exit 1
+
+      - name: Run the accelerator tests
+        env:
+          # GoldenFixture.modelsRoot(): the runner's store holds the fixtures by file name
+          JITLLM_TEST_MODELS: ${{ env.MODELS_DIR }}
+        run: |
+          set -o pipefail
+          # Every test class, even after a failure, so one regression does not hide the rest.
+          ./mvnw -B clean test -Paccel-tests -Dsurefire.failIfNoSpecifiedTests=false \
+            -Dmaven.test.failure.ignore=true 2>&1 | tee "$RUNNER_TEMP/accel-tests.log"
+
+      - name: Judge failures and skips
+        if: always()
+        run: |
+          set -uo pipefail
+          STATUS=0
+          python3 scripts/check_accel_skips.py target/surefire-reports "$ALLOWED_SKIPS" \
+            --write-observed "$RUNNER_TEMP/accel-tests-observed-skips.txt" || STATUS=$?
+          FAILED=$(grep -l -E '<(failure|error)[ >]' target/surefire-reports/TEST-*.xml 2>/dev/null || true)
+          if [ -n "$FAILED" ]; then
+            echo "::error::accelerator tests failed:"
+            echo "$FAILED" | sed 's#.*/TEST-##; s#\.xml$##'
+            STATUS=1
+          fi
+          {
+            echo "### Accelerator tests (TornadoVM \`${{ steps.tornadovm.outputs.sha }}\`)"
+            grep -E '^Tests run:.*Fail' "$RUNNER_TEMP/accel-tests.log" | tail -1 || true
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit $STATUS
+
+      - name: Upload reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: accel-tests-${{ github.run_id }}
+          path: |
+            target/surefire-reports
+            ${{ runner.temp }}/accel-tests.log
+            ${{ runner.temp }}/accel-tests-observed-skips.txt
+          if-no-files-found: warn
