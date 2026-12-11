@@ -10,6 +10,7 @@ compiler and runtime.
 | --- | --- |
 | [`architecture.md`](architecture.md) | layers, dependency direction, principal abstractions, provider discovery |
 | [`execution.md`](execution.md) | loading, sessions, programs, backend lowering, program caching, execution modes, sampling |
+| [`structured-outputs.md`](structured-outputs.md) | JSON-schema, regex and choice constrained decoding: grammar IR, byte-level matcher, vocabulary trie, masks |
 | [`api.md`](api.md) | the stable facade, options, conversations, tools, streaming, lifecycle |
 | [`memory-and-concurrency.md`](memory-and-concurrency.md) | ownership, close semantics, KV storage, shared workspaces, what serializes |
 | [`models-and-backends.md`](models-and-backends.md) | adding a family, dtypes and materialization, per-backend capability and limitations |

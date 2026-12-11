@@ -451,4 +451,17 @@ public class Qwen3Tokenizer implements Tokenizer {
         }
         return new String(rawBytes, 0, indexRawByte, StandardCharsets.UTF_8);
     }
+
+    @Override
+    public int vocabularySize() {
+        return vocabulary.size();
+    }
+
+    @Override
+    public byte[] tokenBytes(int tokenIndex) {
+        if (isSpecialToken(tokenIndex)) {
+            return null;
+        }
+        return TokenPieces.byteLevel(vocabulary.get(tokenIndex), BYTE_DECODER);
+    }
 }

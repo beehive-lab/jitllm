@@ -13,6 +13,7 @@ properties are now `-Djitllm.*`.
 ### Other Changes
 
 - [feat][sampler] LogitsProcessor SPI and full per-request SamplingParams
+- [feat][sampler] Structured outputs: pure-Java JSON-schema, regex and choice grammars
 
 ## [3.1.1] - 2026-12-10
 

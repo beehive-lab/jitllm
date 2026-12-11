@@ -264,6 +264,9 @@ per-request logits processors. A row they mask completely is refused, never samp
 batched engine carries a request's `SamplingParams` on its `ScheduledRequest` but picks tokens
 by device argmax, so it refuses any parameters that are not plain greedy.
 
+Structured output (JSON schema, `json_object`, regex, choice) is a `LogitsProcessor`, which
+`StructuredOutput` builds. See [`structured-outputs.md`](structured-outputs.md).
+
 Greedy decoding compares argmax; temperature and top-p sampling do not, which is why the
 numerical gates check top-k membership rather than only the emitted token. See
 [`verification.md`](verification.md).
