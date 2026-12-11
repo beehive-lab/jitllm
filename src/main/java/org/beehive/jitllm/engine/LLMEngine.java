@@ -187,6 +187,9 @@ public final class LLMEngine implements AutoCloseable {
                     metrics.record(MetricKey.REQUESTS_REJECTED, 1);
                 }
             }
+            if (request.isTerminal()) {
+                forget(request);
+            }
         }
         if (request.isTerminal()) {
             handle.signalTerminal();
@@ -198,6 +201,9 @@ public final class LLMEngine implements AutoCloseable {
     public void cancel(RequestHandle handle) {
         synchronized (this) {
             scheduler.cancel(handle.request());
+            if (handle.request().isTerminal()) {
+                forget(handle.request());
+            }
         }
         if (handle.isTerminal()) {
             handle.signalTerminal();
@@ -315,6 +321,7 @@ public final class LLMEngine implements AutoCloseable {
                             executor.isStopToken(token) || count >= request.maxNewTokens();
                     if (finished) {
                         scheduler.complete(request);
+                        forget(request);
                         terminal.add(handle);
                     }
                     if (handle.callback() != null) {
@@ -347,6 +354,7 @@ public final class LLMEngine implements AutoCloseable {
                 if (!handle.request().isTerminal()) {
                     scheduler.fail(handle.request(), e);
                 }
+                forget(handle.request());
             }
             handle.signalTerminal();
         }
@@ -374,12 +382,32 @@ public final class LLMEngine implements AutoCloseable {
                     toSignal.add(handles.get(running));
                 }
             }
+            handles.clear();
+            generated.clear();
+            submittedAtNanos.clear();
         }
         for (RequestHandle handle : toSignal) {
             if (handle != null) {
                 handle.signalTerminal();
             }
         }
+    }
+
+    /**
+     * Drops the engine's per-request bookkeeping once a request is terminal. The caller keeps its
+     * {@link RequestHandle}, which is where the tokens, state and failure live after the end; these
+     * maps only serve a request while it is queued or running, and without this every request left
+     * an entry behind for the life of the engine. Caller holds {@code this}.
+     */
+    private void forget(ScheduledRequest request) {
+        handles.remove(request);
+        generated.remove(request);
+        submittedAtNanos.remove(request);
+    }
+
+    /** Test seam: how many requests the engine still keeps per-request state for. */
+    synchronized int trackedRequestCount() {
+        return Math.max(handles.size(), Math.max(generated.size(), submittedAtNanos.size()));
     }
 
     /** The KV runtime this engine leases from. Exposed for capacity reporting, not for mutation. */

@@ -8,6 +8,15 @@ Releases up to and including 1.0.0 of 2026-07-28 are GPULlama3.java releases (ar
 `llama-tornado` and `llamaTornado` launchers are now `jitllm` and `jitllm4j`, and `-Dllama.*`
 properties are now `-Djitllm.*`.
 
+## [Unreleased]
+
+### Engine
+
+- `LLMEngine` now drops its per-request bookkeeping (handle, generated-token count, submission
+  time) when a request completes, is cancelled, fails or is rejected. Before, every request left
+  an entry behind for the life of the engine, an unbounded leak under
+  `jitllm serve --continuous-batching`.
+
 ## [3.1.1] - 2026-12-10
 
 ### Other Changes
