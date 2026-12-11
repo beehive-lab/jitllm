@@ -5,8 +5,10 @@
 ![Java 21](https://img.shields.io/badge/java-21-blue?logo=openjdk)
 ![Java 25](https://img.shields.io/badge/java-25-yellow?logo=openjdk)
 [![LangChain4j](https://img.shields.io/badge/LangChain4j-1.7.1+-purple?&logo=link&logoColor=white)](https://docs.langchain4j.dev/integrations/language-models/jitllm)
+[![Spring AI](https://img.shields.io/badge/Spring%20AI-2.1.0+-6DB33F?logo=spring&logoColor=white)](spring-ai/README.md)
 ![NVIDIA](https://img.shields.io/badge/CUDA-supported-76B900?logo=nvidia)
 ![OpenCL](https://img.shields.io/badge/OpenCL-supported-blue?logo=khronos)
+![AMD](https://img.shields.io/badge/HIP-AMD%20ROCm-ED1C24?logo=amd)
 ![Apple](https://img.shields.io/badge/Metal-Apple%20Silicon-black?logo=apple)
 [![Ask DeepWiki](https://img.shields.io/badge/Ask-DeepWiki-blue)](https://deepwiki.com/beehive-lab/jitllm)
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
@@ -22,9 +24,9 @@
 
 ### Think vLLM — but pure Java, and it runs on **any** GPU.
 
-**jitLLM** is a JVM-native LLM inference and serving engine. You write and ship plain Java; [**TornadoVM**](https://github.com/beehive-lab/TornadoVM) JIT-compiles the hot transformer kernels to **CUDA, OpenCL, or Apple Metal** at runtime — no JNI glue, no second toolchain, no native rebuild per GPU.
+**jitLLM** is a JVM-native LLM inference and serving engine. You write and ship plain Java; [**TornadoVM**](https://github.com/beehive-lab/TornadoVM) JIT-compiles the hot transformer kernels to **CUDA, OpenCL, HIP, or Apple Metal** at runtime — no JNI glue, no second toolchain, no native rebuild per GPU.
 
-One `.jar` runs the same model on **NVIDIA, Intel, AMD, and Apple Silicon**, from a laptop to an RTX 5090.
+One `.jar` runs the same model on **NVIDIA, Intel, AMD, and Apple Silicon**.
 
 Serve it behind an **OpenAI-compatible API**, embed it in **LangChain4j**, **Quarkus** or **Spring AI**, or run it from the CLI in one line.
 
@@ -39,7 +41,7 @@ Serve it behind an **OpenAI-compatible API**, embed it in **LangChain4j**, **Qua
 
 - 🚀 **High performance.** Prompt processing on par with llama.cpp, from 1B models on a laptop GPU to 70B models split across several: tensor-core and SIMD-group kernels, CUDA graphs, and weights kept in their quantized form on the device.
 - 🟦 **Pure Java, all the way down.** Transformer kernels are written in Java and accelerated by TornadoVM — no CUDA C, no hand-written JNI. Debug and build with the toolchain you already have.
-- 🌍 **Write once, run on any GPU.** NVIDIA (CUDA), Intel & AMD (OpenCL), Apple Silicon (Metal). Backend is auto-detected (Metal on macOS, CUDA where NVIDIA's driver and CUDA toolkit are installed, otherwise OpenCL) — switch with a flag, not a rebuild.
+- 🌍 **Write once, run on any GPU.** NVIDIA (CUDA), AMD (HIP, with a TornadoVM SDK built with it), Intel & AMD (OpenCL), Apple Silicon (Metal). Backend is auto-detected (Metal on macOS, CUDA where NVIDIA's driver and CUDA toolkit are installed, otherwise OpenCL) — switch with a flag, not a rebuild.
 - 🔌 **Drop-in for the Java AI stack.** Official [LangChain4j](https://docs.langchain4j.dev/integrations/language-models/jitllm) model provider and [Quarkus LangChain4j](https://docs.quarkiverse.io/quarkus-langchain4j/dev/jitllm-chat-model.html) inference engine, and a [Spring AI](spring-ai/README.md) chat model with a Spring Boot starter.
 - ⚡ **Built to serve.** OpenAI-compatible HTTP server (`jitllm serve`) with streaming, batched prefill on tensor cores (CUDA) and SIMD-group matrices (Metal), CUDA graphs, and models split across several GPUs.
 - 🧩 **Vendor libraries where they pay off.** cuBLAS and cuDNN on NVIDIA and MLX on Apple silicon run as TornadoVM library tasks inside the same execution plan, and NCCL moves data between GPUs; without them jitllm uses its own kernels.
@@ -61,7 +63,7 @@ jbang jitllm@beehive-lab -m model.gguf -p "Explain GPU acceleration in one sente
 jbang app install jitllm@beehive-lab && jitllm -m model.gguf -p "Hello!"   # as a command
 ```
 
-It runs on CUDA, or Metal on Apple silicon; `--opencl` (or `--cuda`, `--metal`) picks another backend.
+It runs on CUDA, or Metal on Apple silicon; `--opencl` (or `--cuda`, `--metal`) picks another backend. HIP needs a TornadoVM SDK (see [Source build](#3-source-build)).
 
 ### 2. Maven Central only
 
