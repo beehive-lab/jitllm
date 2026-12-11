@@ -20,8 +20,10 @@ package org.beehive.jitllm.backend.tornado.plan;
 import java.util.Optional;
 import java.util.Set;
 import org.beehive.jitllm.backend.tornado.Fp16KeyValueSupport.Combination;
+import org.beehive.jitllm.backend.tornado.TensorCoreSupport;
 import org.beehive.jitllm.backend.tornado.plan.components.Qwen4ExpPlanComponents;
 import org.beehive.jitllm.backend.tornado.plan.components.SingleTokenForwardPlanComponents;
+import org.beehive.jitllm.backend.tornado.scheduling.BatchPrefillGemmPolicy;
 import org.beehive.jitllm.inference.state.Qwen4ExpState;
 import org.beehive.jitllm.inference.state.State;
 import org.beehive.jitllm.model.Model;
@@ -96,11 +98,22 @@ public final class Qwen4ExpPlanProvider implements TornadoPlanProvider {
 
     @Override
     public Optional<String> batchPrefillUnsupported(Combination c) {
+        if (!TensorCoreSupport.isInt8MmaCapable() && !BatchPrefillGemmPolicy.simdgroup()) {
+            return Optional.of(
+                    "qwen4exp's batched feed-forward runs on int8 tensor-core GEMMs or Metal's"
+                            + " SIMD-group matrices, neither of which this device has");
+        }
         return Qwen35PlanProvider.batchPrefillOn(c);
     }
 
     @Override
     public Optional<String> fp16KeyValueUnsupported(Combination c) {
+        return Optional.empty();
+    }
+
+    /** The qwen35 attention kernels it runs read and write the FP16 cache on Metal too. */
+    @Override
+    public Optional<String> metalFp16KeyValueUnsupported(Combination c) {
         return Optional.empty();
     }
 }

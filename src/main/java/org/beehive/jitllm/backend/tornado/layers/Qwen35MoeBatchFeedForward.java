@@ -17,9 +17,15 @@
  */
 package org.beehive.jitllm.backend.tornado.layers;
 
+import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.Map;
+import org.beehive.jitllm.backend.tornado.kernels.GroupedExpertSimdgroupKernels;
 import org.beehive.jitllm.backend.tornado.kernels.Int8GemmKernels;
+import org.beehive.jitllm.backend.tornado.kernels.Lfm2BatchKernels;
 import org.beehive.jitllm.backend.tornado.kernels.Qwen35MoeBatchKernels;
+import org.beehive.jitllm.backend.tornado.kernels.TransformerBatchPrefillSimdgroupKernels;
+import org.beehive.jitllm.backend.tornado.scheduling.BatchPrefillGemmPolicy;
 import org.beehive.jitllm.backend.tornado.scheduling.WorkerGridFactory;
 import org.beehive.jitllm.backend.tornado.tensor.TornadoTensor;
 import org.beehive.jitllm.backend.tornado.workspace.TornadoWorkspace;
@@ -32,6 +38,8 @@ import uk.ac.manchester.tornado.api.KernelContext;
 import uk.ac.manchester.tornado.api.TaskGraph;
 import uk.ac.manchester.tornado.api.WorkerGrid;
 import uk.ac.manchester.tornado.api.WorkerGrid2D;
+import uk.ac.manchester.tornado.api.types.arrays.ByteArray;
+import uk.ac.manchester.tornado.api.types.arrays.FloatArray;
 
 // @formatter:off
 /**
@@ -74,6 +82,13 @@ public final class Qwen35MoeBatchFeedForward implements Qwen35BatchFeedForward {
      * Qwen4 35B-A3B's 256 experts at a 512-row chunk are only 32 tiles.
      */
     private final int routerSplits;
+
+    /**
+     * Whether the experts run on Metal's SIMD-group matrices over the FP32 chunk ({@link
+     * GroupedExpertSimdgroupKernels}), as {@code lfm2moe}'s do, and the shared expert on the dense
+     * SIMD-group GEMMs, rather than on int8 tensor cores.
+     */
+    private final boolean simdgroup = BatchPrefillGemmPolicy.simdgroup();
 
     /**
      * @param experts the experts' shape
@@ -207,6 +222,10 @@ public final class Qwen35MoeBatchFeedForward implements Qwen35BatchFeedForward {
      */
     public void appendExperts(
             TaskGraph layer, KernelContext context, int layerIndex, boolean sharedHere) {
+        if (simdgroup) {
+            appendSimdgroupExperts(layer, context, layerIndex);
+            return;
+        }
         var ws = workspace;
         int hidden = experts.hiddenDim();
         int shared = experts.sharedHiddenDim();
@@ -241,8 +260,8 @@ public final class Qwen35MoeBatchFeedForward implements Qwen35BatchFeedForward {
                 ws.wrapQ8ActScales,
                 ws.wrapMoeSortedToken,
                 ws.wrapMoeTiles,
-                tensors.gateExperts()[layerIndex].asByteArray(),
-                tensors.upExperts()[layerIndex].asByteArray(),
+                bytes(tensors.gateExperts()[layerIndex]),
+                bytes(tensors.upExperts()[layerIndex]),
                 ws.wrapMoeHiddenBatch,
                 dim,
                 hidden);
@@ -270,7 +289,7 @@ public final class Qwen35MoeBatchFeedForward implements Qwen35BatchFeedForward {
                 ws.wrapMoeHiddenQ8,
                 ws.wrapMoeHiddenScales,
                 ws.wrapMoeTiles,
-                tensors.downExperts()[layerIndex].asByteArray(),
+                bytes(tensors.downExperts()[layerIndex]),
                 ws.wrapMoeOutBatch,
                 dim,
                 hidden);
@@ -291,6 +310,218 @@ public final class Qwen35MoeBatchFeedForward implements Qwen35BatchFeedForward {
                 ws.batchStartPosHolder,
                 dim,
                 experts.used());
+    }
+
+    // @formatter:off
+    /**
+     * {@link #appendExperts} on Metal: the grouped SIMD-group GEMMs over the FP32 chunk, gate and
+     * up apart, then the shared expert as three dense SIMD-group GEMMs, then the same combine.
+     */
+    // @formatter:on
+    private void appendSimdgroupExperts(TaskGraph layer, KernelContext context, int layerIndex) {
+        var ws = workspace;
+        int hidden = experts.hiddenDim();
+        int shared = experts.sharedHiddenDim();
+        layer.task(
+                "moe_group",
+                Qwen35MoeBatchKernels::groupByExpert,
+                context,
+                ws.wrapMoeIdsBatch,
+                ws.batchStartPosHolder,
+                ws.wrapMoeSortedToken,
+                ws.wrapMoePosition,
+                ws.wrapMoeTiles,
+                experts.count(),
+                experts.used(),
+                batchSize);
+        requireSameType(
+                tensors.gateExperts()[layerIndex], tensors.upExperts()[layerIndex], "routed");
+        grouped(
+                layer,
+                context,
+                "moe_gate",
+                tensors.gateExperts()[layerIndex],
+                ws.wrapNormedBatch,
+                ws.wrapMoeHiddenBatch,
+                1,
+                dim,
+                hidden);
+        grouped(
+                layer,
+                context,
+                "moe_up",
+                tensors.upExperts()[layerIndex],
+                ws.wrapNormedBatch,
+                ws.wrapMoeOutBatch,
+                1,
+                dim,
+                hidden);
+        layer.task(
+                "moe_swiglu",
+                Lfm2BatchKernels::siluMultiplyAssignments,
+                context,
+                ws.batchStartPosHolder,
+                ws.wrapMoeHiddenBatch,
+                ws.wrapMoeOutBatch,
+                hidden,
+                experts.used());
+        grouped(
+                layer,
+                context,
+                "moe_down",
+                tensors.downExperts()[layerIndex],
+                ws.wrapMoeHiddenBatch,
+                ws.wrapMoeOutBatch,
+                0,
+                hidden,
+                dim);
+        QuantizedBatchProjections dense = denseProjections(context);
+        dense.projection(
+                layer,
+                "moe_shared_gate",
+                ws.wrapNormedBatch,
+                ws.wrapMoeSharedGateUp,
+                tensors.sharedGate()[layerIndex],
+                dim,
+                shared,
+                false);
+        dense.projection(
+                layer,
+                "moe_shared_up",
+                ws.wrapNormedBatch,
+                ws.wrapMoeSharedHidden,
+                tensors.sharedUp()[layerIndex],
+                dim,
+                shared,
+                false);
+        layer.task(
+                "moe_shared_swiglu",
+                Lfm2BatchKernels::siluMultiplyAssignments,
+                context,
+                ws.batchStartPosHolder,
+                ws.wrapMoeSharedGateUp,
+                ws.wrapMoeSharedHidden,
+                shared,
+                1);
+        dense.projection(
+                layer,
+                "moe_shared_down",
+                ws.wrapMoeSharedGateUp,
+                ws.wrapMoeSharedOut,
+                tensors.sharedDown()[layerIndex],
+                shared,
+                dim,
+                false);
+        layer.task(
+                "moe_combine",
+                Qwen35MoeBatchKernels::combine,
+                context,
+                ws.wrapMoeOutBatch,
+                ws.wrapMoePosition,
+                ws.wrapMoeWeightsBatch,
+                ws.wrapMoeSharedOut,
+                ws.wrapMoeSharedGateBatch,
+                ws.wrapXBatch,
+                ws.batchStartPosHolder,
+                dim,
+                experts.used());
+    }
+
+    /** One grouped expert GEMM over the tiles {@code moe_group} wrote, on SIMD-group matrices. */
+    private void grouped(
+            TaskGraph layer,
+            KernelContext context,
+            String name,
+            TornadoTensor w,
+            FloatArray in,
+            FloatArray out,
+            int gather,
+            int n,
+            int d) {
+        var ws = workspace;
+        boolean half = groupedHalfTiles(w.dataType(), d);
+        layer.task(
+                name,
+                switch (w.dataType()) {
+                    case IQ4_XS -> GroupedExpertSimdgroupKernels::groupedExpertGemmIQ4_XSHalfTiles;
+                    case Q4_K ->
+                            half
+                                    ? GroupedExpertSimdgroupKernels::groupedExpertGemmQ4_KHalfTiles
+                                    : GroupedExpertSimdgroupKernels::groupedExpertGemmQ4_K;
+                    case Q5_K ->
+                            half
+                                    ? GroupedExpertSimdgroupKernels::groupedExpertGemmQ5_KHalfTiles
+                                    : GroupedExpertSimdgroupKernels::groupedExpertGemmQ5_K;
+                    case Q6_K ->
+                            half
+                                    ? GroupedExpertSimdgroupKernels::groupedExpertGemmQ6_KHalfTiles
+                                    : GroupedExpertSimdgroupKernels::groupedExpertGemmQ6_K;
+                    case Q8_0 -> GroupedExpertSimdgroupKernels::groupedExpertGemmQ8_0;
+                    default -> throw unsupported(w, name);
+                },
+                context,
+                in,
+                out,
+                bytes(w),
+                ws.wrapMoeTiles,
+                ws.wrapMoeSortedToken,
+                gather,
+                n,
+                d);
+    }
+
+    /**
+     * Whether a grouped GEMM to {@code d} outputs stages FP16 weight tiles: always for IQ4_XS,
+     * which has no other form, and by the dense GEMMs' rule otherwise.
+     */
+    private boolean groupedHalfTiles(DataType type, int d) {
+        int maxTiles = Qwen35MoeBatchKernels.maxTiles(batchSize * experts.used(), experts.count());
+        return type == DataType.IQ4_XS
+                || (type != DataType.Q8_0
+                        && TransformerBatchPrefillSimdgroupKernels.halfTiles(
+                                (d + 63) / 64, maxTiles * 64));
+    }
+
+    private QuantizedBatchProjections denseProjections(KernelContext context) {
+        return new QuantizedBatchProjections(context, workspace, batchSize, true, false, 128);
+    }
+
+    /** Grids of {@link #appendSimdgroupExperts} in layer {@code layerIndex}. */
+    private void addSimdgroupExpertGrids(GridScheduler scheduler, String prefix, int layerIndex) {
+        int assignments = batchSize * experts.used();
+        int hidden = experts.hiddenDim();
+        int shared = experts.sharedHiddenDim();
+        int maxTiles = Qwen35MoeBatchKernels.maxTiles(assignments, experts.count());
+        scheduler.addWorkerGrid(
+                prefix + "moe_group",
+                WorkerGridFactory.genericWorker(
+                        Qwen35MoeBatchKernels.GROUP_THREADS, Qwen35MoeBatchKernels.GROUP_THREADS));
+        WorkerGrid gateUp =
+                groupedWorker(tensors.gateExperts()[layerIndex].dataType(), hidden, maxTiles);
+        scheduler.addWorkerGrid(prefix + "moe_gate", gateUp);
+        scheduler.addWorkerGrid(prefix + "moe_up", gateUp);
+        scheduler.addWorkerGrid(
+                prefix + "moe_swiglu", WorkerGridFactory.genericWorker(assignments * hidden, 256));
+        scheduler.addWorkerGrid(
+                prefix + "moe_down",
+                groupedWorker(tensors.downExperts()[layerIndex].dataType(), dim, maxTiles));
+        QuantizedBatchProjections dense = denseProjections(new KernelContext());
+        scheduler.addWorkerGrid(
+                prefix + "moe_shared_gate", dense.worker(tensors.sharedGate()[layerIndex], shared));
+        scheduler.addWorkerGrid(
+                prefix + "moe_shared_up", dense.worker(tensors.sharedUp()[layerIndex], shared));
+        scheduler.addWorkerGrid(
+                prefix + "moe_shared_swiglu",
+                WorkerGridFactory.genericWorker(batchSize * shared, 256));
+        scheduler.addWorkerGrid(
+                prefix + "moe_shared_down", dense.worker(tensors.sharedDown()[layerIndex], dim));
+        scheduler.addWorkerGrid(
+                prefix + "moe_combine", WorkerGridFactory.genericWorker(batchSize * dim, 256));
+    }
+
+    private WorkerGrid groupedWorker(DataType type, int d, int maxTiles) {
+        int threads = TransformerBatchPrefillSimdgroupKernels.threads(groupedHalfTiles(type, d));
+        return WorkerGridFactory.genericWorker(((d + 63) / 64) * maxTiles * threads, threads);
     }
 
     /**
@@ -428,6 +659,19 @@ public final class Qwen35MoeBatchFeedForward implements Qwen35BatchFeedForward {
                 "no grouped tensor-core GEMM for " + which + " experts of type " + w.dataType());
     }
 
+    /** Routed tensors the kernels read from another array: a copy the host made. */
+    private final Map<TornadoTensor, ByteArray> substitutes = new IdentityHashMap<>();
+
+    /** Makes the kernels read {@code tensor}'s bytes from {@code array}. */
+    public void substitute(TornadoTensor tensor, ByteArray array) {
+        substitutes.put(tensor, array);
+    }
+
+    private ByteArray bytes(TornadoTensor tensor) {
+        ByteArray substitute = substitutes.get(tensor);
+        return substitute != null ? substitute : tensor.asByteArray();
+    }
+
     /** Layer {@code layerIndex}'s expert tensors, in place of the dense gate, up and down. */
     @Override
     public List<Object> layerWeights(int layerIndex) {
@@ -470,9 +714,28 @@ public final class Qwen35MoeBatchFeedForward implements Qwen35BatchFeedForward {
     /** Grids of one layer's feed-forward tasks, whose qualified names start with {@code prefix}. */
     @Override
     public void addWorkerGrids(GridScheduler scheduler, String prefix) {
+        if (simdgroup) {
+            throw new IllegalStateException("the SIMD-group experts' grids depend on the layer");
+        }
         addRouterAndTopKGrids(scheduler, prefix);
         addSharedGateInputGrid(scheduler, prefix);
         addExpertGrids(scheduler, prefix);
+    }
+
+    @Override
+    public void addWorkerGrids(GridScheduler scheduler, String prefix, int layerIndex) {
+        if (!simdgroup) {
+            addWorkerGrids(scheduler, prefix);
+            return;
+        }
+        addRouterAndTopKGrids(scheduler, prefix);
+        addSharedGateInputGrid(scheduler, prefix);
+        addSimdgroupExpertGrids(scheduler, prefix, layerIndex);
+    }
+
+    @Override
+    public boolean readsInt8Activation() {
+        return !simdgroup;
     }
 
     /** Grids of {@link #appendRouter} and {@link #appendTopK}. */

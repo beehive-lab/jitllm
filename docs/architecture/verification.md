@@ -440,6 +440,19 @@ unsupported, with its own diagnostic. The rest of its acceptance — teacher-for
 logit parity, reset and multi-turn behaviour, memory-preflight accuracy — is **unrun**, and
 Devstral is not claimed as verified. It blocks nothing.
 
+**Qwen4 (`qwen4exp`) on Metal.** Qwen4-35B-A3B IQ4_XS on an Apple M4 Pro (24 GiB), FP32 cache,
+greedy, experts staged, FP16 cache: all three modes answer the short prompt as the
+CPU reference does, word for word, and the 1941-token recall prompt as CUDA does, word for word
+("Maria's three cats are named Pip, Odo and Rook, and the train to Leeds leaves at 7:42").
+FP16 cache, prompt / decode tok/s: single-token 17.3 / 13.3, sequential 17.9 / 13.5, batched
+(chunks of 512) 63.8 / 8.3. llama.cpp 0bc838c7 with its default `--fit` placement keeps all
+41 layers on the GPU as no-copy mappings of the file (~16.4 GiB) and part of the experts of 7
+layers in system memory: prompt 190, decode 30.4 tok/s on the same prompt. With every layer on
+the GPU and no fit (`llama-bench -ngl 99`) it fails (`kIOGPUCommandBufferCallbackErrorOutOfMemory`). No
+CPU/Metal logits parity was run: the CPU reference and the Metal plan cannot hold the file
+together in 24 GiB. The grouped IQ4_XS SIMD-group GEMM is checked against the host decode in
+`Lfm2BatchKernelAccelTest.mixtureHalfTilesIQ4_XS`.
+
 **LFM2 MoE (`lfm2moe`).** LFM2-8B-A1B and LFM2.5-24B-A2B run on Metal and CUDA in all three
 modes and on OpenCL in the two single-token ones, with the FP16 key/value cache, their weights read
 in place on Metal; the batched prefill groups each chunk's

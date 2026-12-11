@@ -58,6 +58,7 @@ public class PrefillDecodeForwardPlan extends ForwardPlan {
         // adjacent layers in one graph. Example: LFM2's 40 layers in 5 graphs.
         TransformerLayerTaskGraphs layers = components.prefillDecodeTransformerLayers();
         List<ImmutableTaskGraph> layerGraphs = layers.getFFNLayerImmutableTaskGraphs();
+        layers(layers);
         int N = layerGraphs.size();
         List<ImmutableTaskGraph> inference = new ArrayList<>(N + 2);
         GridScheduler scheduler = new GridScheduler();

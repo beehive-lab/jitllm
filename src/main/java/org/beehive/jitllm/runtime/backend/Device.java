@@ -86,6 +86,19 @@ public interface Device {
     }
 
     /**
+     * Whether this device's native arrays can be built over a file mapped read-only and shared, and
+     * read there in place.
+     *
+     * <p>Example: on an Apple M4 Pro, Qwen4-35B-A3B's 19 GiB of weights mapped copy-on-write are
+     * copied into anonymous memory when Metal maps them in place, and page to swap; mapped
+     * read-only they stay the file's pages. False by default, and wherever a device copies weights
+     * into its own memory.
+     */
+    default boolean readsReadOnlyMappings() {
+        return false;
+    }
+
+    /**
      * How many compute units (streaming multiprocessors) the device runs blocks on, or 0 when
      * unknown. A GEMM sized in waves of blocks asks this to decide how far to split its reduction.
      */

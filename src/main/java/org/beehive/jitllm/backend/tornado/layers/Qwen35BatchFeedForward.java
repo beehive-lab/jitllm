@@ -47,6 +47,19 @@ public interface Qwen35BatchFeedForward {
     /** Grids of one layer's feed-forward tasks, whose qualified names start with {@code prefix}. */
     void addWorkerGrids(GridScheduler scheduler, String prefix);
 
+    /** {@link #addWorkerGrids(GridScheduler, String)} for layer {@code layerIndex}'s tensors. */
+    default void addWorkerGrids(GridScheduler scheduler, String prefix, int layerIndex) {
+        addWorkerGrids(scheduler, prefix);
+    }
+
+    /**
+     * Whether its tasks read the chunk's int8 quantization, which only a device with int8 tensor
+     * cores writes. On Metal {@code qwen4exp}'s experts read the FP32 chunk.
+     */
+    default boolean readsInt8Activation() {
+        return true;
+    }
+
     /**
      * What the family puts around each block in place of the {@code qwen35} norms and residual
      * adds, or {@code null} for those.
@@ -54,4 +67,7 @@ public interface Qwen35BatchFeedForward {
     default Qwen35LayerFrame frame() {
         return null;
     }
+
+    /** Runs on the host before layer {@code layerIndex}'s graph executes. */
+    default void beforeLayerGraph(int layerIndex) {}
 }

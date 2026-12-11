@@ -55,4 +55,69 @@ public interface Qwen35FeedForward {
     default Qwen35LayerFrame frame() {
         return null;
     }
+
+    /**
+     * Whether its tasks read the 32-block quantization of {@code wrapXb}, which only a device with
+     * packed integer dot products writes. {@code qwen35moe}'s experts do; {@code qwen4exp}'s read
+     * {@code wrapXb} itself.
+     */
+    default boolean readsQuantizedActivation() {
+        return true;
+    }
+
+    // ── staged experts: a layer split after routing ───────────────────────────
+
+    /**
+     * Whether each layer runs as two graphs with a host step between: the first ends with the
+     * routing, the host copies the chosen experts' weights where the second reads them ({@link
+     * Qwen4ExpExpertStaging}). The other methods below are asked only when it does.
+     */
+    default boolean stagesExperts() {
+        return false;
+    }
+
+    /** Whether layer {@code layerIndex} is one of the staged layers ({@link #stagesExperts()}). */
+    default boolean stagesExperts(int layerIndex) {
+        return stagesExperts();
+    }
+
+    /** {@link #addWorkerGrids(GridScheduler, String)} for layer {@code layerIndex}. */
+    default void addWorkerGrids(GridScheduler scheduler, String prefix, int layerIndex) {
+        addWorkerGrids(scheduler, prefix);
+    }
+
+    /** The routing tasks, which end the layer's first graph. */
+    default void appendRoutingTasks(
+            TaskGraph layer, KernelContext context, int layerIndex, UnaryOperator<String> tn) {
+        throw new UnsupportedOperationException(getClass().getSimpleName() + " stages no experts");
+    }
+
+    /** What the first graph copies to the host for the host step. */
+    default Object[] routingResult() {
+        return new Object[0];
+    }
+
+    /** The host step between layer {@code layerIndex}'s two graphs. */
+    default void stageExperts(int layerIndex) {}
+
+    /** The expert tasks, which open the layer's second graph. */
+    default void appendExpertTasks(
+            TaskGraph layer, KernelContext context, int layerIndex, UnaryOperator<String> tn) {
+        throw new UnsupportedOperationException(getClass().getSimpleName() + " stages no experts");
+    }
+
+    /** Layer {@code layerIndex}'s weights the second graph reads. */
+    default List<Object> expertGraphWeights(int layerIndex) {
+        return List.of();
+    }
+
+    /**
+     * What the host step writes for layer {@code layerIndex} and its second graph reads in place.
+     */
+    default Object[] stagedArrays(int layerIndex) {
+        return new Object[0];
+    }
+
+    /** Grids of the second graph's tasks, whose qualified names start with {@code prefix}. */
+    default void addExpertWorkerGrids(GridScheduler scheduler, String prefix) {}
 }

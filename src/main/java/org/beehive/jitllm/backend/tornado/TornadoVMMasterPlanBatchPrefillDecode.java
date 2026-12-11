@@ -327,6 +327,7 @@ public class TornadoVMMasterPlanBatchPrefillDecode implements BatchPrefillDecode
         // graph, and the layout is what knows how many that leaves. Identical to a loop over
         // layers whenever it builds one graph each.
         for (int g = 0; g < taskGraphLayout.batchLayerGraphs(); g++) {
+            batchPrefillDecodeForwardPlan.getBatchPrefillLayers().beforeLayerGraph(g);
             var batchLayer = boundGraph(taskGraphLayout.batchLayerIdx(g));
             if (CUDA_GRAPHS) {
                 batchLayer.withCUDAGraph();
@@ -356,6 +357,7 @@ public class TornadoVMMasterPlanBatchPrefillDecode implements BatchPrefillDecode
         metrics.report(batchAct.execute());
 
         for (int g = 0; g < taskGraphLayout.fallbackLayerGraphs(); g++) {
+            batchPrefillDecodeForwardPlan.getBatchPrefillLayers().beforeLayerGraph(g);
             var layer = boundGraph(taskGraphLayout.fallbackLayerIdx(g));
             if (CUDA_GRAPHS) {
                 layer.withCUDAGraph();
@@ -405,6 +407,7 @@ public class TornadoVMMasterPlanBatchPrefillDecode implements BatchPrefillDecode
         metrics.report(batchAct.execute());
 
         for (int g = 0; g < taskGraphLayout.narrowLayerGraphs(); g++) {
+            batchPrefillDecodeForwardPlan.getBatchPrefillLayers().beforeLayerGraph(g);
             var layer = boundGraph(taskGraphLayout.narrowLayerIdx(g));
             if (CUDA_GRAPHS) {
                 layer.withCUDAGraph();
@@ -442,6 +445,7 @@ public class TornadoVMMasterPlanBatchPrefillDecode implements BatchPrefillDecode
                 decodeLayer.withCUDAGraph();
             }
             metrics.report(decodeLayer.execute());
+            batchPrefillDecodeForwardPlan.afterLayerGraph(g);
         }
 
         state.workspace.tempLogits.clear();

@@ -57,6 +57,9 @@ public interface BatchPrefillTransformerLayerTaskGraphs {
         return List.of();
     }
 
+    /** Runs on the host before layer graph {@code graphIndex} of any family executes. */
+    default void beforeLayerGraph(int graphIndex) {}
+
     /** Registers the fallback family's worker grids; a no-op when there is no fallback family. */
     default void updateFallbackGridScheduler(GridScheduler scheduler) {}
 

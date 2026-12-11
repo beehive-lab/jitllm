@@ -337,6 +337,18 @@ assuming the CUDA result carries over.
 
 Recorded external limitations, each with its named cause:
 
+- **Qwen4 (`qwen4exp`) on Metal** — all three modes, FP16 cache. Batched prefill runs its
+  experts on the grouped SIMD-group GEMMs, as `lfm2moe` does, and its shared expert on the dense
+  ones; it is not the default there: each chunk reads every expert, so on a 24 GiB Mac a short
+  prompt is faster one token at a time (`--batch-prefill-size 512` selects it). Its
+  weights are mapped read-only and read in place, which needs a TornadoVM that wraps a read-only
+  segment without writing its array header (not yet released; an older one maps them
+  copy-on-write, and Metal copies them). Its routed experts are staged: each layer runs as a
+  routing graph and an expert graph, and between them the host copies the 8 chosen experts from
+  the file's pages into slots the expert graph reads in place (`Qwen4ExpExpertStaging`;
+  `-Djitllm.qwen4exp.stageExperts=false` binds them whole). Bound whole, the 19 GiB of weights do
+  not stay resident on a 24 GiB Mac and are read from disk every token (0.15 tok/s on an M4 Pro);
+  staged, it decodes 11-14 tok/s.
 - **Gemma 4 Q4_0 batched prefill on Metal** — refused by `BatchPrefillSupport`: the Metal
   SIMD-group projections decode Q8_0 blocks for this family, and the Q4_0 file also carries
   Q4_1 tensors. The tensor-core kernels (`gemmMMAQKV` and siblings) remain CUDA-only:

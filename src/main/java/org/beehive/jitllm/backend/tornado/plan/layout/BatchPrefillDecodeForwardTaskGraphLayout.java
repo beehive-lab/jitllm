@@ -102,10 +102,11 @@ public record BatchPrefillDecodeForwardTaskGraphLayout(
                             + ", got "
                             + narrowLayerGraphs);
         }
-        if (decodeLayerGraphs < 1 || decodeLayerGraphs > N) {
+        // Two per layer at most: a layer whose experts are staged is a routing and an expert graph.
+        if (decodeLayerGraphs < 1 || decodeLayerGraphs > 2 * N) {
             throw new IllegalArgumentException(
                     "decode layer graphs must be between 1 and "
-                            + N
+                            + 2 * N
                             + ", got "
                             + decodeLayerGraphs);
         }

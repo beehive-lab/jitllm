@@ -17,6 +17,7 @@
  */
 package org.beehive.jitllm.backend.tornado.plan;
 
+import java.lang.foreign.Arena;
 import java.util.ArrayList;
 import java.util.IdentityHashMap;
 import java.util.List;
@@ -33,6 +34,7 @@ import uk.ac.manchester.tornado.api.TaskGraph;
 import uk.ac.manchester.tornado.api.common.TornadoDevice;
 import uk.ac.manchester.tornado.api.enums.DataTransferMode;
 import uk.ac.manchester.tornado.api.runtime.TornadoRuntimeProvider;
+import uk.ac.manchester.tornado.api.types.arrays.ByteArray;
 import uk.ac.manchester.tornado.api.types.arrays.TornadoNativeArray;
 
 /**
@@ -86,6 +88,24 @@ public final class UnifiedMemoryWeights {
         return weights != null
                 && family.nativeLibraryWeights(BackendId.METAL).contains(weights)
                 && MlxPrefill.resolve(policy, weights, config).isPresent();
+    }
+
+    /**
+     * Whether weights can be mapped read-only and shared, and read in place: on a device that
+     * shares memory with the host, unless declined, with a TornadoVM that wraps a read-only segment
+     * without writing its array header.
+     */
+    public static boolean readsReadOnlyMappings() {
+        if ("false".equals(System.getProperty(PROPERTY)) || !deviceSupports()) {
+            return false;
+        }
+        try {
+            ByteArray.fromSegmentShallow(
+                    Arena.ofAuto().allocate(TornadoNativeArray.ARRAY_HEADER + 8).asReadOnly());
+            return true;
+        } catch (UnsupportedOperationException e) {
+            return false;
+        }
     }
 
     /** Whether the device plans run on shares memory with the host, as TornadoVM sees it. */

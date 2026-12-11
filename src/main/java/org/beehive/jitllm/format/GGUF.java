@@ -43,10 +43,12 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import org.beehive.jitllm.auxiliary.Pair;
 import org.beehive.jitllm.runtime.backend.Device;
+import org.beehive.jitllm.runtime.memory.MappedWeightFiles;
 
 public final class GGUF {
     private static FileChannel fileChannel;
@@ -72,6 +74,7 @@ public final class GGUF {
         // Open file
         try {
             fileChannel = FileChannel.open(modelPath, READ, WRITE);
+            CHANNEL_PATHS.put(fileChannel, modelPath);
             // Ensure we start reading from the beginning of the file
             fileChannel.position(0);
         } catch (Exception e) {
@@ -197,6 +200,7 @@ public final class GGUF {
                 // MapMode.PRIVATE, which Java allows only on such a channel. Nothing is ever
                 // written: a host load maps READ_ONLY, and a PRIVATE mapping is copy-on-write.
                 FileChannel channel = FileChannel.open(path, READ, WRITE);
+                CHANNEL_PATHS.put(channel, path);
                 opened.add(channel);
                 GGUF other = parse(channel);
                 if (other.intKey("split.no", -1) != part
@@ -375,6 +379,23 @@ public final class GGUF {
             Map<String, GGUFTensorInfo> tensorInfos,
             Device device)
             throws IOException {
+        return loadTensorsTornado(fileChannel, tensorDataOffset, tensorInfos, device, false);
+    }
+
+    /**
+     * {@link #loadTensorsTornado(FileChannel, long, Map, Device)}, each tensor mapped {@link
+     * FileChannel.MapMode#READ_ONLY} when {@code readOnly}: shared with the file and never written,
+     * so the 16 bytes in front of it, the array header, keep the file's bytes. For a device that
+     * reads the mapping in place ({@link Device#readsReadOnlyMappings}) and kernels that never ask
+     * a weight its length.
+     */
+    public static Map<String, GGMLTensorEntry> loadTensorsTornado(
+            FileChannel fileChannel,
+            long tensorDataOffset,
+            Map<String, GGUFTensorInfo> tensorInfos,
+            Device device,
+            boolean readOnly)
+            throws IOException {
 
         Arena arena = Arena.ofAuto();
         Map<String, GGMLTensorEntry> tensorEntries = HashMap.newHashMap(tensorInfos.size());
@@ -416,10 +437,20 @@ public final class GGUF {
                                 + " bytes) runs past the end of the file");
             }
             MemorySegment memorySegment =
-                    channel.map(FileChannel.MapMode.PRIVATE, offset, size, arena);
+                    channel.map(
+                            readOnly ? FileChannel.MapMode.READ_ONLY : FileChannel.MapMode.PRIVATE,
+                            offset,
+                            size,
+                            arena);
+
+            Path path = CHANNEL_PATHS.get(channel);
+            if (path != null) {
+                MappedWeightFiles.record(
+                        memorySegment.address() + headerBytes, path, mappingOffset);
+            }
 
             // zero out the 16-byte header
-            for (int i = 0; i < headerBytes; i++) {
+            for (int i = 0; i < headerBytes && !readOnly; i++) {
                 memorySegment.set(ValueLayout.JAVA_BYTE, i, (byte) 0);
             }
 
@@ -728,6 +759,9 @@ public final class GGUF {
 
     /** Another part of a split model: its file and where its tensor data starts. */
     public record Shard(Path path, FileChannel channel, long tensorDataOffset) {}
+
+    /** The file each opened model channel reads, for the weights' file ranges. */
+    private static final Map<FileChannel, Path> CHANNEL_PATHS = new ConcurrentHashMap<>();
 
     /** The metadata reader of the file being loaded. */
     private MetadataReader reader;
