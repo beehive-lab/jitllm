@@ -19,7 +19,6 @@ package org.beehive.jitllm.backend.tornado.plan.components;
 
 import org.beehive.jitllm.backend.tornado.layers.AbstractLogitsTaskGraph;
 import org.beehive.jitllm.backend.tornado.layers.Qwen35BatchFeedForward;
-import org.beehive.jitllm.backend.tornado.layers.Qwen35FFNLayersBatchDecode;
 import org.beehive.jitllm.backend.tornado.layers.Qwen35FeedForward;
 import org.beehive.jitllm.backend.tornado.layers.Qwen35MoeBatchFeedForward;
 import org.beehive.jitllm.backend.tornado.layers.Qwen4ExpBatchFeedForward;
@@ -27,7 +26,7 @@ import org.beehive.jitllm.backend.tornado.layers.Qwen4ExpExpertStaging;
 import org.beehive.jitllm.backend.tornado.layers.Qwen4ExpFeedForward;
 import org.beehive.jitllm.backend.tornado.layers.Qwen4ExpFrame;
 import org.beehive.jitllm.backend.tornado.layers.Qwen4ExpLogitsLayer;
-import org.beehive.jitllm.backend.tornado.layers.TransformerLayerTaskGraphs;
+import org.beehive.jitllm.backend.tornado.layers.Qwen4ExpPrefillStaging;
 import org.beehive.jitllm.backend.tornado.scheduling.SchedulerDetectionService;
 import org.beehive.jitllm.inference.state.Qwen4ExpState;
 import org.beehive.jitllm.inference.weights.tornado.Qwen4ExpTornadoWeights;
@@ -77,43 +76,6 @@ public final class Qwen4ExpPlanComponents extends Qwen35MoePlanComponents {
                 stage ? staging(layers) : null);
     }
 
-    // @formatter:off
-    /**
-     * The decode layers after a batched prefill stage every layer, a token's experts at a time. The
-     * batch-prefill graphs map all the experts too, so the resident layers would hold their experts
-     * twice: on a 24 GiB M4 Pro, decode then read the disk at 2.2 GB/s and ran 3.3 tok/s, against
-     * 8.3 with every layer staged.
-     */
-    // @formatter:on
-    @Override
-    public TransformerLayerTaskGraphs batchDecodeTransformerLayers() {
-        int layers = config().numberOfLayers();
-        boolean[] all = new boolean[layers];
-        java.util.Arrays.fill(all, true);
-        return new Qwen35FFNLayersBatchDecode(
-                state,
-                weights,
-                config(),
-                SchedulerDetectionService.determineSchedulerType(model),
-                0,
-                layers,
-                new Qwen4ExpFeedForward(
-                        state.workspace,
-                        model.experts(),
-                        weights.experts(),
-                        config().dim(),
-                        layers,
-                        Qwen4ExpFrame.token(
-                                state.workspace, weights, config(), model.hyperparameters()),
-                        Qwen4ExpExpertStaging.applies()
-                                ? new Qwen4ExpExpertStaging(
-                                        weights.experts(),
-                                        model.experts(),
-                                        all,
-                                        model.experts().used())
-                                : null));
-    }
-
     /**
      * The staging of the layers whose experts do not fit, or {@code null} when every layer fits.
      */
@@ -130,6 +92,32 @@ public final class Qwen4ExpPlanComponents extends Qwen35MoePlanComponents {
                 : new Qwen4ExpExpertStaging(weights.experts(), model.experts(), staged);
     }
 
+    private Qwen4ExpPrefillStaging prefillStaging;
+    private boolean prefillStagingChosen;
+
+    /**
+     * The prefill copy of the staged layers' experts, one for every prefill family, or {@code null}
+     * when no layer is staged.
+     */
+    private Qwen4ExpPrefillStaging prefillStaging() {
+        if (!prefillStagingChosen) {
+            prefillStagingChosen = true;
+            if (Qwen4ExpExpertStaging.applies()) {
+                boolean[] staged =
+                        Qwen4ExpExpertStaging.stagedLayers(
+                                weights.experts(),
+                                config().numberOfLayers(),
+                                weights.residentBytes,
+                                model.experts().count(),
+                                model.experts().used());
+                if (staged != null) {
+                    prefillStaging = new Qwen4ExpPrefillStaging(weights.experts(), staged);
+                }
+            }
+        }
+        return prefillStaging;
+    }
+
     @Override
     protected Qwen35BatchFeedForward batchFeedForward(int batchSize) {
         return new Qwen4ExpBatchFeedForward(
@@ -140,7 +128,8 @@ public final class Qwen4ExpPlanComponents extends Qwen35MoePlanComponents {
                         config().dim(),
                         batchSize),
                 Qwen4ExpFrame.chunk(
-                        state.workspace, weights, config(), model.hyperparameters(), batchSize));
+                        state.workspace, weights, config(), model.hyperparameters(), batchSize),
+                prefillStaging());
     }
 
     @Override

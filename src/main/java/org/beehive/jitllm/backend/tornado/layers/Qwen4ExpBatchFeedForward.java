@@ -21,6 +21,7 @@ import java.util.List;
 import uk.ac.manchester.tornado.api.GridScheduler;
 import uk.ac.manchester.tornado.api.KernelContext;
 import uk.ac.manchester.tornado.api.TaskGraph;
+import uk.ac.manchester.tornado.api.enums.DataTransferMode;
 
 /**
  * The {@code qwen4exp} batched-prefill feed-forward: {@code qwen35moe}'s grouped expert GEMMs,
@@ -31,9 +32,19 @@ public final class Qwen4ExpBatchFeedForward implements Qwen35BatchFeedForward {
     private final Qwen35MoeBatchFeedForward experts;
     private final Qwen4ExpFrame frame;
 
-    public Qwen4ExpBatchFeedForward(Qwen35MoeBatchFeedForward experts, Qwen4ExpFrame frame) {
+    /** The staged layers' experts during prefill, or {@code null} when no layer is staged. */
+    private final Qwen4ExpPrefillStaging staging;
+
+    public Qwen4ExpBatchFeedForward(
+            Qwen35MoeBatchFeedForward experts,
+            Qwen4ExpFrame frame,
+            Qwen4ExpPrefillStaging staging) {
         this.experts = experts;
         this.frame = frame;
+        this.staging = staging;
+        if (staging != null) {
+            staging.substituteInto(experts);
+        }
     }
 
     @Override
@@ -43,12 +54,32 @@ public final class Qwen4ExpBatchFeedForward implements Qwen35BatchFeedForward {
 
     @Override
     public void appendTasks(TaskGraph layer, KernelContext context, int layerIndex) {
+        boolean staged = staging != null && staging.stages(layerIndex);
+        if (staged) {
+            layer.consumeFromUnifiedMemory(staging.arrays());
+            layer.transferToDevice(DataTransferMode.FIRST_EXECUTION, staging.fence());
+        }
         experts.appendTasks(layer, context, layerIndex);
+        if (staged) {
+            layer.task("moe_fence", Qwen4ExpPrefillStaging::bump, staging.fence());
+            layer.transferToHost(DataTransferMode.EVERY_EXECUTION, staging.fence());
+        }
     }
 
     @Override
     public List<Object> layerWeights(int layerIndex) {
-        return experts.layerWeights(layerIndex);
+        List<Object> weights = experts.layerWeights(layerIndex);
+        if (staging == null || !staging.stages(layerIndex)) {
+            return weights;
+        }
+        return weights.stream().filter(w -> !staging.replaces(w, layerIndex)).toList();
+    }
+
+    @Override
+    public void beforeLayerGraph(int layerIndex) {
+        if (staging != null) {
+            staging.fill(layerIndex);
+        }
     }
 
     @Override
