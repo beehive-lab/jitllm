@@ -18,6 +18,7 @@
 package org.beehive.jitllm.server;
 
 import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.beehive.jitllm.api.ChatMessage;
 import org.beehive.jitllm.api.FinishReason;
 import org.beehive.jitllm.api.GenerationRequest;
@@ -25,6 +26,7 @@ import org.beehive.jitllm.api.GenerationResult;
 import org.beehive.jitllm.api.GenerationSession;
 import org.beehive.jitllm.api.LocalModel;
 import org.beehive.jitllm.api.TextGenerationModel;
+import org.beehive.jitllm.auxiliary.metrics.PrometheusMetricsSink;
 
 /**
  * Reusable, thread-safe inference wrapper over one loaded model.
@@ -48,9 +50,29 @@ public final class InferenceService {
     private final boolean promptCache =
             !"false".equalsIgnoreCase(System.getProperty("jitllm.server.promptCache"));
 
+    /** Serving metrics, or {@code null} when {@code /metrics} is off. */
+    private final PrometheusMetricsSink metrics;
+
+    /** Requests blocked on {@link #lock}, and the one holding it: the scrape's request gauges. */
+    private final AtomicInteger waiting = new AtomicInteger();
+
+    private final AtomicInteger running = new AtomicInteger();
+
     public InferenceService(LocalModel model) {
+        this(model, null);
+    }
+
+    /**
+     * @param metrics where request metrics go, or {@code null} for none. This path has no engine
+     *     recording queue wait and time to first token, so this service records both itself
+     */
+    public InferenceService(LocalModel model, PrometheusMetricsSink metrics) {
         this.model = model;
         this.session = ((TextGenerationModel) model).newSession();
+        this.metrics = metrics;
+        if (metrics != null) {
+            metrics.requestGauges(running::get, waiting::get);
+        }
     }
 
     public org.beehive.jitllm.runtime.backend.ExecutionInfo prepare() {
@@ -93,7 +115,33 @@ public final class InferenceService {
      * to it as it is produced; the full text is always returned. Thread-safe (serialized).
      */
     public Result generate(Request req, java.util.function.Consumer<String> onToken) {
+        if (metrics == null) {
+            return generate(req, onToken, null);
+        }
+        RequestTimer timer = new RequestTimer(metrics, true);
+        waiting.incrementAndGet();
+        try {
+            return generate(req, onToken, timer);
+        } catch (RuntimeException | Error failure) {
+            timer.failed(failure);
+            throw failure;
+        } finally {
+            if (timer.wasAdmitted()) {
+                running.decrementAndGet();
+            } else {
+                waiting.decrementAndGet();
+            }
+        }
+    }
+
+    private Result generate(
+            Request req, java.util.function.Consumer<String> onToken, RequestTimer timer) {
         synchronized (lock) {
+            if (timer != null) {
+                waiting.decrementAndGet();
+                running.incrementAndGet();
+                timer.admitted();
+            }
             if (!promptCache) {
                 session.reset();
             }
@@ -104,23 +152,47 @@ public final class InferenceService {
                             .temperature(req.temperature())
                             .topP(req.topP())
                             .seed(req.seed());
-            if (onToken != null) {
+            if (onToken != null || timer != null) {
                 builder.onEvent(
                         event -> {
-                            if (!event.text().isEmpty()) {
+                            if (timer != null) {
+                                timer.token();
+                            }
+                            if (onToken != null && !event.text().isEmpty()) {
                                 onToken.accept(event.text());
                             }
                         });
             }
             GenerationResult result = session.generate(builder.build());
             int cached = result.timings().reusedPromptTokens();
-            return new Result(
-                    result.text(),
-                    result.promptTokens() + cached,
-                    result.generatedTokens(),
-                    result.finishReason() == FinishReason.STOP_TOKEN,
-                    cached);
+            Result r =
+                    new Result(
+                            result.text(),
+                            result.promptTokens() + cached,
+                            result.generatedTokens(),
+                            result.finishReason() == FinishReason.STOP_TOKEN,
+                            cached);
+            if (timer != null) {
+                timer.finished(
+                        finishedReason(result.finishReason()),
+                        r.promptTokens(),
+                        cached,
+                        r.completionTokens());
+            }
+            return r;
         }
+    }
+
+    /** The facade's reason as the {@code finished_reason} label. */
+    static PrometheusMetricsSink.FinishedReason finishedReason(FinishReason reason) {
+        if (reason == null) {
+            return PrometheusMetricsSink.FinishedReason.STOP;
+        }
+        return switch (reason) {
+            case MAX_TOKENS, CONTEXT_FULL -> PrometheusMetricsSink.FinishedReason.LENGTH;
+            case CANCELLED -> PrometheusMetricsSink.FinishedReason.ABORT;
+            case STOP_TOKEN, STOP_SEQUENCE, TOOL_CALL -> PrometheusMetricsSink.FinishedReason.STOP;
+        };
     }
 
     /** Close the session; the model outlives it and is closed by the caller that loaded it. */

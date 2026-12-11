@@ -168,6 +168,37 @@ their own.
 management, prefix reuse, preemption. It sits above sessions and below the public API, and
 nothing below it may depend on it.
 
+## Serving metrics
+
+`jitllm serve` answers `GET /metrics` in the Prometheus text format (0.0.4), written by hand
+in `auxiliary/metrics/PrometheusMetricsSink` with no client library. Names follow vLLM's
+under a `jitllm:` prefix, with the same `model_name` label and the same histogram buckets, so a
+vLLM dashboard needs only the prefix changed:
+
+| Metric | Type | Source |
+| --- | --- | --- |
+| `jitllm:num_requests_running`, `jitllm:num_requests_waiting` | gauge | the engine's slots and queue; on the single-session server, the request holding the session and those blocked on it |
+| `jitllm:kv_cache_usage_perc` | gauge | leased over total KV blocks; only with `--continuous-batching`, which has a shared pool |
+| `jitllm:prefix_cache_queries_total`, `jitllm:prefix_cache_hits_total` | counter | prompt tokens, and the part a cache supplied: engine prefix-cache blocks, or the session's reused prompt |
+| `jitllm:prompt_tokens_total`, `jitllm:generation_tokens_total` | counter | per finished request |
+| `jitllm:request_success_total{finished_reason}` | counter | `stop`, `length`, `abort` (client went away), `error` |
+| `jitllm:num_preemptions_total` | counter | registered at zero; nothing preempts yet |
+| `jitllm:time_to_first_token_seconds` | histogram | from arrival, queue and prompt included |
+| `jitllm:inter_token_latency_seconds` | histogram | gaps between consecutive tokens of a request |
+| `jitllm:e2e_request_latency_seconds` | histogram | arrival to the end of generation |
+| `jitllm:request_queue_time_seconds` | histogram | engine queue wait, or the wait for the single session |
+
+The sink is fed through the metrics seam where it can be: the engine already records queue
+wait, time to first token, KV blocks and prefix reuse into a `MetricsSink`, and the server
+hands it one that fans out to both the CLI's run sink and this one. What the seam has no key
+for — a labelled outcome, a per-token gap — the server records per request. No metric has two
+producers. Recording is lock-free (`LongAdder`s); a scrape never stops it. Collection is on by
+default and costs a few counter increments per token; `--no-metrics` (or
+`-Djitllm.server.metrics=false`) turns it and the endpoint off.
+
+[examples/prometheus](../../examples/prometheus/) is a ready Prometheus and Grafana setup for
+these metrics: a scrape config, a provisioned dashboard with the panels above, and a load script.
+
 ## Words that mean more than one thing
 
 | Term | Say instead |

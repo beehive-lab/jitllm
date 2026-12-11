@@ -8,6 +8,13 @@ Releases up to and including 1.0.0 of 2026-07-28 are GPULlama3.java releases (ar
 `llama-tornado` and `llamaTornado` launchers are now `jitllm` and `jitllm4j`, and `-Dllama.*`
 properties are now `-Djitllm.*`.
 
+## [Unreleased]
+
+### Other Changes
+
+- [feat][server] Prometheus `GET /metrics` on `jitllm serve`: vLLM's serving metrics under a `jitllm:` prefix (requests running/waiting, KV usage, prefix-cache hits, token counters, request success by finish reason, TTFT/ITL/e2e/queue-time histograms), for the single-session server and `--continuous-batching`; `--no-metrics` turns it off
+- [docs][server] `examples/prometheus/`: Prometheus and Grafana for `jitllm serve` in one `docker compose up`, with a provisioned serving dashboard and a stdlib-only load script
+
 ## [3.1.1] - 2026-12-10
 
 ### Other Changes

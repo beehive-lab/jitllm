@@ -38,6 +38,7 @@ import org.beehive.jitllm.api.ChatRole;
 import org.beehive.jitllm.api.LocalModel;
 import org.beehive.jitllm.api.LocalModels;
 import org.beehive.jitllm.api.ModelOptions;
+import org.beehive.jitllm.auxiliary.metrics.PrometheusMetricsSink;
 import org.beehive.jitllm.integration.cli.StartupDiagnostics;
 import org.beehive.jitllm.model.Model;
 
@@ -100,6 +101,9 @@ public final class OpenAIServer implements AutoCloseable {
 
     /** {@code POST /v1/rerank}; shares {@link #systemOne}'s session, null when that is. */
     private RerankService rerank;
+
+    /** Behind {@code GET /metrics}; null when metrics are off. */
+    PrometheusMetricsSink metrics;
 
     private boolean closed;
     private final AtomicLong seq = new AtomicLong();
@@ -339,7 +343,7 @@ public final class OpenAIServer implements AutoCloseable {
         if (java.util.Arrays.asList(args).contains("--help")
                 || java.util.Arrays.asList(args).contains("-h")) {
             System.out.println(
-                    "Usage: OpenAIServer [serve] --model FILE [--ctx-size|--ctx N (default: model's own)] [--host 127.0.0.1] [--port 8080] [--gpu] [--continuous-batching SLOTS (experimental)] [-v]");
+                    "Usage: OpenAIServer [serve] --model FILE [--ctx-size|--ctx N (default: model's own)] [--host 127.0.0.1] [--port 8080] [--gpu] [--continuous-batching SLOTS (experimental)] [--no-metrics] [-v]");
             return;
         }
         ServerOptions options = ServerOptions.parse(args);
@@ -352,6 +356,7 @@ public final class OpenAIServer implements AutoCloseable {
         String served = path.getFileName().toString().replaceAll("\\.gguf$", "");
         ModelOptions modelOptions = config.modelOptions();
         OpenAIServer server;
+        PrometheusMetricsSink metrics = MetricsEndpoint.fromSystemProperties(served);
         if (options.continuousBatching()) {
             System.err.println(ServerOptions.CONTINUOUS_BATCHING_WARNING);
             Model model =
@@ -372,8 +377,10 @@ public final class OpenAIServer implements AutoCloseable {
                             options.batchSlots(),
                             options.maxQueuedRequests(),
                             contextLength,
-                            options.prefixCacheEntries());
+                            options.prefixCacheEntries(),
+                            metrics);
             server = new OpenAIServer(service, served, config.gpu(), contextLength);
+            server.metrics = metrics;
             try {
                 if (StartupDiagnostics.verbose()) {
                     System.err.print(
@@ -399,13 +406,14 @@ public final class OpenAIServer implements AutoCloseable {
             long loadNs = System.nanoTime() - startedNs;
             InferenceService service;
             try {
-                service = new InferenceService(model);
+                service = new InferenceService(model, metrics);
             } catch (RuntimeException | Error failure) {
                 model.close();
                 throw failure;
             }
             server = new OpenAIServer(service, served, config.gpu(), model.info().contextLength());
             server.ownedModel = model;
+            server.metrics = metrics;
             if (model instanceof org.beehive.jitllm.api.TextGenerationModel generator) {
                 try {
                     server.systemOne = new SystemOneService(generator, served);
@@ -463,6 +471,7 @@ public final class OpenAIServer implements AutoCloseable {
         http.createContext("/v1/systemone", this::handleSystemOne);
         http.createContext("/v1/rerank", this::handleRerank);
         http.createContext("/rerank", this::handleRerank);
+        if (metrics != null) http.createContext("/metrics", new MetricsEndpoint(metrics));
         httpWorkers = Executors.newFixedThreadPool(8);
         http.setExecutor(httpWorkers);
         http.start();
