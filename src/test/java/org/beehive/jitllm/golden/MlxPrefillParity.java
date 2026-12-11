@@ -83,6 +83,12 @@ abstract class MlxPrefillParity extends CpuGpuParity {
         assertWithMlx(weights, width -> assertParityBatched(fixture, bounds, width));
     }
 
+    /** {@link #assertMlxParity(Fixture, Bounds, Weights)} for a model file found by name. */
+    void assertMlxParity(java.nio.file.Path model, String label, Bounds bounds, Weights weights)
+            throws Exception {
+        assertWithMlx(weights, width -> assertParityBatched(model, label, bounds, width));
+    }
+
     // @formatter:off
     /**
      * {@link #assertMlxParity} for a family whose four projections all run on MLX with FP16

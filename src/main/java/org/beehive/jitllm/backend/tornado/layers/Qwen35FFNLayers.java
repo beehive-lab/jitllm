@@ -2063,7 +2063,18 @@ public class Qwen35FFNLayers
             tensors.add(require(weights.attnKNorm, layerIndex, "attn_k_norm").asFloatArray());
         }
         String source = weightSourceGraphName(layerIndex);
-        if (source != null) {
+        if (source != null && mlxPrefill()) {
+            // The batched prefill multiplies MLX's own form of the projections and binds none of
+            // these; the norms and the recurrence's small tensors it still reads.
+            List<Object> consumed = new ArrayList<>();
+            List<Object> uploaded = new ArrayList<>();
+            for (Object t : tensors) {
+                (t instanceof TornadoTensor ? uploaded : consumed).add(t);
+            }
+            layer.consumeFromDevice(source, consumed.toArray());
+            state.workspace.prepacker.configureGraphInputs(
+                    layer, state.workspace.prepacking, uploaded.toArray());
+        } else if (source != null) {
             // Mapped weights are read in place here too, as in the graph that provides them:
             // consumed from it they would be ordinary buffers over the same pages.
             Object[] provided =
@@ -2078,6 +2089,13 @@ public class Qwen35FFNLayers
             state.workspace.prepacker.configureGraphInputs(
                     layer, state.workspace.prepacking, tensors.toArray());
         }
+    }
+
+    /** Whether the batched prefill these layers follow runs its projections on MLX. */
+    private boolean mlxPrefill() {
+        return feedForward == null
+                && Qwen35MlxPrefill.replacesProjections(
+                        qwen35State.executionPolicy(), weights, config);
     }
 
     /** A tensor's device array, in whatever representation it is retained in. */
