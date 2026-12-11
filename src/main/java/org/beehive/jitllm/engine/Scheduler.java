@@ -227,8 +227,9 @@ public final class Scheduler {
      *
      * <p>Running requests are visited oldest admission first, so the requests that have waited
      * longest get blocks first, and a victim is always one not yet visited or the one asking. A
-     * request that is the only one running and still cannot grow — the rest of the pool is held by
-     * the prefix cache — fails with {@code KV_POOL_EXHAUSTED} rather than waiting for blocks that
+     * request first takes blocks only the prefix cache holds (least recently used entries are
+     * evicted); a request that is the only one running and still cannot grow — the rest of the pool
+     * is pinned by live leases, or the pool is smaller than the sequence — fails with {@code KV_POOL_EXHAUSTED} rather than waiting for blocks that
      * no running request will ever give back.
      *
      * @param generatedSoFar the tokens a request has already delivered, which it replays if
@@ -441,9 +442,9 @@ public final class Scheduler {
                         + capacity.freeBlocks()
                         + " free of "
                         + capacity.totalBlocks()
-                        + " and no other request is running to preempt. The rest of the pool is held"
-                        + " by the prefix cache, or the pool is smaller than one slot's length; size"
-                        + " the pool larger or the prefix cache smaller."
+                        + " after evicting every prefix-cache entry no live lease shares, and no other"
+                        + " request is running to preempt: the pool is smaller than this sequence"
+                        + " needs; size the pool larger."
                         + " The response is failed rather than truncated");
     }
 
@@ -454,10 +455,15 @@ public final class Scheduler {
         return out;
     }
 
+    /**
+     * Whether the pool can supply blocks for {@code tokens} tokens, evicting idle prefix-cache
+     * entries if that is what it takes: a block only the cache holds is not worth more than
+     * admitting the request at the head of the queue.
+     */
     private boolean canReserve(int tokens) {
         KvCapacity capacity = capacityQuery.capacity();
         int blocksNeeded = ceilDiv(tokens, capacity.blockSizeTokens());
-        return blocksNeeded <= capacity.freeBlocks();
+        return blocksNeeded <= capacity.freeBlocks() || manager.reclaim(blocksNeeded);
     }
 
     private void release(ScheduledRequest request) {

@@ -202,12 +202,29 @@ public final class KvCacheManager implements CapacityQuery, AutoCloseable {
                             + " scheduler defect, not a capacity event");
         }
         int extra = needed - held;
-        if (extra > pool.capacity().freeBlocks()) {
+        if (!reclaim(extra)) {
             return false;
         }
         lease.extend(pool.reserveAt(lease.slot(), held, extra), pool.blockSizeTokens());
         publish();
         return true;
+    }
+
+    /**
+     * Makes {@code blocks} blocks free if the pool has them or the prefix cache can give them up.
+     *
+     * <p>Free blocks are taken first; then prefix-cache entries holding blocks no live lease
+     * references are evicted, least recently used first. Blocks a live lease holds stay pinned.
+     * Without a prefix cache this is just the free-block check. Nothing is evicted when eviction
+     * alone could not make enough room.
+     *
+     * @return {@code true} if at least {@code blocks} blocks are now free
+     */
+    public synchronized boolean reclaim(int blocks) {
+        if (blocks <= pool.capacity().freeBlocks()) {
+            return true;
+        }
+        return prefixCache != null && prefixCache.evictUntilFree(blocks);
     }
 
     /** What the pool has and what is left of it (D5). */

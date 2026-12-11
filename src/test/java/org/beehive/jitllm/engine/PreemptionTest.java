@@ -319,6 +319,70 @@ public class PreemptionTest {
     }
 
     /**
+     * Blocks only the prefix cache holds are reclaimed for a growing lease before anyone is
+     * preempted or failed. A and B run; B finishes and its prompt blocks stay with the cache; A,
+     * now alone, grows into them instead of failing with {@code KV_POOL_EXHAUSTED}. A's own cached
+     * prompt block is pinned by A's lease, so its entry survives.
+     */
+    @Test
+    public void growthEvictsIdlePrefixCacheEntriesBeforeFailing() {
+        // Six blocks, two slots of up to six blocks each.
+        try (KvCacheManager manager =
+                new KvCacheManager(new BlockPool(6, 6, 2, BLOCK_TOKENS, 1024))) {
+            manager.enablePrefixCache(16); // the entry bound never evicts here
+            Scheduler scheduler = new Scheduler(manager, 2, 8);
+            ScheduledRequest a = submit(scheduler, 4, 16); // 1 block now, 5 at the end
+            ScheduledRequest b = submit(scheduler, 8, 2); // 2 blocks
+            b.promptTokens(new int[] {1, 2, 3, 4, 5, 6, 7, 8});
+            scheduler.admit();
+            assertEquals(2, scheduler.runningCount());
+
+            feed(a, 4);
+            manager.rememberPrefix(a.lease(), a.promptTokens(), 4);
+            int aPromptBlock = manager.pool().mapped(a.slot(), 0);
+            feed(b, 8);
+            manager.rememberPrefix(b.lease(), b.promptTokens(), 8);
+            scheduler.complete(b);
+            assertEquals("B's blocks stay with the cache", 3, manager.capacity().freeBlocks());
+
+            feed(a, 12); // position 16 is the fifth block: four more than A holds, three free
+            Scheduler.Growth growth = scheduler.growRunning(r -> new int[0]);
+
+            assertTrue("nobody failed: " + growth.failed(), growth.failed().isEmpty());
+            assertTrue("nobody was preempted", growth.preempted().isEmpty());
+            assertEquals(5, a.lease().blockCount());
+            assertEquals("B's idle entry was evicted", 1, manager.prefixCache().size());
+            assertEquals(1, manager.prefixCache().pressureEvictions());
+            assertArrayEquals(
+                    "A's entry, pinned by A's lease, survives",
+                    new int[] {aPromptBlock},
+                    manager.prefixCache().cachedBlockSets().get(0));
+            scheduler.complete(a);
+        }
+    }
+
+    /** Eviction is all or nothing: when it could not make room, the cache is left intact. */
+    @Test
+    public void evictionThatCannotMakeRoomEvictsNothing() {
+        try (KvCacheManager manager =
+                new KvCacheManager(new BlockPool(4, 4, 2, BLOCK_TOKENS, 1024))) {
+            manager.enablePrefixCache(16);
+            Scheduler scheduler = new Scheduler(manager, 2, 8);
+            ScheduledRequest b = submit(scheduler, 4, 1);
+            b.promptTokens(new int[] {1, 2, 3, 4});
+            scheduler.admit();
+            feed(b, 4);
+            manager.rememberPrefix(b.lease(), b.promptTokens(), 4);
+            scheduler.complete(b);
+
+            assertTrue(!manager.reclaim(5));
+            assertEquals("the entry is still there", 1, manager.prefixCache().size());
+            assertTrue(manager.reclaim(4));
+            assertEquals(0, manager.prefixCache().size());
+        }
+    }
+
+    /**
      * When the pool is dry the latest-admitted request is the victim: it returns to the front of
      * the queue with what it generated, ahead of a request that was waiting before it.
      */

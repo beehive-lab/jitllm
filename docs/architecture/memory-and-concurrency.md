@@ -86,7 +86,11 @@ position it writes next (`KvCacheManager.tryGrow`). Growth fills further entries
 slot's range in the one block table and republishes its contents, at most once per block a
 sequence crosses. Nothing is reallocated and no device buffer is re-pointed.
 
-When the pool has no free block, the **latest-admitted** running request is preempted in
+When the pool has no free block, growth (and admission) first evicts prefix-cache entries
+whose blocks no live lease references, least recently used first
+(`PrefixCache.evictUntilFree`); blocks a live lease shares stay pinned. Eviction is all or
+nothing, so a cache that cannot make enough room is left intact. Only when that is not enough
+is the **latest-admitted** running request preempted in
 **recompute mode** (vLLM's `_preempt_request`). Its lease closes, which drops its references.
 A block it shares with the prefix cache keeps the cache's reference and stays put. The request
 goes back to the **front** of the queue as `QUEUED`, carrying the tokens it had already
@@ -95,7 +99,7 @@ step, and their samples are discarded. The next sample is then taken from exactl
 an uninterrupted run would have had, so greedy output is bit-identical and no token is
 streamed twice. A step that preempted admits nothing. Victim choice is one method
 (`Scheduler.selectVictim`), so a priority policy replaces only that. If the only running
-request cannot grow, because the rest of the pool is held by the prefix cache, it fails with
+request still cannot grow, because the pool is smaller than its sequence, it fails with
 `GPUL-MEM-003` instead of waiting forever or being truncated. Preemptions are counted in
 `REQUESTS_PREEMPTED`.
 
