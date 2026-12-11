@@ -39,11 +39,12 @@ import org.beehive.jitllm.runtime.kv.KvLease;
  * <p><b>Lazy allocation and recompute preemption</b> ({@link KvAllocation#LAZY}, the default).
  * Admission takes the blocks the known tokens need; {@link #growRunning} then grows every running
  * lease, in admission order, to cover the position it writes next. When the pool has no block to
- * give, the request chosen by {@link #selectVictim} is preempted: its lease closes (blocks it
- * shares with the prefix cache keep the cache's reference, so they survive), it goes back to the
- * <b>front</b> of the queue with the tokens it has generated, and on readmission it re-feeds prompt
- * and generated tokens before sampling again. This is vLLM v1's {@code _preempt_request}. There is
- * no PREEMPTED state: a preempted request is {@code QUEUED} again, which is what it is.
+ * give, the request chosen by {@link #selectVictim} is preempted: its lease closes (its full blocks
+ * stay in the prefix cache, free but cached, until the pool needs them), it goes back to the
+ * <b>front</b> of the queue with the tokens it has generated, and on readmission it reuses whatever
+ * of its own blocks are still cached and re-feeds the rest of prompt and generated tokens before
+ * sampling again. This is vLLM v1's {@code _preempt_request}. There is no PREEMPTED state: a
+ * preempted request is {@code QUEUED} again, which is what it is.
  *
  * <p><b>Whole-budget reservation</b> ({@link KvAllocation#WHOLE_BUDGET}). An admitted request takes
  * the blocks its declared budget needs, once, and holds them until it reaches a terminal state.
@@ -200,13 +201,14 @@ public final class Scheduler {
                 break; // B is full; nothing to admit into
             }
             ScheduledRequest head = queue.peekFirst();
-            int tokens = admissionTokens(head);
-            if (!canReserve(tokens)) {
+            // Reuses the longest cached prefix of the known tokens — prompt, plus the replay of
+            // a preempted request, which so finds its own blocks again if nothing evicted them.
+            // Without prefix caching the lease comes back with nothing prefilled. Blocks the cache
+            // supplies are not asked of the pool, so a hit can admit a request a miss could not.
+            KvLease lease = manager.tryAcquire(admissionTokens(head), head.knownPrefix());
+            if (lease == null) {
                 break; // head-of-line blocking, deliberately
             }
-            // Reuses a cached prefix when the manager has one for these tokens. Without a
-            // prefix cache this is exactly acquire(): the lease comes back with nothing prefilled.
-            KvLease lease = manager.acquireWithPrefix(tokens, head.promptTokens());
             // The lease's slot is the batch position. See the field note: two allocators would be
             // two chances to disagree, and the disagreement reads as another sequence's KV.
             int slot = lease.slot();
@@ -227,10 +229,9 @@ public final class Scheduler {
      *
      * <p>Running requests are visited oldest admission first, so the requests that have waited
      * longest get blocks first, and a victim is always one not yet visited or the one asking. A
-     * request first takes blocks only the prefix cache holds (least recently used entries are
-     * evicted); a request that is the only one running and still cannot grow — the rest of the pool
-     * is pinned by live leases, or the pool is smaller than the sequence — fails with {@code KV_POOL_EXHAUSTED} rather than waiting for blocks that
-     * no running request will ever give back.
+     * request that is the only one running and still cannot grow — the pool is smaller than its
+     * sequence — fails with {@code KV_POOL_EXHAUSTED} rather than waiting for blocks that no
+     * running request will ever give back.
      *
      * @param generatedSoFar the tokens a request has already delivered, which it replays if
      *     preempted
@@ -283,8 +284,9 @@ public final class Scheduler {
     }
 
     /**
-     * Recompute preemption: release the slot and every block the lease references — a block the
-     * prefix cache also references keeps the cache's count and stays — and requeue at the front.
+     * Recompute preemption: release the slot and every block the lease references — another lease
+     * sharing a block keeps its reference, and a full block stays cached until evicted — and
+     * requeue at the front.
      */
     private void preempt(ScheduledRequest victim, int[] generated) {
         victim.preempt(generated);
@@ -442,9 +444,9 @@ public final class Scheduler {
                         + capacity.freeBlocks()
                         + " free of "
                         + capacity.totalBlocks()
-                        + " after evicting every prefix-cache entry no live lease shares, and no other"
-                        + " request is running to preempt: the pool is smaller than this sequence"
-                        + " needs; size the pool larger."
+                        + " and no other request is running to preempt: the pool is smaller than"
+                        + " this sequence. Cached prefix blocks nobody references count as free, so"
+                        + " they are not what holds it; size the pool larger."
                         + " The response is failed rather than truncated");
     }
 
@@ -453,17 +455,6 @@ public final class Scheduler {
         List<ScheduledRequest> out = list == null ? new ArrayList<>() : list;
         out.add(request);
         return out;
-    }
-
-    /**
-     * Whether the pool can supply blocks for {@code tokens} tokens, evicting idle prefix-cache
-     * entries if that is what it takes: a block only the cache holds is not worth more than
-     * admitting the request at the head of the queue.
-     */
-    private boolean canReserve(int tokens) {
-        KvCapacity capacity = capacityQuery.capacity();
-        int blocksNeeded = ceilDiv(tokens, capacity.blockSizeTokens());
-        return blocksNeeded <= capacity.freeBlocks() || manager.reclaim(blocksNeeded);
     }
 
     private void release(ScheduledRequest request) {
@@ -476,9 +467,5 @@ public final class Scheduler {
             lease.close();
         }
         request.releaseResources();
-    }
-
-    private static int ceilDiv(int a, int b) {
-        return (a + b - 1) / b;
     }
 }

@@ -58,8 +58,19 @@ class Commands(unittest.TestCase):
                               "--max-queued-requests", "12", "--prefix-cache-entries", "8")
         for key, value in [("--host", "127.0.0.2"), ("--port", "8081"),
                            ("--ctx-size", "4096"), ("--continuous-batching", "4"),
-                           ("--max-queued-requests", "12"), ("--prefix-cache-entries", "8")]:
+                           ("--max-queued-requests", "12")]:
             self.assertEqual(value, args[args.index(key) + 1])
+        # Prefix caching is automatic: a positive legacy entry count keeps it on, 0 turns it off.
+        self.assertNotIn("--no-prefix-caching", args)
+        self.assertNotIn("--prefix-cache-entries", args)
+        off = self.java_args("serve", "-m", "stub.gguf", "--gpu", "--continuous-batching", "2",
+                             "--no-prefix-caching")
+        self.assertIn("--no-prefix-caching", off)
+        legacy_off = self.java_args("serve", "-m", "stub.gguf", "--gpu", "--continuous-batching", "2",
+                                    "--prefix-cache-entries", "0")
+        self.assertIn("--no-prefix-caching", legacy_off)
+        on = self.java_args("serve", "-m", "stub.gguf", "--gpu", "--continuous-batching", "2")
+        self.assertNotIn("--no-prefix-caching", on)
         self.assertNotIn("--prompt", args)
         self.assertNotIn("--temperature", args)
         # Off unless asked for, and then its options are not forwarded either.
@@ -73,6 +84,7 @@ class Commands(unittest.TestCase):
         self.parse("serve", "-m", "stub.gguf", "--gpu", "--continuous-batching", "2")
         # Its options are refused on their own rather than silently doing nothing.
         self.reject("serve", "-m", "stub.gguf", "--gpu", "--prefix-cache-entries", "4")
+        self.reject("serve", "-m", "stub.gguf", "--gpu", "--no-prefix-caching")
         self.reject("serve", "-m", "stub.gguf", "--gpu", "--max-queued-requests", "4")
         self.reject("run", "-m", "stub.gguf", "--prompt", "hi", "--continuous-batching", "2")
         self.parse("serve", "-m", "stub.gguf", "--gpu", "--continuous-batching", "2", "--fp32-kv-cache")

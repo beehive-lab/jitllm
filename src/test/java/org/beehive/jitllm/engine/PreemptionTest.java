@@ -187,64 +187,93 @@ public class PreemptionTest {
     }
 
     /**
-     * Prefix-cache blocks survive a preemption of a request that shares them: the victim gives up
-     * its own reference, the cache keeps its own, and the KV stays readable — so the outputs of
-     * requests that share the prefix still match an unconstrained run.
+     * Cached prefix blocks survive a preemption of a request that shares them, and are never
+     * evicted while another running request references them: the outputs of requests that share the
+     * prefix still match an unconstrained run, with sharing and preemption both happening.
      */
     @Test
     public void prefixCacheBlocksSurvivePreemption() {
         int[] system = {91, 92, 93, 94, 95, 96, 97, 98}; // two whole blocks
-        int[][] prompts = new int[PROMPTS.length][];
-        for (int i = 0; i < PROMPTS.length; i++) {
-            prompts[i] = new int[system.length + PROMPTS[i].length];
-            System.arraycopy(system, 0, prompts[i], 0, system.length);
-            System.arraycopy(PROMPTS[i], 0, prompts[i], system.length, PROMPTS[i].length);
-        }
+        int[][] prompts = withOpening(system);
         Run reference = run(BATCH * BLOCKS_PER_SLOT, KvAllocation.LAZY, prompts);
 
-        // The cache remembers each prompt's whole blocks too, so it holds 9 blocks here;
-        // 26 leaves enough for the longest sequence (13 blocks) and far too few for four at once.
+        // 26 blocks leave enough for the longest sequence (11 blocks) and far too few for four.
         KvCacheManager manager = pool(26);
-        manager.enablePrefixCache(16); // large enough that nothing is evicted by LRU
+        manager.enablePrefixCaching();
         BlockPool pool = manager.pool();
         InMemoryMetricsSink sink = new InMemoryMetricsSink();
         // Seed the cache with the shared opening, and remember which blocks hold it.
         BlockTableExecutor seedExecutor = new BlockTableExecutor(pool, BATCH);
-        int[] cached;
+        int[] seed = Arrays.copyOf(system, system.length + 1);
+        seed[system.length] = 1;
         try (LLMEngine engine =
                 new LLMEngine(TestModels.sharedKvCapable(), manager, seedExecutor, BATCH, 4)) {
-            RequestHandle handle = engine.addRequest(system, 1, null);
+            RequestHandle handle = engine.addRequest(seed, 1, null);
             while (!handle.isTerminal()) {
                 engine.step();
             }
         }
-        assertEquals(1, manager.prefixCache().size());
-        cached = manager.prefixCache().cachedBlockSets().get(0);
+        assertEquals("the opening's two blocks are cached", 2, manager.prefixCache().size());
 
         // Same executor, so the same block storage: the cached blocks' KV was written by the seed
         // run, and the shared requests skip those positions. They can only reproduce the reference
-        // if the cached blocks were never freed and overwritten by a preempted request's growth.
+        // if a cached block was never handed to someone else while a request was reading it.
         Run shared = runWith(manager, seedExecutor, prompts, sink);
 
         assertTrue("the shared run preempted", shared.preemptions() > 0);
         assertTrue("and reused the prefix", manager.prefixCache().hits() > 0);
-        assertTrue(
-                "the seed's entry still names the same blocks",
-                manager.prefixCache().cachedBlockSets().stream()
-                        .anyMatch(set -> Arrays.equals(set, cached)));
-        for (int block : cached) {
-            assertTrue("block " + block + " is still held by the cache", pool.isLeased(block));
-            int holders = 0;
-            for (int[] set : manager.prefixCache().cachedBlockSets()) {
-                for (int b : set) {
-                    holders += b == block ? 1 : 0;
-                }
-            }
-            assertEquals("by cache entries alone, now", holders, pool.references(block));
-        }
         assertEquals(
                 "output unchanged by sharing and preemption", reference.tokens(), shared.tokens());
+        assertEquals(
+                "every block is free again, cached or not",
+                pool.totalBlocks(),
+                manager.capacity().freeBlocks());
         manager.close();
+    }
+
+    /**
+     * Recompute preemption now hits the victim's own cached blocks: a preempted request's full
+     * blocks stay cached when its lease closes, and on readmission it skips the ones nothing
+     * evicted. The prompts share no opening, so every hit is a readmission finding its own KV — and
+     * the output is still bit-identical, with less recomputed.
+     */
+    @Test
+    public void aReadmittedRequestReusesItsOwnBlocks() {
+        Run unconstrained = run(BATCH * BLOCKS_PER_SLOT, KvAllocation.LAZY, PROMPTS);
+
+        InMemoryMetricsSink without = new InMemoryMetricsSink();
+        Run recompute = run(pool(16), KvAllocation.LAZY, PROMPTS, without, true);
+
+        KvCacheManager cached = pool(16);
+        cached.enablePrefixCaching();
+        InMemoryMetricsSink with = new InMemoryMetricsSink();
+        Run reuse = run(cached, KvAllocation.LAZY, PROMPTS, with, true);
+
+        assertTrue(recompute.preemptions() > 0 && reuse.preemptions() > 0);
+        assertEquals(unconstrained.tokens(), recompute.tokens());
+        assertEquals(
+                "bit-identical with its own blocks reused", unconstrained.tokens(), reuse.tokens());
+        long hits = with.report().valueOr(MetricKey.PREFIX_CACHE_HITS, 0);
+        assertTrue("readmissions hit their own blocks (" + hits + " tokens)", hits > 0);
+        assertEquals(0, hits % BLOCK_TOKENS);
+        assertTrue(
+                "so fewer positions were fed than with plain recompute",
+                with.report().valueOr(MetricKey.BATCH_OCCUPANCY, 0)
+                        < without.report().valueOr(MetricKey.BATCH_OCCUPANCY, 0));
+        assertEquals(
+                "without caching nothing is queried",
+                0,
+                (long) without.report().valueOr(MetricKey.PREFIX_CACHE_QUERIES, 0));
+    }
+
+    private static int[][] withOpening(int[] opening) {
+        int[][] prompts = new int[PROMPTS.length][];
+        for (int i = 0; i < PROMPTS.length; i++) {
+            prompts[i] = new int[opening.length + PROMPTS[i].length];
+            System.arraycopy(opening, 0, prompts[i], 0, opening.length);
+            System.arraycopy(PROMPTS[i], 0, prompts[i], opening.length, PROMPTS[i].length);
+        }
+        return prompts;
     }
 
     private static Run runWith(
@@ -319,66 +348,44 @@ public class PreemptionTest {
     }
 
     /**
-     * Blocks only the prefix cache holds are reclaimed for a growing lease before anyone is
-     * preempted or failed. A and B run; B finishes and its prompt blocks stay with the cache; A,
-     * now alone, grows into them instead of failing with {@code KV_POOL_EXHAUSTED}. A's own cached
-     * prompt block is pinned by A's lease, so its entry survives.
+     * Blocks only the prefix cache holds are taken for a growing lease before anyone is preempted
+     * or failed. A and B run; B finishes and its prompt blocks stay cached; A, now alone, grows into
+     * them instead of failing with {@code KV_POOL_EXHAUSTED}. A's own cached prompt block is
+     * referenced by A's lease, so it is not evicted.
      */
     @Test
-    public void growthEvictsIdlePrefixCacheEntriesBeforeFailing() {
+    public void growthEvictsIdleCachedBlocksBeforeFailing() {
         // Six blocks, two slots of up to six blocks each.
         try (KvCacheManager manager =
                 new KvCacheManager(new BlockPool(6, 6, 2, BLOCK_TOKENS, 1024))) {
-            manager.enablePrefixCache(16); // the entry bound never evicts here
+            manager.enablePrefixCaching();
             Scheduler scheduler = new Scheduler(manager, 2, 8);
             ScheduledRequest a = submit(scheduler, 4, 16); // 1 block now, 5 at the end
+            a.promptTokens(new int[] {9, 9, 9, 9});
             ScheduledRequest b = submit(scheduler, 8, 2); // 2 blocks
             b.promptTokens(new int[] {1, 2, 3, 4, 5, 6, 7, 8});
             scheduler.admit();
             assertEquals(2, scheduler.runningCount());
 
             feed(a, 4);
-            manager.rememberPrefix(a.lease(), a.promptTokens(), 4);
+            manager.cacheFullBlocks(a.lease(), a.promptTokens(), 4);
             int aPromptBlock = manager.pool().mapped(a.slot(), 0);
             feed(b, 8);
-            manager.rememberPrefix(b.lease(), b.promptTokens(), 8);
+            manager.cacheFullBlocks(b.lease(), b.promptTokens(), 8);
             scheduler.complete(b);
-            assertEquals("B's blocks stay with the cache", 3, manager.capacity().freeBlocks());
+            assertEquals("B's blocks stay cached", 2, manager.pool().cachedFreeBlocks());
 
-            feed(a, 12); // position 16 is the fifth block: four more than A holds, three free
+            feed(a, 12); // position 16 is the fifth block: four more than A holds
             Scheduler.Growth growth = scheduler.growRunning(r -> new int[0]);
 
             assertTrue("nobody failed: " + growth.failed(), growth.failed().isEmpty());
             assertTrue("nobody was preempted", growth.preempted().isEmpty());
             assertEquals(5, a.lease().blockCount());
-            assertEquals("B's idle entry was evicted", 1, manager.prefixCache().size());
-            assertEquals(1, manager.prefixCache().pressureEvictions());
-            assertArrayEquals(
-                    "A's entry, pinned by A's lease, survives",
-                    new int[] {aPromptBlock},
-                    manager.prefixCache().cachedBlockSets().get(0));
+            assertEquals("one of B's cached blocks was evicted", 1, manager.pool().evictions());
+            assertTrue(
+                    "A's block, referenced by A's lease, is still cached",
+                    manager.pool().hashOf(aPromptBlock) != null);
             scheduler.complete(a);
-        }
-    }
-
-    /** Eviction is all or nothing: when it could not make room, the cache is left intact. */
-    @Test
-    public void evictionThatCannotMakeRoomEvictsNothing() {
-        try (KvCacheManager manager =
-                new KvCacheManager(new BlockPool(4, 4, 2, BLOCK_TOKENS, 1024))) {
-            manager.enablePrefixCache(16);
-            Scheduler scheduler = new Scheduler(manager, 2, 8);
-            ScheduledRequest b = submit(scheduler, 4, 1);
-            b.promptTokens(new int[] {1, 2, 3, 4});
-            scheduler.admit();
-            feed(b, 4);
-            manager.rememberPrefix(b.lease(), b.promptTokens(), 4);
-            scheduler.complete(b);
-
-            assertTrue(!manager.reclaim(5));
-            assertEquals("the entry is still there", 1, manager.prefixCache().size());
-            assertTrue(manager.reclaim(4));
-            assertEquals(0, manager.prefixCache().size());
         }
     }
 

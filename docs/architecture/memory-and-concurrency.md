@@ -16,7 +16,7 @@ and must not release it.
 | Backend and device selection | `LocalModel` | model, programs, engine | model close | resolved once at load, immutable after |
 | `KvCacheManager` and its `BlockPool` | the engine, for engine-created sessions; otherwise the session runtime the `LocalModel` handle owns | sessions via leases, scheduler, prefix cache | engine close, or model close on the engineless path | one pool per (owner, device) |
 | KV lease and its block table | the session holding it | attention kernels during an invocation | `close()`, or `reset()` for private blocks | the *blocks* may be shared and refcounted; the lease never is |
-| Shared prefix blocks | `BlockPool` storage, accounted by `PrefixCache` | any lease whose table references them | refcount zero **and** not pinned | any lease of the same (model, dtype, position offset) |
+| Cached prefix blocks | `BlockPool` storage, indexed by chain hash on the pool (`PrefixCache` walks the chain) | any lease whose table references them | never freed as such: at refcount zero a block keeps its hash and joins the LRU eviction queue, and is evicted only when the pool hands it out again | any lease of the same pool whose tokens hash to the same chain |
 | Session logical state — position, lease handle, sampler, conversation | the session | the invocation that writes it into control arrays | session close | never shared |
 | Engine batched invocation buffers | the engine | the compiled program during a step | engine close | one set per engine; slots are positions in them, not per-session allocations |
 | Session | the caller, or the engine for internal sessions | the engine schedules it, never owns it | `close()`, idempotent | many sessions per model |
@@ -86,26 +86,69 @@ position it writes next (`KvCacheManager.tryGrow`). Growth fills further entries
 slot's range in the one block table and republishes its contents, at most once per block a
 sequence crosses. Nothing is reallocated and no device buffer is re-pointed.
 
-When the pool has no free block, growth (and admission) first evicts prefix-cache entries
-whose blocks no live lease references, least recently used first
-(`PrefixCache.evictUntilFree`); blocks a live lease shares stay pinned. Eviction is all or
-nothing, so a cache that cannot make enough room is left intact. Only when that is not enough
-is the **latest-admitted** running request preempted in
+When the pool has no free block, the **latest-admitted** running request is preempted in
 **recompute mode** (vLLM's `_preempt_request`). Its lease closes, which drops its references.
-A block it shares with the prefix cache keeps the cache's reference and stays put. The request
+A block another running request shares keeps that request's reference and stays put. The request
 goes back to the **front** of the queue as `QUEUED`, carrying the tokens it had already
-delivered. On readmission it re-feeds prompt and generated tokens through the same decode
-step, and their samples are discarded. The next sample is then taken from exactly the context
+delivered. On readmission it reuses whatever of its own full blocks are still cached (see below)
+and re-feeds the rest of prompt and generated tokens through the same decode step; their samples
+are discarded. The next sample is then taken from exactly the context
 an uninterrupted run would have had, so greedy output is bit-identical and no token is
 streamed twice. A step that preempted admits nothing. Victim choice is one method
 (`Scheduler.selectVictim`), so a priority policy replaces only that. If the only running
-request still cannot grow, because the pool is smaller than its sequence, it fails with
-`GPUL-MEM-003` instead of waiting forever or being truncated. Preemptions are counted in
+request cannot grow, because the pool is smaller than its sequence, it fails with
+`GPUL-MEM-003` instead of waiting forever or being truncated. Cached blocks nobody references
+count as free, so the prefix cache can never be what holds it. Preemptions are counted in
 `REQUESTS_PREEMPTED`.
 
 `KvAllocation.WHOLE_BUDGET` keeps the earlier behaviour: prompt plus `maxNewTokens` is reserved
 at admission and held to a terminal state, never preempted. There, exhaustion after admission is
 an invariant violation.
+
+### Automatic prefix caching
+
+The engine shares KV between requests that begin with the same tokens (vLLM v1's automatic
+prefix caching; `KvCacheManager.enablePrefixCaching()`, on by default for
+`serve --continuous-batching`, off with `--no-prefix-caching`).
+
+- **Identity is a hash chain over full blocks.** Block *i* is registered under
+  `BlockHash.chain(hash(i-1), tokens of block i)`: SHA-256 over the parent hash and the block's
+  tokens, truncated to 128 bits, with a fixed root. A hash names the whole prefix up to and
+  including its block, which is what KV depends on. A hit also compares the block's own tokens
+  with those stored when it was cached; a false hit then needs a 128-bit collision between two
+  parent chains, below 10^-20 for a billion cached chains.
+- **Only full, immutable blocks are shared.** The engine registers a block when the position
+  that fills it has been fed, so no position in it is ever written again. A partial last block is
+  private. A lookup covers at most `length - 1` known tokens: the last one is always fed again for
+  its logits, so the block holding it is recomputed privately rather than written while shared.
+  No copy-on-write is needed.
+- **Reuse is by reference count.** Admission (`KvCacheManager.tryAcquire`) looks up the longest
+  cached run of leading blocks of the known tokens (prompt, plus the replay after a preemption),
+  maps those blocks into the new slot's range of the one block table, takes fresh blocks for the
+  rest, and sets `prefilledTokens`; the request starts feeding there. The capacity check counts a
+  hit on an unreferenced cached block as taking a free block, so admission never over-commits.
+- **A blocked head is cheap to retry.** Admission retries the queue head every step until it
+  fits. `tryAcquire` first checks the best case — every block the lookup may match is a hit on a
+  block someone else holds — and refuses without hashing when even that does not fit. Otherwise
+  the head's chain hashes are kept on the request (`ScheduledRequest.knownPrefix()`,
+  `PrefixHashes`) until a preemption changes its known tokens, so a retry is map probes and token
+  comparisons, never SHA-256 again.
+- **Freed blocks stay cached.** At refcount zero a hashed block joins an LRU eviction queue on the
+  pool and still counts as free. Allocation takes unhashed free blocks first, then evicts from the
+  head of the queue, dropping the hash. A lease frees its blocks last to first, so a sequence's
+  tail is evicted before its head — a chain is reachable only from its first block. A block with
+  any reference is never evicted, by allocation or by `evict`. This replaces the earlier pinned
+  entries and their `--prefix-cache-entries` bound: the pool is the bound.
+- **Counted in tokens**: `PREFIX_CACHE_QUERIES` (known tokens per admission) and
+  `PREFIX_CACHE_HITS` (tokens reused), so the hit rate is their ratio; `PREFIX_BLOCKS_REUSED`
+  stays.
+
+None of this changes a device array or the table's identity: a hit only writes existing block
+ids into table entries, and the table is republished as on any lease change.
+
+The single-session server path (`InferenceService`, #304) reuses its one session's private KV
+when a request extends the previous one token for token. It does not use a block pool, so it
+does not share this mechanism; bringing it onto the pool is a follow-up.
 
 ### Which topology gets a shared pool
 

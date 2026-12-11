@@ -17,6 +17,15 @@ properties are now `-Djitllm.*`.
   which re-feeds its prompt and generated tokens on readmission. Greedy output is unchanged
   and no token is emitted twice. Counted in the new `REQUESTS_PREEMPTED` metric. The earlier
   whole-budget reservation stays available as `KvAllocation.WHOLE_BUDGET`.
+- Automatic prefix caching for `LLMEngine`, after vLLM v1: every full KV block is registered
+  under a SHA-256 chain hash of the tokens up to it, and a request reuses the longest cached run
+  of leading blocks instead of computing them again — across requests, across chat turns, and
+  for a preempted request's own blocks on readmission. Freed blocks keep their hash and are
+  evicted least recently used only when the pool needs them, so the cache costs no capacity.
+  On by default for `serve --continuous-batching`; `--no-prefix-caching` turns it off, and
+  `--prefix-cache-entries N` is deprecated (0 = off, positive = on). New metrics
+  `PREFIX_CACHE_QUERIES` and `PREFIX_CACHE_HITS`, in tokens. `KvCacheManager.enablePrefixCache(int)`
+  is deprecated for `enablePrefixCaching()`, and `rememberPrefix` is replaced by `cacheFullBlocks`.
 
 ## [3.1.1] - 2026-12-10
 

@@ -27,20 +27,16 @@ record ServerOptions(
         int port,
         int batchSlots,
         int maxQueuedRequests,
-        int prefixCacheEntries) {
+        boolean prefixCaching) {
     // The checks use the parameter, not continuousBatching(): in a compact constructor the
     // fields are not assigned until it returns, so the accessor would read the default.
     ServerOptions {
         if (host.isBlank() || port < 0 || port > 65535)
             throw new IllegalArgumentException("Expected a nonempty --host and --port in 0..65535");
-        if (batchSlots < 1 || maxQueuedRequests < 1 || prefixCacheEntries < 0)
-            throw new IllegalArgumentException(
-                    "Invalid server concurrency or queue/cache capacity");
+        if (batchSlots < 1 || maxQueuedRequests < 1)
+            throw new IllegalArgumentException("Invalid server concurrency or queue capacity");
         if (batchSlots > 1 && !model.gpu())
             throw new IllegalArgumentException("--continuous-batching requires --gpu");
-        if (batchSlots <= 1 && prefixCacheEntries > 0)
-            throw new IllegalArgumentException(
-                    "--prefix-cache-entries requires --continuous-batching");
         if (batchSlots > 1
                 && (Boolean.getBoolean("jitllm.withPrefillDecode")
                         || Integer.getInteger("jitllm.prefillBatchSize", 1) > 1
@@ -84,7 +80,11 @@ record ServerOptions(
         // 0 serves the model's own context, as ModelOptions and the loaders define it.
         int port = 8080, context = 0, batchSlots = 1;
         int queued = Integer.getInteger("server.maxQueuedRequests", 64);
-        int prefixes = Integer.getInteger("server.prefixCacheEntries", 0);
+        // Automatic prefix caching is on with continuous batching unless turned off. The old
+        // entry count only says on (N > 0) or off (0) now: the pool bounds the cache.
+        Integer legacyEntries = Integer.getInteger("server.prefixCacheEntries");
+        boolean prefixCaching = legacyEntries == null || legacyEntries > 0;
+        boolean prefixEntriesGiven = false;
         boolean gpu = Boolean.getBoolean("use.tornadovm"), contextSet = false;
         for (int i = 0; i < args.length; i++) {
             String option = args[i];
@@ -140,6 +140,14 @@ record ServerOptions(
                     System.setProperty("jitllm.cudaGraphs", "false");
                     continue;
                 }
+                case "--no-prefix-caching" -> {
+                    prefixCaching = false;
+                    continue;
+                }
+                case "--prefix-caching" -> {
+                    prefixCaching = true;
+                    continue;
+                }
                 case "--with-prefill-decode" -> {
                     System.setProperty("jitllm.withPrefillDecode", "true");
                     continue;
@@ -177,7 +185,19 @@ record ServerOptions(
                         System.err.println(option + " is deprecated; use --continuous-batching.");
                 }
                 case "--max-queued-requests" -> queued = Integer.parseInt(value);
-                case "--prefix-cache-entries" -> prefixes = Integer.parseInt(value);
+                case "--prefix-cache-entries" -> {
+                    int entries = Integer.parseInt(value);
+                    if (entries < 0)
+                        throw new IllegalArgumentException(
+                                "--prefix-cache-entries must not be negative");
+                    prefixCaching = entries > 0;
+                    prefixEntriesGiven = true;
+                    System.err.println(
+                            "--prefix-cache-entries is deprecated: prefix caching is automatic"
+                                    + " with --continuous-batching and bounded by the KV pool."
+                                    + " A positive value keeps it on, 0 turns it off; use"
+                                    + " --no-prefix-caching instead.");
+                }
                 case "--batch-prefill-size" -> {
                     int width = Integer.parseInt(value);
                     if (width < 1)
@@ -189,7 +209,15 @@ record ServerOptions(
             }
         }
         if (path == null) throw new IllegalArgumentException("serve requires --model");
+        if (prefixEntriesGiven && prefixCaching && batchSlots <= 1)
+            throw new IllegalArgumentException(
+                    "--prefix-cache-entries requires --continuous-batching");
         return new ServerOptions(
-                new ModelRunConfig(path, context, gpu), host, port, batchSlots, queued, prefixes);
+                new ModelRunConfig(path, context, gpu),
+                host,
+                port,
+                batchSlots,
+                queued,
+                prefixCaching);
     }
 }

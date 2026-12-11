@@ -41,6 +41,8 @@ public final class KvLease implements AutoCloseable {
     private final long generation;
     private final KvStorage storage;
     private int prefilledTokens;
+    private int hashedBlocks;
+    private BlockHash chainHash = BlockHash.ROOT;
     private boolean closed;
 
     KvLease(
@@ -121,6 +123,21 @@ public final class KvLease implements AutoCloseable {
 
     void prefilledTokens(int tokens) {
         this.prefilledTokens = tokens;
+    }
+
+    /** Leading blocks of this lease already registered in, or taken from, the prefix cache. */
+    int hashedBlocks() {
+        return hashedBlocks;
+    }
+
+    /** The chain hash of the last of those blocks, or {@link BlockHash#ROOT}. */
+    BlockHash chainHash() {
+        return chainHash;
+    }
+
+    void chain(int hashedBlocks, BlockHash chainHash) {
+        this.hashedBlocks = hashedBlocks;
+        this.chainHash = chainHash;
     }
 
     public boolean isClosed() {
