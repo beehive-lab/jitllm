@@ -4,6 +4,7 @@ import java.util.EnumSet;
 import java.util.Optional;
 import java.util.Set;
 import org.beehive.jitllm.backend.tornado.Fp16KeyValueSupport.Combination;
+import org.beehive.jitllm.backend.tornado.layers.PrefillFragments;
 import org.beehive.jitllm.backend.tornado.plan.components.SingleTokenForwardPlanComponents;
 import org.beehive.jitllm.backend.tornado.plan.components.gptoss.GptOssPlanComponents;
 import org.beehive.jitllm.inference.state.GptOssState;
@@ -42,22 +43,31 @@ public final class GptOssPlanProvider implements TornadoPlanProvider {
         return new GptOssPlanComponents(PlanStates.expect(GptOssState.class, state, ID), model);
     }
 
-    /** The batched prefill runs its projections on CUDA int8 tensor cores. */
+    /**
+     * The batched prefill runs its projections on CUDA int8 tensor cores, or on HIP on matrix
+     * fragments ({@link PrefillFragments}).
+     */
     @Override
     public Optional<String> batchPrefillUnsupported(Combination c) {
-        return BackendId.CUDA.equals(c.backend()) && c.tensorCores()
+        boolean cuda = BackendId.CUDA.equals(c.backend()) && c.tensorCores();
+        boolean hip = BackendId.of("hip").equals(c.backend()) && PrefillFragments.enabled();
+        return cuda || hip
                 ? Optional.empty()
                 : Optional.of(
                         "the gpt-oss batched prefill runs its projections on CUDA int8 tensor"
-                                + " cores, which this device does not have");
+                                + " cores or HIP matrix fragments, which this device does not"
+                                + " have");
     }
 
-    /** The gpt-oss kernels reduce with warp shuffles, which only the CUDA backend lowers. */
+    /**
+     * The gpt-oss kernels reduce with 32-lane warp shuffles, which the CUDA backend lowers and the
+     * HIP backend lowers on devices with 32-lane subgroups.
+     */
     @Override
     public Optional<String> deviceUnsupported(BackendId backend) {
-        return BackendId.CUDA.equals(backend)
+        return BackendId.CUDA.equals(backend) || BackendId.of("hip").equals(backend)
                 ? Optional.empty()
-                : Optional.of("the gpt-oss layers are written for the CUDA backend");
+                : Optional.of("the gpt-oss layers are written for the CUDA and HIP backends");
     }
 
     /** The decode and batched-prefill kernels read and write either cache representation. */
