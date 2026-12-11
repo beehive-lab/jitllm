@@ -6,6 +6,13 @@ on:
   pull_request:
     branches: [ main ]
     types: [opened, synchronize, reopened]
+    # A pull request that changes only documentation builds and runs nothing new.
+    paths-ignore:
+      - '**/*.md'
+      - 'docs/**'
+      - 'LICENSE'
+      - 'NOTICE'
+      - 'CITATION.cff'
   workflow_dispatch:
     inputs:
       tornadovm_ref:
@@ -14,6 +21,13 @@ on:
           resolves upstream develop's head, as every automatic run does.
         required: false
         default: ''
+
+# A new push to a pull request supersedes the run still going for the previous one: with two
+# self-hosted runners, an outdated run otherwise holds the queue for every run behind it. Pushes
+# to main are never cancelled, since each one records performance history.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   JAVA_VERSION: 21.0.2-open
