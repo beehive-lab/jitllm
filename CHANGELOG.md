@@ -8,6 +8,12 @@ Releases up to and including 1.0.0 of 2026-07-28 are GPULlama3.java releases (ar
 `llama-tornado` and `llamaTornado` launchers are now `jitllm` and `jitllm4j`, and `-Dllama.*`
 properties are now `-Djitllm.*`.
 
+## [Unreleased]
+
+### Other Changes
+
+- [feat][bench] `jitllm bench serve`: an OpenAI-API load generator after `vllm bench serve` (random, fixed and ShareGPT prompts, `--shared-prefix-len`, Poisson `--request-rate`, `--max-concurrency`), reporting throughput, TTFT/TPOT/ITL/E2EL mean, median and percentiles, goodput under `--goodput` SLOs, `/metrics` deltas when the server has them, and JSON with `--save-result`
+
 ## [3.1.1] - 2026-12-10
 
 ### Other Changes

@@ -179,6 +179,8 @@ Per-backend support and multi-GPU splits: [models-and-backends.md](docs/architec
 ./jitllm chat  -m model.gguf --gpu                              # terminal conversation
 ./jitllm serve -m model.gguf --gpu --port 8080                  # OpenAI-compatible API on 127.0.0.1
 ./jitllm bench -m model.gguf --gpu --pp 512 --tg 128            # llama-bench-style pp/tg table
+./jitllm bench serve --base-url http://127.0.0.1:8080 \
+    --num-prompts 32 --max-concurrency 4                        # load-test a running server
 ./jitllm pull  unsloth/Qwen3-0.6B-GGUF:Q8_0                     # download from Hugging Face, print the path
 ```
 
@@ -195,6 +197,14 @@ TornadoVM SDK built with it (`--hip --tornadovm-sdk`, see [Building from source]
 TornadoVM compiles its kernels with hipRTC, so `ROCM_PATH` must name a ROCm 7 install, and the KV cache
 is FP32 (`--fp32-kv-cache`), as on OpenCL on a non-NVIDIA GPU. `-v` prints the run configuration, memory plan and
 startup timings. `./jitllm COMMAND --help` lists every option.
+
+`jitllm bench serve` is a load generator for a running OpenAI-compatible server (`jitllm serve`, vLLM,
+llama.cpp), modelled on `vllm bench serve`: random, fixed or ShareGPT prompts (`--dataset-path`), a
+shared system prompt (`--shared-prefix-len`), Poisson arrivals (`--request-rate`, `--seed`) under
+`--max-concurrency`, and a report of throughput and TTFT/TPOT/ITL/E2EL mean, median and `--percentiles`,
+with goodput for `--goodput ttft:MS tpot:MS` and JSON from `--save-result`. It loads no model;
+`./jitllm bench serve --help` lists its options and
+[verification.md](docs/architecture/verification.md#serving-benchmark) how it measures.
 
 <p align="center"><img src="docs/inter-output.gif" alt="jitllm chat on an RTX 5090, with nvtop showing GPU use" width="800"></p>
 

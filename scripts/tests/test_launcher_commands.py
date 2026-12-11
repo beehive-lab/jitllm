@@ -210,6 +210,26 @@ class Commands(unittest.TestCase):
         self.assertIn("--cpu", self.java_args("bench", "-m", "stub.gguf"))
         self.reject("bench", "-m", "stub.gguf", "--depth", "-1")
 
+    def test_bench_serve_runs_the_load_generator_on_a_plain_jvm(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as root:
+            os.makedirs(os.path.join(root, "target"))
+            jar = os.path.join(root, "target", "jitllm-9.9.9-SNAPSHOT.jar")
+            open(jar, "w").close()
+            cmd = launcher.bench_serve_command(
+                ["--base-url", "http://localhost:8090", "--num-prompts", "4", "--goodput", "ttft:500"],
+                "/opt/jdk", root)
+        self.assertEqual(["/opt/jdk/bin/java", "-cp", jar,
+                          "org.beehive.jitllm.integration.cli.BenchServeCommand",
+                          "--base-url", "http://localhost:8090", "--num-prompts", "4",
+                          "--goodput", "ttft:500"], cmd)
+        # No TornadoVM argument file, heap sizing or model: it is an HTTP client.
+        self.assertFalse(any(arg.startswith("@") or arg.startswith("-Xm") for arg in cmd))
+        stdout = io.StringIO()
+        with redirect_stdout(stdout), self.assertRaises(SystemExit):
+            launcher.parse_cli_args(["--help"])
+        self.assertIn("bench serve", stdout.getvalue())
+
     def test_focused_help_and_global_help(self):
         for command in ("run", "chat", "serve", "bench"):
             help_text = launcher.create_parser(command).format_help()
