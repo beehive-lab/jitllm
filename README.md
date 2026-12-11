@@ -200,6 +200,7 @@ startup timings. `./jitllm COMMAND --help` lists every option.
 
 `jitllm serve` exposes `/v1/chat/completions`, `/v1/completions` and `/v1/models`, with streaming,
 and Prometheus metrics on `GET /metrics` (vLLM's names under a `jitllm:` prefix; `--no-metrics` turns them off).
+[examples/prometheus](examples/prometheus/) runs Prometheus and a Grafana dashboard against it with one `docker compose up`.
 `--continuous-batching N` (experimental) decodes up to N requests together.
 
 ### Java

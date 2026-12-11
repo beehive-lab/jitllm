@@ -1,0 +1,11 @@
+global:
+  scrape_interval: 5s
+  evaluation_interval: 5s
+
+scrape_configs:
+  - job_name: jitllm
+    metrics_path: /metrics
+    static_configs:
+      # jitllm serve on the host. It must listen on an address the container can reach
+      # (--host 0.0.0.0); the default 127.0.0.1 is not reachable from docker on Linux.
+      - targets: ["host.docker.internal:8080"]

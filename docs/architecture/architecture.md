@@ -196,6 +196,9 @@ producers. Recording is lock-free (`LongAdder`s); a scrape never stops it. Colle
 default and costs a few counter increments per token; `--no-metrics` (or
 `-Djitllm.server.metrics=false`) turns it and the endpoint off.
 
+[examples/prometheus](../../examples/prometheus/) is a ready Prometheus and Grafana setup for
+these metrics: a scrape config, a provisioned dashboard with the panels above, and a load script.
+
 ## Words that mean more than one thing
 
 | Term | Say instead |
