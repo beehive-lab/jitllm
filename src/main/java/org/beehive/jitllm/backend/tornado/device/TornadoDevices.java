@@ -228,6 +228,20 @@ public final class TornadoDevices {
                 capabilities.add(DeviceCapability.PACKED_INTEGER_DOT);
             }
         }
+        if (type.name().equals("HIP")) {
+            // AMD GPUs through TornadoVM's HIP backend. The KernelContext MMA API lowers to MFMA
+            // (CDNA) and WMMA (RDNA3/4), and shuffles keep a 32-lane warp on 64-lane wavefronts,
+            // but no grant here has passed the CPU-parity gates on AMD hardware yet, so none is
+            // given by default: the scalar kernels are correct everywhere. Each one is granted
+            // explicitly, by its name, as it is validated:
+            //   -Djitllm.hip.capabilities=tensor-core-mma,packed-integer-dot,...
+            String granted = System.getProperty("jitllm.hip.capabilities", "");
+            for (String c : granted.split(",")) {
+                if (!c.isBlank()) {
+                    capabilities.add(DeviceCapability.of(c.trim()));
+                }
+            }
+        }
         capabilities.add(DeviceCapability.SPLIT_KV_ATTENTION);
         if (name.contains("nvidia") || name.contains("cuda")) {
             capabilities.add(DeviceCapability.SINGLE_PASS_RMS);
