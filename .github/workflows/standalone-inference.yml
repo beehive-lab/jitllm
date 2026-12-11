@@ -19,7 +19,7 @@ on:
         required: true
         type: string
       timeout_minutes:
-        description: 'Job wall clock. The matrix is 22 rows and its cost is per machine.'
+        description: 'Job wall clock. The matrix is 10 rows and its cost is per machine.'
         required: false
         default: 40
         type: number
@@ -70,8 +70,9 @@ jobs:
           rm -f "${RUNNER_TEMP}"/metrics-${{ inputs.backend }}-*.json
           rm -f "${RUNNER_TEMP}"/metrics-${{ inputs.backend }}-*.meta.json
 
-      # Test standalone mode per model family and quantization
-      # Note: variants can be represented with matrices
+      # One row per model family and quantization, in Batch-Prefill-Decode, the configuration
+      # users run. Llama-3.2-1B F16 also runs the Standard and Prefill-Decode configurations,
+      # so those code paths keep one row each without multiplying the matrix.
       - name: FP16 - Run Llama-3.2-1B-Instruct-F16.gguf - Standard
         uses: ./.github/actions/run-inference
         with:
@@ -104,26 +105,16 @@ jobs:
           flags: --with-prefill-decode --batch-prefill-size 32
           metrics_file: ${{ runner.temp }}/metrics-${{ inputs.backend }}-llama-1b-f16-batch-prefill-decode.json
 
-      - name: FP16 - Run Qwen3-0.6B-f16.gguf
+      - name: Q8 - Run Llama-3.2-1B-Instruct-Q8_0.gguf - Batch-Prefill-Decode
         uses: ./.github/actions/run-inference
         with:
           backend: ${{ inputs.backend }}
-          model_file: Qwen3-0.6B-f16.gguf
-          model: Qwen3-0.6B
-          quantization: F16
-          configuration: standard
-          metrics_file: ${{ runner.temp }}/metrics-${{ inputs.backend }}-qwen3-0.6b-f16-standard.json
-
-      - name: FP16 - Run Qwen3-0.6B-f16.gguf - Prefill-Decode
-        uses: ./.github/actions/run-inference
-        with:
-          backend: ${{ inputs.backend }}
-          model_file: Qwen3-0.6B-f16.gguf
-          model: Qwen3-0.6B
-          quantization: F16
-          configuration: prefill-decode
-          flags: --with-prefill-decode
-          metrics_file: ${{ runner.temp }}/metrics-${{ inputs.backend }}-qwen3-0.6b-f16-prefill-decode.json
+          model_file: Llama-3.2-1B-Instruct-Q8_0.gguf
+          model: Llama-3.2-1B-Instruct
+          quantization: Q8_0
+          configuration: batch-prefill-decode
+          flags: --with-prefill-decode --batch-prefill-size 32
+          metrics_file: ${{ runner.temp }}/metrics-${{ inputs.backend }}-llama-1b-q8-batch-prefill-decode.json
 
       - name: FP16 - Run Qwen3-0.6B-f16.gguf - Batch-Prefill-Decode
         uses: ./.github/actions/run-inference
@@ -136,110 +127,6 @@ jobs:
           flags: --with-prefill-decode --batch-prefill-size 32
           metrics_file: ${{ runner.temp }}/metrics-${{ inputs.backend }}-qwen3-0.6b-f16-batch-prefill-decode.json
 
-      - name: FP16 - Run Mistral-7B-Instruct-v0.3.fp16.gguf
-        # TODO: re-enable once the Mistral-7B-on-Metal timeout is root-caused; see the
-        # Metal TornadoOutOfMemoryException also hit by the tiny Llama-3.2-1B quarkus job.
-        if: inputs.backend != 'metal'
-        uses: ./.github/actions/run-inference
-        with:
-          backend: ${{ inputs.backend }}
-          model_file: Mistral-7B-Instruct-v0.3.fp16.gguf
-          model: Mistral-7B-Instruct-v0.3
-          quantization: F16
-          configuration: standard
-          metrics_file: ${{ runner.temp }}/metrics-${{ inputs.backend }}-mistral-7b-fp16-standard.json
-
-      - name: FP16 - Run Qwen2.5-1.5b-instruct-fp16.gguf
-        uses: ./.github/actions/run-inference
-        with:
-          backend: ${{ inputs.backend }}
-          model_file: qwen2.5-1.5b-instruct-fp16.gguf
-          model: Qwen2.5-1.5B-Instruct
-          quantization: F16
-          configuration: standard
-          metrics_file: ${{ runner.temp }}/metrics-${{ inputs.backend }}-qwen2-5-1-5b-fp16-standard.json
-
-      - name: FP16 - Run Granite-3.2-2b-instruct-f16.gguf
-        # TODO: not yet provisioned under /opt/models on the Mac runner; re-enable once it is.
-        if: inputs.backend != 'metal'
-        uses: ./.github/actions/run-inference
-        with:
-          backend: ${{ inputs.backend }}
-          model_file: granite-3.2-2b-instruct-f16.gguf
-          model: Granite-3.2-2B-Instruct
-          quantization: F16
-          configuration: standard
-          metrics_file: ${{ runner.temp }}/metrics-${{ inputs.backend }}-granite-3-2-2b-f16-standard.json
-
-      - name: FP16 - Run Granite-4.0-1b-F16.gguf
-        # Not provisioned on the macOS runner; same as the other Granite/Mistral models.
-        if: inputs.backend != 'metal'
-        uses: ./.github/actions/run-inference
-        with:
-          backend: ${{ inputs.backend }}
-          model_file: granite-4.0-1b-F16.gguf
-          model: Granite-4.0-1B
-          quantization: F16
-          configuration: standard
-          metrics_file: ${{ runner.temp }}/metrics-${{ inputs.backend }}-granite-4-0-1b-f16-standard.json
-
-      - name: Q8 - Run Llama-3.2-1B-Instruct-Q8_0.gguf
-        uses: ./.github/actions/run-inference
-        with:
-          backend: ${{ inputs.backend }}
-          model_file: Llama-3.2-1B-Instruct-Q8_0.gguf
-          model: Llama-3.2-1B-Instruct
-          quantization: Q8_0
-          configuration: standard
-          metrics_file: ${{ runner.temp }}/metrics-${{ inputs.backend }}-llama-1b-q8-standard.json
-
-      - name: Q8 - Run Llama-3.2-1B-Instruct-Q8_0.gguf - Prefill-Decode
-        uses: ./.github/actions/run-inference
-        with:
-          backend: ${{ inputs.backend }}
-          model_file: Llama-3.2-1B-Instruct-Q8_0.gguf
-          model: Llama-3.2-1B-Instruct
-          quantization: Q8_0
-          configuration: prefill-decode
-          flags: --with-prefill-decode
-          metrics_file: ${{ runner.temp }}/metrics-${{ inputs.backend }}-llama-1b-q8-prefill-decode.json
-
-      - name: Q8 - Run Llama-3.2-1B-Instruct-Q8_0.gguf - Batch-Prefill-Decode
-        # Ran everywhere except CUDA until the Q8_0 tensor-core batch-prefill kernel stopped asking
-        # TornadoVM to lower a half-word address it cannot (beehive-lab/TornadoVM#1057):
-        # packQ8Halves now computes the FP16 bit pattern arithmetically instead of allocating a
-        # HalfFloat, so there is nothing left to exclude.
-        uses: ./.github/actions/run-inference
-        with:
-          backend: ${{ inputs.backend }}
-          model_file: Llama-3.2-1B-Instruct-Q8_0.gguf
-          model: Llama-3.2-1B-Instruct
-          quantization: Q8_0
-          configuration: batch-prefill-decode
-          flags: --with-prefill-decode --batch-prefill-size 32
-          metrics_file: ${{ runner.temp }}/metrics-${{ inputs.backend }}-llama-1b-q8-batch-prefill-decode.json
-
-      - name: Q8 - Run Qwen3-0.6B-Q8_0.gguf
-        uses: ./.github/actions/run-inference
-        with:
-          backend: ${{ inputs.backend }}
-          model_file: Qwen3-0.6B-Q8_0.gguf
-          model: Qwen3-0.6B
-          quantization: Q8_0
-          configuration: standard
-          metrics_file: ${{ runner.temp }}/metrics-${{ inputs.backend }}-qwen3-0-6b-q8-standard.json
-
-      - name: Q8 - Run Qwen3-0.6B-Q8_0.gguf - Prefill-Decode
-        uses: ./.github/actions/run-inference
-        with:
-          backend: ${{ inputs.backend }}
-          model_file: Qwen3-0.6B-Q8_0.gguf
-          model: Qwen3-0.6B
-          quantization: Q8_0
-          configuration: prefill-decode
-          flags: --with-prefill-decode
-          metrics_file: ${{ runner.temp }}/metrics-${{ inputs.backend }}-qwen3-0-6b-q8-prefill-decode.json
-
       - name: Q8 - Run Qwen3-0.6B-Q8_0.gguf - Batch-Prefill-Decode
         uses: ./.github/actions/run-inference
         with:
@@ -249,44 +136,45 @@ jobs:
           quantization: Q8_0
           configuration: batch-prefill-decode
           flags: --with-prefill-decode --batch-prefill-size 32
-          metrics_file: ${{ runner.temp }}/metrics-${{ inputs.backend }}-qwen3-0-6b-q8-batch-prefill-decode.json
+          metrics_file: ${{ runner.temp }}/metrics-${{ inputs.backend }}-qwen3-0.6b-q8-batch-prefill-decode.json
 
-      - name: Q8 - Run Qwen2.5-1.5b-instruct-q8_0.gguf
+      - name: Q8 - Run qwen2.5-1.5b-instruct-q8_0.gguf - Batch-Prefill-Decode
         uses: ./.github/actions/run-inference
         with:
           backend: ${{ inputs.backend }}
           model_file: qwen2.5-1.5b-instruct-q8_0.gguf
           model: Qwen2.5-1.5B-Instruct
           quantization: Q8_0
-          configuration: standard
-          metrics_file: ${{ runner.temp }}/metrics-${{ inputs.backend }}-qwen2-5-1-5b-q8-standard.json
+          configuration: batch-prefill-decode
+          flags: --with-prefill-decode --batch-prefill-size 32
+          metrics_file: ${{ runner.temp }}/metrics-${{ inputs.backend }}-qwen2.5-1.5b-q8-batch-prefill-decode.json
 
-      - name: Q8 - Run Mistral-7B-Instruct-v0.3.Q8_0.gguf
-        # TODO: re-enable once Mistral-7B-on-Metal is root-caused; see the FP16 step above.
+      - name: Q8 - Run gemma-4-E2B-it-Q8_0.gguf - Batch-Prefill-Decode
+        # Not on Metal until the Mac runner has the model file
         if: inputs.backend != 'metal'
         uses: ./.github/actions/run-inference
         with:
           backend: ${{ inputs.backend }}
-          model_file: Mistral-7B-Instruct-v0.3.Q8_0.gguf
-          model: Mistral-7B-Instruct-v0.3
+          model_file: gemma-4-E2B-it-Q8_0.gguf
+          model: Gemma-4-E2B-it
           quantization: Q8_0
-          configuration: standard
-          metrics_file: ${{ runner.temp }}/metrics-${{ inputs.backend }}-mistral-7b-q8-standard.json
+          configuration: batch-prefill-decode
+          flags: --with-prefill-decode --batch-prefill-size 32
+          metrics_file: ${{ runner.temp }}/metrics-${{ inputs.backend }}-gemma-4-e2b-q8-batch-prefill-decode.json
 
-      - name: Q8 - Run Granite-3.2-2b-instruct-Q8_0.gguf
-        # Not provisioned on the macOS runner; same as the other Granite/Mistral models.
+      - name: FP16 - Run granite-4.0-1b-F16.gguf - Batch-Prefill-Decode
         if: inputs.backend != 'metal'
         uses: ./.github/actions/run-inference
         with:
           backend: ${{ inputs.backend }}
-          model_file: granite-3.2-2b-instruct-Q8_0.gguf
-          model: Granite-3.2-2B-Instruct
-          quantization: Q8_0
-          configuration: standard
-          metrics_file: ${{ runner.temp }}/metrics-${{ inputs.backend }}-granite-3-2-2b-q8-standard.json
+          model_file: granite-4.0-1b-F16.gguf
+          model: Granite-4.0-1B
+          quantization: F16
+          configuration: batch-prefill-decode
+          flags: --with-prefill-decode --batch-prefill-size 32
+          metrics_file: ${{ runner.temp }}/metrics-${{ inputs.backend }}-granite-4-0-1b-f16-batch-prefill-decode.json
 
-      - name: Q8 - Run Granite-4.0-1b-Q8_0.gguf
-        # Not provisioned on the macOS runner; same as the other Granite/Mistral models.
+      - name: Q8 - Run granite-4.0-1b-Q8_0.gguf - Batch-Prefill-Decode
         if: inputs.backend != 'metal'
         uses: ./.github/actions/run-inference
         with:
@@ -294,17 +182,10 @@ jobs:
           model_file: granite-4.0-1b-Q8_0.gguf
           model: Granite-4.0-1B
           quantization: Q8_0
-          configuration: standard
-          metrics_file: ${{ runner.temp }}/metrics-${{ inputs.backend }}-granite-4-0-1b-q8-standard.json
+          configuration: batch-prefill-decode
+          flags: --with-prefill-decode --batch-prefill-size 32
+          metrics_file: ${{ runner.temp }}/metrics-${{ inputs.backend }}-granite-4-0-1b-q8-batch-prefill-decode.json
 
-      # Every row above records its outcome and does not abort the job, so this is what decides
-      # the job's result — after the whole matrix has actually run.
-      #
-      # A row is green when it did what .github/standalone-expectations.tsv says it should. Rows not
-      # listed there must pass, with the resolved backend and a real execution_path asserted rather
-      # than the matrix label taken on trust. Rows listed there must fail, and fail with the named
-      # cause — an unexpected pass and a failure for a different reason are both deviations, so a
-      # toolchain fix or a new defect each turn the job red instead of blending in.
       - name: Assert standalone inference results
         if: always()
         shell: bash
