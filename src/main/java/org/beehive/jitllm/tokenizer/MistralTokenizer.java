@@ -194,4 +194,17 @@ public class MistralTokenizer implements Tokenizer {
         }
         return sb.toString();
     }
+
+    @Override
+    public int vocabularySize() {
+        return vocabulary.size();
+    }
+
+    @Override
+    public byte[] tokenBytes(int tokenIndex) {
+        if (getTokenType(tokenIndex) != 1 && getTokenType(tokenIndex) != 6) {
+            return null;
+        }
+        return TokenPieces.sentencePiece(vocabulary.get(tokenIndex));
+    }
 }

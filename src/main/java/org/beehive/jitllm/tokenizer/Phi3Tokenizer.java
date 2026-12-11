@@ -193,4 +193,17 @@ public class Phi3Tokenizer implements Tokenizer {
         // Replace SPM underscore with space
         return sb.toString().replace(SPM_UNDERSCORE, " ");
     }
+
+    @Override
+    public int vocabularySize() {
+        return vocabulary.size();
+    }
+
+    @Override
+    public byte[] tokenBytes(int tokenIndex) {
+        if (isSpecialToken(tokenIndex)) {
+            return null;
+        }
+        return TokenPieces.sentencePiece(vocabulary.get(tokenIndex));
+    }
 }
