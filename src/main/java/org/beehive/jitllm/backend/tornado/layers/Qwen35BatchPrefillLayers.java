@@ -998,8 +998,7 @@ public class Qwen35BatchPrefillLayers
         this.feedForward = feedForward;
         Optional<MlxPrefill> mlxPrefill =
                 feedForward == null
-                        ? Qwen35MlxPrefill.resolve(
-                                state.executionPolicy(), weights.dataType(), config)
+                        ? Qwen35MlxPrefill.resolve(state.executionPolicy(), weights, config)
                         : Optional.empty();
         if (mlxPrefill.isPresent() && family.isNarrow()) {
             // Its MLX buffers and weight copies are sized to the plan's rows.

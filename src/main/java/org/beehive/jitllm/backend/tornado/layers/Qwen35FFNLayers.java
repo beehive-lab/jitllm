@@ -2095,7 +2095,7 @@ public class Qwen35FFNLayers
     private boolean mlxPrefill() {
         return feedForward == null
                 && Qwen35MlxPrefill.replacesProjections(
-                        qwen35State.executionPolicy(), weights.dataType(), config);
+                        qwen35State.executionPolicy(), weights, config);
     }
 
     /** A tensor's device array, in whatever representation it is retained in. */

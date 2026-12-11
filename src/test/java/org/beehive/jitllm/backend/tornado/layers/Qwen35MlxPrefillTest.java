@@ -18,12 +18,17 @@
 package org.beehive.jitllm.backend.tornado.layers;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
 import org.beehive.jitllm.backend.tornado.memory.BatchPrefillWorkspace;
 import org.beehive.jitllm.backend.tornado.ops.nativelib.apple.MlxPrefill;
+import org.beehive.jitllm.backend.tornado.tensor.TornadoTensor;
+import org.beehive.jitllm.format.GGMLType;
+import org.beehive.jitllm.inference.weights.tornado.Qwen35TornadoWeights;
 import org.beehive.jitllm.model.qwen35.Qwen35Configuration;
 import org.beehive.jitllm.runtime.tensor.DataType;
+import org.beehive.jitllm.runtime.tensor.Shape;
 import org.junit.Test;
 
 /**
@@ -62,5 +67,73 @@ public class Qwen35MlxPrefillTest {
                 FP16Projections.residentBytes(projections)
                         - MlxPrefill.affineBytes(DataType.Q8_0, projections),
                 ws.residentBytes() - ws.perChunkBytes());
+    }
+
+    /** A tensor that only says what it holds. */
+    private static TornadoTensor tensor(DataType type) {
+        return new TornadoTensor(Shape.of(1)) {
+            @Override
+            @SuppressWarnings("deprecation")
+            public GGMLType type() {
+                throw new UnsupportedOperationException();
+            }
+
+            @Override
+            public DataType dataType() {
+                return type;
+            }
+        };
+    }
+
+    private static TornadoTensor[] layers(int n, DataType type) {
+        TornadoTensor[] tensors = new TornadoTensor[n];
+        java.util.Arrays.fill(tensors, tensor(type));
+        return tensors;
+    }
+
+    /** Q4_0 projections everywhere, with {@code ffnDown} as given. */
+    private static Qwen35TornadoWeights q4_0Weights(int n, TornadoTensor[] ffnDown) {
+        TornadoTensor[] q = layers(n, DataType.Q4_0);
+        return new Qwen35TornadoWeights(
+                n,
+                null,
+                null,
+                null,
+                q,
+                ffnDown,
+                q,
+                null,
+                null,
+                null,
+                null,
+                q,
+                q,
+                q,
+                q,
+                null,
+                null,
+                q,
+                q,
+                null,
+                q,
+                q,
+                null,
+                null,
+                null,
+                q,
+                DataType.Q4_0);
+    }
+
+    @Test
+    public void aProjectionOfAnotherTypeKeepsTheJitPrefill() {
+        Qwen35Configuration config = qwen35_0_8b();
+        int n = config.numberOfLayers();
+        assertTrue(
+                Qwen35MlxPrefill.projectionsAre(
+                        DataType.Q4_0, q4_0Weights(n, layers(n, DataType.Q4_0)), config));
+        // As Qwen3.5 Q4_0 files ship it: the first layers' ffn_down in Q4_1.
+        TornadoTensor[] down = layers(n, DataType.Q4_0);
+        down[0] = tensor(DataType.Q4_1);
+        assertFalse(Qwen35MlxPrefill.projectionsAre(DataType.Q4_0, q4_0Weights(n, down), config));
     }
 }

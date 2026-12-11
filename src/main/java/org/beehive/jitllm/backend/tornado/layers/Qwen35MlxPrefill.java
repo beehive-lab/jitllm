@@ -67,8 +67,8 @@ import uk.ac.manchester.tornado.api.types.arrays.HalfFloatArray;
  * <p><b>Weights.</b> Each joined matrix in MLX's form ({@link MlxPrefill#projections()}): Q8_0 or
  * Q4_0 decoded once into FP16, or repacked into MLX's affine format. The prefill graphs then bind
  * none of the model's own projections, so the decode graphs upload those themselves ({@link
- * #replacesProjections}). A projection of another type is refused by name rather than run on the
- * JIT kernels, so that answer is never wrong.
+ * #replacesProjections}). If any layer holds a projection of another type (Q4_0 files ship some
+ * {@code ffn_down} in Q4_1), the whole batched prefill keeps the JIT kernels instead.
  *
  * <p><b>Buffers.</b> MLX takes an array only at its exact extent, so every operand and product has
  * its own FP16 buffer of {@code batchSize} rows. Each is uploaded by the first layer graph that
@@ -134,12 +134,59 @@ public final class Qwen35MlxPrefill {
     }
 
     /**
+     * {@link #resolve(ExecutionPolicy, DataType, Qwen35Configuration)} over the loaded weights:
+     * empty as well when any layer's projection is not of the model's weight type, as Q4_0 files
+     * ship some {@code ffn_down} tensors in Q4_1, so the batched prefill keeps the JIT kernels.
+     */
+    public static Optional<MlxPrefill> resolve(
+            ExecutionPolicy policy, Qwen35TornadoWeights weights, Qwen35Configuration config) {
+        return resolve(policy, weights.dataType(), config)
+                .filter(m -> projectionsAre(m.weights(), weights, config));
+    }
+
+    /**
      * Whether the batched prefill under {@code policy} multiplies the projections on MLX, so the
      * decode graphs upload the model's projections rather than bind them from it.
      */
     public static boolean replacesProjections(
-            ExecutionPolicy policy, DataType weights, Qwen35Configuration config) {
+            ExecutionPolicy policy, Qwen35TornadoWeights weights, Qwen35Configuration config) {
         return resolve(policy, weights, config).isPresent();
+    }
+
+    /** Whether every layer's projections MLX would multiply hold {@code type} tensors. */
+    static boolean projectionsAre(
+            DataType type, Qwen35TornadoWeights weights, Qwen35Configuration config) {
+        for (int l = 0; l < config.numberOfLayers(); l++) {
+            TornadoTensor[] projections =
+                    config.isRecurrentLayer(l)
+                            ? new TornadoTensor[] {
+                                weights.ssmQkv[l],
+                                weights.ssmGate[l],
+                                weights.ssmBeta[l],
+                                weights.ssmAlpha[l],
+                                weights.ssmOut[l]
+                            }
+                            : new TornadoTensor[] {
+                                weights.wqLayered[l],
+                                weights.wkLayered[l],
+                                weights.wvLayered[l],
+                                weights.woLayered[l]
+                            };
+            for (TornadoTensor t : projections) {
+                if (t != null && t.dataType() != type) {
+                    return false;
+                }
+            }
+            for (TornadoTensor t :
+                    new TornadoTensor[] {
+                        weights.w1Layered[l], weights.w3Layered[l], weights.w2Layered[l]
+                    }) {
+                if (t != null && t.dataType() != type) {
+                    return false;
+                }
+            }
+        }
+        return true;
     }
 
     public Qwen35MlxPrefill(
@@ -298,7 +345,11 @@ public final class Qwen35MlxPrefill {
                 fixed + MlxPrefill.affineBytes(weights, projections));
     }
 
-    /** Refuses, by name, a projection MLX cannot take in the form it was resolved for. */
+    /**
+     * Refuses, by name, a projection MLX cannot take in the form it was resolved for. A projection
+     * of another type is already turned away by {@link #resolve(ExecutionPolicy,
+     * Qwen35TornadoWeights, Qwen35Configuration)}, so that check only asserts it.
+     */
     private static TornadoTensor[] require(
             MlxPrefill mlx, WeightPrepacking prepacking, String name, TornadoTensor... tensors) {
         for (TornadoTensor t : tensors) {
