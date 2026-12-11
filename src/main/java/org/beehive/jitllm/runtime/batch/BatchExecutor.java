@@ -55,4 +55,15 @@ public interface BatchExecutor {
      * The budget half of "is it finished" stays with the scheduler, which is the half it owns.
      */
     boolean isStopToken(int token);
+
+    /**
+     * Whether this executor honours a non-greedy {@link SlotSampling} — temperature, top-k, top-p,
+     * min-p and the seed — rather than only the argmax.
+     *
+     * <p>{@code false} by default: an executor that only takes the argmax must say so, and the
+     * engine then refuses sampled requests instead of running them greedily without a word.
+     */
+    default boolean supportsSampling() {
+        return false;
+    }
 }

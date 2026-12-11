@@ -75,7 +75,11 @@ public final class OpenAIServer implements AutoCloseable {
         InferenceService.Result generate(
                 InferenceService.Request request, java.util.function.Consumer<String> onToken);
 
-        default boolean greedyOnly() {
+        /**
+         * Whether tokens are picked on the device, where only temperature, top-p and the seed are
+         * honoured: a request asking for a penalty is then refused, not run without it.
+         */
+        default boolean samplesOnDevice() {
             return false;
         }
 
@@ -152,7 +156,7 @@ public final class OpenAIServer implements AutoCloseable {
             }
 
             @Override
-            public boolean greedyOnly() {
+            public boolean samplesOnDevice() {
                 return true;
             }
 
@@ -381,7 +385,7 @@ public final class OpenAIServer implements AutoCloseable {
                                     model,
                                     path,
                                     service.executionInfo(),
-                                    "greedy (continuous batching)",
+                                    "on-device sampling (continuous batching)",
                                     modelOptions,
                                     loadNs,
                                     startedNs));
@@ -670,8 +674,8 @@ public final class OpenAIServer implements AutoCloseable {
 
         String rejection =
                 validationError(requestedModel, servedModel, maxTokens, promptChars, contextLength);
-        if (rejection == null && service.greedyOnly() && temperature != 0.0f) {
-            rejection = "Continuous batching currently requires temperature=0 (greedy sampling)";
+        if (rejection == null && service.samplesOnDevice()) {
+            rejection = deviceSamplingError(body, temperature);
         }
         if (rejection != null) {
             System.err.println(summary + " -> 400 " + rejection);
@@ -693,6 +697,26 @@ public final class OpenAIServer implements AutoCloseable {
             System.err.printf(
                     "[req %s] done in %.1fs%n", id, (System.nanoTime() - startNanos) / 1e9);
         }
+    }
+
+    /**
+     * Why continuous batching cannot honour this request's sampling, or null. It samples on the
+     * device — temperature, top-p and the seed — and has nothing that reads the generated history,
+     * so a penalty is refused rather than silently dropped.
+     */
+    static String deviceSamplingError(Map<String, Object> body, float temperature) {
+        if (!(temperature >= 0f) || Float.isInfinite(temperature)) {
+            return "'temperature' must be 0 or positive";
+        }
+        for (String penalty : new String[] {"frequency_penalty", "presence_penalty"}) {
+            if (Json.num(body, penalty, 0.0) != 0.0) {
+                return "Continuous batching does not support '" + penalty + "'";
+            }
+        }
+        if (Json.num(body, "repetition_penalty", 1.0) != 1.0) {
+            return "Continuous batching does not support 'repetition_penalty'";
+        }
+        return null;
     }
 
     /**

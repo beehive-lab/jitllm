@@ -260,9 +260,31 @@ the penalties or any `LogitsProcessor` switch to `ProcessingSampler`, which runs
 penalties, logits processors (in list order, editing raw scores in place and masking with
 `-inf`), then greedy argmax or top-k, temperature, min-p and top-p. Logits processors are the
 seam for structured output, `logit_bias` and stop handling, in the shape of vLLM v1's
-per-request logits processors. A row they mask completely is refused, never sampled. The
-batched engine carries a request's `SamplingParams` on its `ScheduledRequest` but picks tokens
-by device argmax, so it refuses any parameters that are not plain greedy.
+per-request logits processors. A row they mask completely is refused, never sampled.
+
+The batched engine (`--continuous-batching`) carries a request's `SamplingParams` on its
+`ScheduledRequest` and samples **on the device**, with the logits staying there and only B token
+ids coming back. Each step, the engine turns every slot's parameters into a `SlotSampling`
+(temperature, top-k, top-p, min-p, seed, and the request's own token index as the step) and the
+executor writes them into two small per-slot arrays bound once into the plan, so one compiled
+graph serves any mix of greedy and sampled requests. After the argmax kernel,
+`BatchedSamplingKernels.batchedSampleLogits` overwrites the token of every slot with temperature
+above 0. Per row it works in four stages, with no sort:
+
+1. Max-subtract and softmax masses, from parallel reductions.
+2. min-p, as one counting pass.
+3. top-k and top-p, as radix selects over (order-preserving score bits, complemented token id).
+   Each pass histograms the candidates still tied with the threshold into 16 buckets of count
+   and mass, so the kept set is the one `ProcessingSampler` keeps, tie-breaking included.
+4. A Gumbel-max draw over the kept tokens with Philox4x32-10 noise, keyed by the seed and
+   counted by (token / 4, step). The same seed gives the same tokens whatever else is in the
+   batch and whichever slot the request lands in.
+
+Greedy slots return before any of this and keep the argmax bit-for-bit. Only a float rounding
+at a min-p or top-p boundary can put a token on the other side. The draw follows the CPU
+sampler's distribution, not its random numbers. `sampling.ThresholdSampler` is the host twin
+the tests hold the kernel to. Penalties and logits processors read the generated history on
+the host, so the engine refuses them (a 400 at the server) rather than ignoring them.
 
 Greedy decoding compares argmax; temperature and top-p sampling do not, which is why the
 numerical gates check top-k membership rather than only the emitted token. See

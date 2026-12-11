@@ -292,9 +292,54 @@ Llama-1B, B=128, 512-request continuous+paged+prefix, identical greedy output:
 | **on-device** | ~0.5 KB | 5.88 s | **3057** |
 
 **+30% throughput** — the D2H copy collapses (115 ms → 0.03 ms in the trace) and the CPU scan
-is gone; GPU kernel work per step is unchanged, so the gain is pure host-stall removal. Greedy
-only: temperature sampling still needs logits on the host, so a configuration with a temperature
-sets `deviceSample` to `false`.
+is gone; GPU kernel work per step is unchanged, so the gain is pure host-stall removal.
+
+### Temperature, top-k, top-p and min-p on the device
+
+The production engine (`TornadoBatchExecutor`, behind `serve --continuous-batching`) also
+samples on the device. A second kernel, `BatchedSamplingKernels.batchedSampleLogits`, runs
+after the argmax and replaces the token of each slot whose temperature is above 0. Greedy
+slots return at once and keep the argmax bit-for-bit. Every slot's parameters (temperature,
+top-k, top-p, min-p, seed, step) sit in two small arrays that are re-uploaded each step, so
+the compiled plan never changes and only B ids come back. Per row, one 256-thread workgroup:
+
+- **Softmax masses** from a max reduction, then `exp((l - max)/T)`.
+- **min-p** in one counting pass, which gives the kept set's size, mass and lowest score.
+- **top-k / top-p without a sort.** All three filters keep a prefix of the same order (score
+  descending, then id ascending, as the CPU sampler breaks ties), so the kept set is everything
+  at or above one threshold. A radix select finds it over the composite key (32
+  order-preserving score bits, then the complemented token id), 4 bits per pass: 16 buckets of
+  count and probability mass, then descend into the boundary bucket. top-k selects by rank;
+  top-p selects by mass against what survived top-k and min-p. A pass stops as soon as its
+  boundary bucket is taken whole, which is a few passes on a peaked distribution. Id digits
+  are visited only when scores tie exactly at the boundary.
+- **The draw** is a Gumbel-max race, `argmax (l - max)/T - log(-log u)`, over the kept tokens.
+  `u` comes from Philox4x32-10 keyed by the request's seed and counted by (token / 4, the
+  request's own token index). It depends on nothing else, so a seed reproduces its tokens
+  whatever shares the batch and whichever slot it lands in.
+
+Exactness against `ProcessingSampler`: the same kept set, including ties, unless a float
+rounding decides a min-p or top-p boundary. The masses are unnormalized and summed in another
+order. The same distribution of draws, but not the same random numbers. `ThresholdSampler` is
+the host twin of the kernel.
+
+Measured on an RTX 3070 (8 GB), Llama-3.2-1B F16, CUDA, context 256:
+
+| B | greedy step | T=0.8 | T=0.8 top_p=0.95 | T=0.8 top_k=50 top_p=0.95 min_p=0.05 |
+|---|---:|---:|---:|---:|
+| 8 | 28.17 ms | 28.34 ms (+0.6%) | 28.58 ms (+1.5%) | 28.55 ms (+1.3%) |
+| 16 | 28.43 ms | 28.63 ms (+0.7%) | 29.03 ms (+2.1%) | 29.04 ms (+2.1%) |
+
+The kernel alone over the full 128,256-token vocabulary, logits already on the device, per
+launch: argmax 0.17–0.19 ms. With the sampler added: about the same when every slot is
+greedy; at B=16, 0.46 ms for temperature only, 0.89 ms with top-p, 0.88 ms with
+top-k+top-p+min-p (B=8: 0.35 / 0.64 / 0.59 ms). The kernel also compiles and passes its tests
+on OpenCL, but the batched engine runs only on CUDA tensor cores.
+
+Not on the device: repetition, presence and frequency penalties and logits processors. They
+read the generated history, so the engine refuses them and the server answers 400.
+
+The `BatchedDecodeEngine` harness below keeps its own host-sampling switch (`deviceSample`).
 
 ## Reproduce
 
@@ -317,8 +362,10 @@ README). Then:
 `--continuous-batching SLOTS` (at least 2) decodes up to `SLOTS` requests together;
 `--max-queued-requests N` (default 64) bounds how many wait for a slot, and
 `--prefix-cache-entries N` (default 0, off) shares cached prompt prefixes between requests. It
-is experimental and narrower than the regular path: CUDA tensor-core devices, FP16 Llama/Qwen3
-weights and greedy requests (temperature 0) only, and it refuses `--with-prefill-decode`,
+is experimental and narrower than the regular path: CUDA tensor-core devices and FP16
+Llama/Qwen3 weights only. Requests may set `temperature`, `top_p` and `seed`, which are sampled
+on the device. A penalty (`frequency_penalty`, `presence_penalty`, `repetition_penalty`) gets a
+400. At startup it refuses `--with-prefill-decode`,
 `--batch-prefill-size`, `--cuda-graphs` and `--with-native-libraries`.
 
 ### Benchmark: `BatchedDecodeEngine`
@@ -363,7 +410,7 @@ printing: a `StaticReport` (`allStreamsIdentical`, `distinctStreams`, throughput
 | `minDecodeTokens` | 32 | shortest a refilled request may be |
 | `prefixCache` | false | share a prompt prefix across requests; needs `paged` |
 | `temperature` | 0.0 | 0 is greedy; > 0 gives divergent streams |
-| `deviceSample` | true | argmax on the device; greedy only |
+| `deviceSample` | true | argmax on the device; the harness samples a temperature on the host |
 
 ### Results as recorded
 

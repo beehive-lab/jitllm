@@ -30,6 +30,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import org.beehive.jitllm.inference.sampler.SamplingParams;
 import org.beehive.jitllm.model.Model;
 import org.beehive.jitllm.runtime.batch.BatchExecutor;
+import org.beehive.jitllm.runtime.batch.SlotSampling;
 import org.beehive.jitllm.runtime.kv.BlockPool;
 import org.beehive.jitllm.runtime.kv.KvCacheManager;
 import org.junit.Test;
@@ -169,11 +170,14 @@ public class LLMEngineTest {
     @Test
     public void samplingTheBatchedPlanCannotHonourIsRefusedNotIgnored() {
         try (KvCacheManager manager = manager(2, 4)) {
-            try (LLMEngine engine = engine(manager, new FakeBatchExecutor(2, 3), 2, 8)) {
+            FakeBatchExecutor executor = new FakeBatchExecutor(2, 3);
+            executor.samples = true;
+            try (LLMEngine engine = engine(manager, executor, 2, 8)) {
                 List<SamplingParams> refused =
                         List.of(
-                                SamplingParams.of(0.7f, 0.9f, 1L),
-                                new SamplingParams(0f, 1f, 40, 0f, 1f, 0f, 0f, 1L),
+                                new SamplingParams(0.7f, 0.9f, 0, 0f, 1.1f, 0f, 0f, 1L),
+                                new SamplingParams(0.7f, 0.9f, 0, 0f, 1f, 0.5f, 0f, 1L),
+                                new SamplingParams(0f, 1f, 0, 0f, 1f, 0f, 0.2f, 1L),
                                 SamplingParams.GREEDY.withLogitsProcessors(
                                         List.of((generated, logits) -> {})));
                 for (SamplingParams params : refused) {
@@ -181,9 +185,85 @@ public class LLMEngineTest {
                             assertThrows(
                                     IllegalArgumentException.class,
                                     () -> engine.addRequest(PROMPT, 4, params, null));
-                    assertTrue(e.getMessage(), e.getMessage().contains("greedy"));
+                    assertTrue(e.getMessage(), e.getMessage().contains("does not support"));
                 }
+                assertThrows(
+                        IllegalArgumentException.class,
+                        () -> engine.addRequest(PROMPT, 4, SamplingParams.of(-1f, 1f, 1L), null));
+                assertThrows(
+                        IllegalArgumentException.class,
+                        () ->
+                                engine.addRequest(
+                                        PROMPT,
+                                        4,
+                                        new SamplingParams(0.7f, 1f, 0, 1.5f, 1f, 0f, 0f, 1L),
+                                        null));
                 assertEquals("nothing was queued", 0, engine.queueDepth());
+            }
+        }
+    }
+
+    @Test
+    public void anArgmaxOnlyExecutorRefusesTemperature() {
+        try (KvCacheManager manager = manager(2, 4)) {
+            try (LLMEngine engine = engine(manager, new FakeBatchExecutor(2, 3), 2, 8)) {
+                IllegalArgumentException e =
+                        assertThrows(
+                                IllegalArgumentException.class,
+                                () ->
+                                        engine.addRequest(
+                                                PROMPT,
+                                                4,
+                                                SamplingParams.of(0.7f, 0.9f, 1L),
+                                                null));
+                assertTrue(e.getMessage(), e.getMessage().contains("only the argmax"));
+                // Temperature 0 is argmax whatever the filters say, so it is accepted anyway.
+                engine.addRequest(
+                        PROMPT, 4, new SamplingParams(0f, 0.5f, 40, 0.1f, 1f, 0f, 0f, 1L), null);
+                assertEquals(1, engine.queueDepth());
+            }
+        }
+    }
+
+    /**
+     * A sampling executor is handed each slot's parameters, counted by the request's own token
+     * index; prompt-feeding steps, whose sample is discarded, and empty slots are greedy.
+     */
+    @Test
+    public void sampledRequestsReachTheExecutorWithTheirOwnStepCounter() {
+        try (KvCacheManager manager = manager(2, 4)) {
+            FakeBatchExecutor executor = new FakeBatchExecutor(2, 1000);
+            executor.samples = true;
+            try (LLMEngine engine = engine(manager, executor, 2, 8)) {
+                SamplingParams params = new SamplingParams(0.8f, 0.9f, 40, 0.05f, 1f, 0f, 0f, 42L);
+                int[] prompt = {7, 8, 9};
+                RequestHandle handle = engine.addRequest(prompt, 3, params, null);
+                while (!handle.isTerminal()) {
+                    engine.step();
+                }
+                assertEquals(3, handle.tokenCount());
+
+                List<SlotSampling> generating = new ArrayList<>();
+                for (SlotSampling[] step : executor.samplingPerStep) {
+                    assertTrue("the empty slot is greedy", step[1].isGreedy());
+                    if (!step[0].isGreedy()) {
+                        generating.add(step[0]);
+                    }
+                }
+                assertEquals(
+                        "prompt steps are greedy; the last prompt token's step samples",
+                        prompt.length - 1 + 3,
+                        executor.samplingPerStep.size());
+                assertEquals(3, generating.size());
+                for (int i = 0; i < 3; i++) {
+                    SlotSampling s = generating.get(i);
+                    assertEquals(i, s.step());
+                    assertEquals(42L, s.seed());
+                    assertEquals(0.8f, s.temperature(), 0f);
+                    assertEquals(40, s.topK());
+                    assertEquals(0.9f, s.topP(), 0f);
+                    assertEquals(0.05f, s.minP(), 0f);
+                }
             }
         }
     }
