@@ -3344,6 +3344,17 @@ public class Qwen35BatchPrefillLayers
                 qDim,
                 batchSize * qDim);
         layer.task(
+                "attn_vtail",
+                FragmentAttentionKernels::zeroPagedValueTail,
+                context,
+                state.workspace.batchStartPosHolder,
+                state.workspace.wrapValueCacheFP16,
+                kvLayer,
+                config.kvDim(),
+                state.workspace.wrapBlockTable,
+                state.kvBlockCfg,
+                state.kvBlockStride);
+        layer.task(
                 "attention",
                 FragmentAttentionKernels::flashHead256Paged,
                 context,
@@ -3670,6 +3681,11 @@ public class Qwen35BatchPrefillLayers
                                             * FragmentAttentionKernels.THREADS);
                     flash.setLocalWork(FragmentAttentionKernels.THREADS, 1, 1);
                     scheduler.addWorkerGrid(prefix + "attention", flash);
+                    scheduler.addWorkerGrid(
+                            prefix + "attn_vtail",
+                            WorkerGridFactory.genericWorker(
+                                    FragmentAttentionKernels.TAIL_ROWS * config.kvDim(),
+                                    ELEMENTWISE_LOCAL));
                     scheduler.addWorkerGrid(
                             prefix + "attn_q16",
                             WorkerGridFactory.genericWorker(qElems, ELEMENTWISE_LOCAL));
