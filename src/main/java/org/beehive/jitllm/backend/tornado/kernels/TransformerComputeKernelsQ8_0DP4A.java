@@ -36,8 +36,8 @@ import uk.ac.manchester.tornado.api.utils.QuantizationUtils;
  *
  * <p>One workgroup per output row, as in the Q4_0 kernels: each lane walks blocks, each warp
  * reduces with shuffles, and lane 0 combines the warps. {@code localWorkGroupSize} must be a
- * multiple of 32. A block's quants are read as nine aligned 32-bit words ({@link #blockDot}), and
- * a weight must hold an even number of blocks.
+ * multiple of 32. A block's quants are read as nine aligned 32-bit words ({@link #blockDot}), and a
+ * weight must hold an even number of blocks.
  */
 // @formatter:on
 public final class TransformerComputeKernelsQ8_0DP4A {
@@ -97,8 +97,8 @@ public final class TransformerComputeKernelsQ8_0DP4A {
 
     /**
      * {@link #rowPartial} of two weights of the same shape at once (gate and up): each step reads
-     * both weights' blocks, so twice the loads are in flight. Each sum takes its blocks in the order
-     * {@link #rowPartial} does, so the results are the same.
+     * both weights' blocks, so twice the loads are in flight. Each sum takes its blocks in the
+     * order {@link #rowPartial} does, so the results are the same.
      */
     private static void rowPartialPair(
             KernelContext context,

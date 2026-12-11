@@ -37,12 +37,12 @@ import uk.ac.manchester.tornado.api.utils.QuantizationUtils;
  * to {@code 4 (L & 7) + 3} of both blocks of the round, in both column halves. Its nibbles spread
  * to bytes, four per row, multiplied by DP4A against one activation word from a start of minus
  * eight times the word's sum, which recentres them; each product is scaled by its weight and
- * activation block scales and summed in FP32. The {@link #WARPS} warps
- * split the rounds between them and meet in shared memory.
+ * activation block scales and summed in FP32. The {@link #WARPS} warps split the rounds between
+ * them and meet in shared memory.
  *
  * <p>Worker: {@code d / 16 * local} lanes, local {@link #matVecLocal}{@code (d)} ({@link
- * #FUSED_LOCAL} for the fused gate/up). Requires {@code d % 128 == 0} and
- * {@code n % 64 == 0}, as the packing does.
+ * #FUSED_LOCAL} for the fused gate/up). Requires {@code d % 128 == 0} and {@code n % 64 == 0}, as
+ * the packing does.
  */
 // @formatter:on
 public final class TransformerComputeKernelsQ4_0Packed {
@@ -76,8 +76,8 @@ public final class TransformerComputeKernelsQ4_0Packed {
      * workgroups of {@link #LOCAL} threads to keep enough loads in flight, so its workgroups take
      * {@link #MAX_WARPS} warps instead.
      *
-     * <p>Qwen3.8-27B Q4_0 on an A100 (tg128): 43.7 tok/s with {@link #LOCAL} everywhere, 46.4
-     * with {@link #NARROW_LOCAL} up to 6144 rows ({@code ffn_down}, {@code attn_output}, {@code
+     * <p>Qwen3.8-27B Q4_0 on an A100 (tg128): 43.7 tok/s with {@link #LOCAL} everywhere, 46.4 with
+     * {@link #NARROW_LOCAL} up to 6144 rows ({@code ffn_down}, {@code attn_output}, {@code
      * attn_gate}, K, V), 46.1 up to 10240 and 46.3 up to 12288.
      */
     public static int matVecLocal(int rows) {
@@ -226,10 +226,10 @@ public final class TransformerComputeKernelsQ4_0Packed {
     }
 
     /**
-     * One block's products of this lane's four rows: nibble groups {@code g0}, {@code g1}
-     * against activation word {@code x}. The rows' FP16 scales come as two words, each the scales
-     * of a column pair: {@code lowScales} the pair in the low half, {@code highScales} the pair in
-     * the high half.
+     * One block's products of this lane's four rows: nibble groups {@code g0}, {@code g1} against
+     * activation word {@code x}. The rows' FP16 scales come as two words, each the scales of a
+     * column pair: {@code lowScales} the pair in the low half, {@code highScales} the pair in the
+     * high half.
      */
     private static void blockDot(
             int g0, int g1, int x, float xScale, int lowScales, int highScales, float[] acc) {

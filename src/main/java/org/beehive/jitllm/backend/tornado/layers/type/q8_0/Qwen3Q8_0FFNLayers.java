@@ -91,11 +91,11 @@ public class Qwen3Q8_0FFNLayers
 
     // @formatter:off
     /**
-     * Lanes per output row of the fused Q, K and V projection. The four widths here are measured
-     * on Qwen3-8B Q8_0 on an A100 (tg128, 106.1 tok/s with 32 lanes for all four): a wider
-     * workgroup keeps more loads in flight where a projection has few rows or long ones. The down
-     * projection gains most, its 4096 rows each 12288 long: 108.2 at 128 lanes, 107.6 at 256;
-     * then 109.2 with 64 for the output projection; 64 for Q, K and V gave 108.5 against 108.2.
+     * Lanes per output row of the fused Q, K and V projection. The four widths here are measured on
+     * Qwen3-8B Q8_0 on an A100 (tg128, 106.1 tok/s with 32 lanes for all four): a wider workgroup
+     * keeps more loads in flight where a projection has few rows or long ones. The down projection
+     * gains most, its 4096 rows each 12288 long: 108.2 at 128 lanes, 107.6 at 256; then 109.2 with
+     * 64 for the output projection; 64 for Q, K and V gave 108.5 against 108.2.
      */
     // @formatter:on
     private static final int QKV_LOCAL = PACKED_LOCAL;
@@ -223,17 +223,21 @@ public class Qwen3Q8_0FFNLayers
             } else if (packed) {
                 gridScheduler.addWorkerGrid(
                         l + "attn_rms_apply", PackedActivationTasks.quantizeWorker(config.dim()));
-                gridScheduler.addWorkerGrid(l + "qkv_projection", packedWorker(fusedQKVRows, QKV_LOCAL));
+                gridScheduler.addWorkerGrid(
+                        l + "qkv_projection", packedWorker(fusedQKVRows, QKV_LOCAL));
                 gridScheduler.addWorkerGrid(
                         l + "attn_out_quantize", PackedActivationTasks.quantizeWorker(qDim0));
-                gridScheduler.addWorkerGrid(l + "attn_output_proj", packedWorker(config.dim(), OUTPUT_LOCAL));
+                gridScheduler.addWorkerGrid(
+                        l + "attn_output_proj", packedWorker(config.dim(), OUTPUT_LOCAL));
                 gridScheduler.addWorkerGrid(
                         l + "ffn_rms_apply", PackedActivationTasks.quantizeWorker(config.dim()));
-                gridScheduler.addWorkerGrid(l + "ffn_gate_up", packedWorker(config.hiddenDim(), GATE_UP_LOCAL));
+                gridScheduler.addWorkerGrid(
+                        l + "ffn_gate_up", packedWorker(config.hiddenDim(), GATE_UP_LOCAL));
                 gridScheduler.addWorkerGrid(
                         l + "ffn_down_quantize",
                         PackedActivationTasks.quantizeWorker(config.hiddenDim()));
-                gridScheduler.addWorkerGrid(l + "ffn_down_proj", packedWorker(config.dim(), DOWN_LOCAL));
+                gridScheduler.addWorkerGrid(
+                        l + "ffn_down_proj", packedWorker(config.dim(), DOWN_LOCAL));
             } else {
                 gridScheduler.addWorkerGrid(l + "attn_rms_qkv_projection", fusedQKVWorker);
                 gridScheduler.addWorkerGrid(l + "attn_output_proj", matmul1Worker);

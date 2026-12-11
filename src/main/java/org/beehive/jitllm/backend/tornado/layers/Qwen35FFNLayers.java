@@ -1245,8 +1245,9 @@ public class Qwen35FFNLayers
      * preferred (measured +1.7-1.9% decode over the two-part one on this family's 128-wide head,
      * closer to FP64). Where its {@code 8 * headDim} lanes do not fit, the column-split form runs
      * the same arithmetic in 256-lane workgroups of 32 columns each, which also spreads a head over
-     * several multiprocessors; the two-part kernel remains for a width that is not a multiple of 32; the
-     * lane-per-column kernel needs no assumption beyond the elementwise workgroup and always runs.
+     * several multiprocessors; the two-part kernel remains for a width that is not a multiple of
+     * 32; the lane-per-column kernel needs no assumption beyond the elementwise workgroup and
+     * always runs.
      */
     // @formatter:on
     public static DeltaRuleGeometry selectDeltaRuleGeometry(int headDim, long maxWorkGroup) {
@@ -1256,9 +1257,7 @@ public class Qwen35FFNLayers
                     DeltaRuleGeometry.SPLIT8_COLUMNS,
                     DeltaRuleGeometry.SPLIT2
                 }) {
-            if (g.fits(headDim)
-                    && maxWorkGroup > 0
-                    && g.localSize(headDim) <= maxWorkGroup) {
+            if (g.fits(headDim) && maxWorkGroup > 0 && g.localSize(headDim) <= maxWorkGroup) {
                 return g;
             }
         }
@@ -2498,8 +2497,8 @@ public class Qwen35FFNLayers
     }
 
     /**
-     * The delta-rule worker grid for a geometry: one workgroup per value head, or per 32 columns
-     * of one for {@link DeltaRuleGeometry#SPLIT8_COLUMNS}.
+     * The delta-rule worker grid for a geometry: one workgroup per value head, or per 32 columns of
+     * one for {@link DeltaRuleGeometry#SPLIT8_COLUMNS}.
      */
     static WorkerGrid deltaRuleWorker(DeltaRuleGeometry geometry, Qwen35Configuration config) {
         int headDim = config.headValueDim();

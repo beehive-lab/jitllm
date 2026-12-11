@@ -107,9 +107,9 @@ public class Qwen35DeltaRuleGeometryTest {
     }
 
     /**
-     * Every backend is capped at 256 lanes, which the column-split kernel takes: a kernel's own limit is fixed
-     * only when the driver compiles it, and the 1024-lane launch was refused on OpenCL
-     * (CL_OUT_OF_RESOURCES) and on CUDA (CUDA_ERROR_LAUNCH_OUT_OF_RESOURCES).
+     * Every backend is capped at 256 lanes, which the column-split kernel takes: a kernel's own
+     * limit is fixed only when the driver compiles it, and the 1024-lane launch was refused on
+     * OpenCL (CL_OUT_OF_RESOURCES) and on CUDA (CUDA_ERROR_LAUNCH_OUT_OF_RESOURCES).
      */
     @Test
     public void everyBackendIsCappedAtA256LaneKernel() {
