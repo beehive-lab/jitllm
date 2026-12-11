@@ -26,6 +26,14 @@ properties are now `-Djitllm.*`.
   `--prefix-cache-entries N` is deprecated (0 = off, positive = on). New metrics
   `PREFIX_CACHE_QUERIES` and `PREFIX_CACHE_HITS`, in tokens. `KvCacheManager.enablePrefixCache(int)`
   is deprecated for `enablePrefixCaching()`, and `rememberPrefix` is replaced by `cacheFullBlocks`.
+- Priority scheduling for `LLMEngine`, after vLLM's `--scheduling-policy priority`:
+  `SchedulingPolicy.PRIORITY` orders the queue by `(priority, arrival)` (lower first), preempts the
+  running request with the worst key when the pool runs dry, and lets a strictly better waiting
+  request preempt a worse running one to be admitted. Recompute preemption keeps greedy output
+  bit-exact. `FCFS` stays the default and is unchanged. Exposed as
+  `serve --continuous-batching --scheduling-policy fcfs|priority` and the HTTP request's
+  `priority` field, and as `LLMEngine.addRequest(..., priority)` and new `LLMEngine`/`Scheduler`
+  constructor overloads.
 
 ## [3.1.1] - 2026-12-10
 

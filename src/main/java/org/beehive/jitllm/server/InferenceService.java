@@ -65,10 +65,26 @@ public final class InferenceService {
 
     /**
      * A single generation request. {@code messages} are role/content turns (chat); a lone user turn
-     * covers the completions endpoint.
+     * covers the completions endpoint. {@code priority} is the OpenAI-compatible extension vLLM
+     * accepts: lower runs sooner when the engine is scheduling by priority, ignored otherwise.
      */
     public record Request(
-            List<ChatMessage> messages, int maxTokens, float temperature, float topP, long seed) {}
+            List<ChatMessage> messages,
+            int maxTokens,
+            float temperature,
+            float topP,
+            long seed,
+            int priority) {
+
+        public Request(
+                List<ChatMessage> messages,
+                int maxTokens,
+                float temperature,
+                float topP,
+                long seed) {
+            this(messages, maxTokens, temperature, topP, seed, 0);
+        }
+    }
 
     /**
      * Result of a generation: the text and the token counts (for {@code usage}).

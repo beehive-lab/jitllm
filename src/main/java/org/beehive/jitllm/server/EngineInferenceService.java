@@ -21,9 +21,11 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.function.Consumer;
 import org.beehive.jitllm.backend.tornado.batch.TornadoBatchExecutor;
+import org.beehive.jitllm.engine.KvAllocation;
 import org.beehive.jitllm.engine.LLMEngine;
 import org.beehive.jitllm.engine.RequestHandle;
 import org.beehive.jitllm.engine.RequestState;
+import org.beehive.jitllm.engine.SchedulingPolicy;
 import org.beehive.jitllm.inference.state.State;
 import org.beehive.jitllm.model.Model;
 import org.beehive.jitllm.model.format.ChatFormat;
@@ -78,6 +80,26 @@ public final class EngineInferenceService implements AutoCloseable {
             int maxQueuedRequests,
             int contextLength,
             boolean prefixCaching) {
+        this(
+                model,
+                batchSize,
+                maxQueuedRequests,
+                contextLength,
+                prefixCaching,
+                SchedulingPolicy.FCFS);
+    }
+
+    /**
+     * @param schedulingPolicy arrival order, or {@code (priority, arrival)} with a request's {@code
+     *     priority} field honoured — {@code --scheduling-policy}
+     */
+    public EngineInferenceService(
+            Model model,
+            int batchSize,
+            int maxQueuedRequests,
+            int contextLength,
+            boolean prefixCaching,
+            SchedulingPolicy schedulingPolicy) {
         if (batchSize < 2) {
             throw new IllegalArgumentException(
                     "the batched executor needs B >= 2, got "
@@ -122,7 +144,9 @@ public final class EngineInferenceService implements AutoCloseable {
                         executor,
                         batchSize,
                         maxQueuedRequests,
-                        org.beehive.jitllm.auxiliary.metrics.RunMetricsSink.installedOrDisabled());
+                        org.beehive.jitllm.auxiliary.metrics.RunMetricsSink.installedOrDisabled(),
+                        KvAllocation.LAZY,
+                        schedulingPolicy);
 
         this.driver = new Thread(this::drive, "engine-step");
         this.driver.setDaemon(true);
@@ -164,7 +188,8 @@ public final class EngineInferenceService implements AutoCloseable {
                             if (onToken != null) {
                                 onToken.accept(piece);
                             }
-                        });
+                        },
+                        request.priority());
 
         if (handle.state() == RequestState.REJECTED) {
             throw new IllegalStateException("request refused: " + handle.rejectionReason());
