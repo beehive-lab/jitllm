@@ -196,6 +196,9 @@ public class JitllmApp {
             case BENCH ->
                     org.beehive.jitllm.bench.JitllmBench.main(
                             java.util.Arrays.copyOfRange(args, 1, args.length));
+            case BENCH_SERVE ->
+                    org.beehive.jitllm.integration.cli.BenchServeCommand.main(
+                            java.util.Arrays.copyOfRange(args, 2, args.length));
             case RUN ->
                     org.beehive.jitllm.integration.cli.CliErrors.reportDiagnostics(() -> run(args));
         }
@@ -205,14 +208,15 @@ public class JitllmApp {
     enum EntryPoint {
         RUN,
         SERVE,
-        BENCH
+        BENCH,
+        BENCH_SERVE
     }
 
     // @formatter:off
     /**
      * The program a command line names with its first argument: {@code serve} (or the legacy {@code
-     * --server}/{@code --serve}) is the OpenAI-compatible server, {@code bench} the benchmark,
-     * anything else this application.
+     * --server}/{@code --serve}) is the OpenAI-compatible server, {@code bench serve} the serving
+     * load generator, {@code bench} the benchmark, anything else this application.
      *
      * <p>The {@code jitllm} launcher picks the main class itself, so on the JVM this only matters
      * when the class is started directly. A native image has one entry point, this one, and without
@@ -227,7 +231,10 @@ public class JitllmApp {
         }
         return switch (args[0]) {
             case "serve", "--server", "--serve" -> EntryPoint.SERVE;
-            case "bench" -> EntryPoint.BENCH;
+            case "bench" ->
+                    args.length > 1 && args[1].equals("serve")
+                            ? EntryPoint.BENCH_SERVE
+                            : EntryPoint.BENCH;
             default -> EntryPoint.RUN;
         };
     }

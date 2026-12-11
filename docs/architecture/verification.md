@@ -135,6 +135,42 @@ Exit codes: 0 pass or record-only, 1 regression, 2 unstable environment, 3 usage
 usage or environment problem is never reported as a performance verdict. In CI, 2 warns and
 passes.
 
+## Serving benchmark
+
+`jitllm bench serve` measures a running server rather than a forward pass: it is the
+counterpart of `vllm bench serve` (`vllm/benchmarks/serve.py`), so a change to scheduling,
+batching or the prefix cache is judged by the latencies a client sees. It is an HTTP client
+(`bench/serve`, entry point `integration/cli/BenchServeCommand`): it loads no model, starts no
+TornadoVM and works against any OpenAI-compatible server.
+
+- **Workloads**: `random` prompts built from words that the Llama, Qwen and Mistral tokenizers
+  each encode as one token, with vLLM's `--random-input-len`/`--random-output-len`/
+  `--random-range-ratio`; `fixed` (one `--prompt` repeated); a ShareGPT file
+  (`--dataset-path`). `--shared-prefix-len N` puts the same N-word system prompt in front of every
+  request, to exercise prefix caching.
+- **Load**: `--num-prompts`, `--request-rate` (Poisson arrivals from `--seed`, rescaled as in vLLM
+  so the last request leaves at `n / rate`; `inf` sends everything at once) and
+  `--max-concurrency`. One untimed warmup request first (`--warmup-requests`), so the first
+  request's JIT compilation stays out of the numbers.
+- **Per request**: every request streams (`stream: true`, `stream_options.include_usage`) with
+  `max_tokens` set to the target output length and temperature 0. TTFT runs to the first chunk
+  with text (a chat stream's role-only first chunk does not count), ITL is each gap between
+  text chunks, TPOT is `(e2e - ttft) / (output_tokens - 1)`, E2EL ends at `[DONE]`. A request
+  that is not answered 200 or whose stream ends without `[DONE]` is a failure, counted but not
+  measured. Token counts are the server's `usage`; a server without usage gets client estimates,
+  and the report says so.
+- **Report**: vLLM's table and keys: successful/failed requests, duration, input and output tokens,
+  request, output and total token throughput, mean/median/`--percentiles` of TTFT, TPOT, ITL and
+  E2EL, computed as NumPy computes them (linear percentiles, population deviation), and goodput
+  under `--goodput ttft:MS tpot:MS e2el:MS`. `--save-result` writes the same keys as JSON plus a
+  `benchmark` object naming the workload, one line in the shape of `docs/perf-history.jsonl`
+  (per-request arrays only with `--save-detailed`). When the server has `GET /metrics`, the
+  counters scraped before and after the run (prefix-cache queries and hits, preemptions, tokens,
+  request outcomes) are reported as deltas; a 404 skips that section.
+- **Not supported**: `ignore_eos`. `--ignore-eos` sends it for servers that honour it, as vLLM
+  does; `jitllm serve` ignores it, so a reply that reaches end-of-sequence early is shorter than
+  `max_tokens` and the output token totals show it.
+
 ## CI matrix
 
 | Job | Runner | What it proves |
