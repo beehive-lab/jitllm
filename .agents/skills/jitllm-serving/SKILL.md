@@ -196,6 +196,9 @@ SamplingParams params = SamplingParams.of(0.7f, 0.95f, seed)
 
 ## Traps
 
+- `--continuous-batching` needs **FP16 Llama or Qwen3 weights** on a CUDA tensor-core device; a
+  Q8_0/Q4 GGUF fails at startup with "Continuous batching requires FP16 Llama/Qwen3 weights". Serve
+  quantized files in single-session mode.
 - `-c` sizes the KV capacity allocated at load; under batching every slot gets that context.
 - Greedy batched output equals single-request batched output, but the batched (F16 tensor-core)
   path is not the single-session path: compare like with like.
