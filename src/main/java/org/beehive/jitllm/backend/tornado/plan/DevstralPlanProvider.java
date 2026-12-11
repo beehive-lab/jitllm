@@ -24,6 +24,7 @@ import org.beehive.jitllm.backend.tornado.Fp16KeyValueSupport.Combination;
 import org.beehive.jitllm.backend.tornado.TensorCoreSupport;
 import org.beehive.jitllm.backend.tornado.lowering.TornadoSupportSets;
 import org.beehive.jitllm.backend.tornado.memory.BatchPrefillWorkspace;
+import org.beehive.jitllm.backend.tornado.ops.nativelib.apple.MlxPrefill;
 import org.beehive.jitllm.backend.tornado.plan.components.SingleTokenForwardPlanComponents;
 import org.beehive.jitllm.backend.tornado.plan.components.fp16.DevstralFP16PlanComponents;
 import org.beehive.jitllm.backend.tornado.plan.components.q8_0.DevstralQ8_0PlanComponents;
@@ -132,16 +133,24 @@ public final class DevstralPlanProvider implements TornadoPlanProvider {
     }
 
     /**
-     * The batched prefill's projections through cuBLAS, quantized weights decoded to FP16 first.
+     * The batched prefill's projections through cuBLAS, quantized weights decoded to FP16 first; on
+     * Metal, Q4_K projections and attention on Apple MLX.
      */
     @Override
     public Set<DataType> nativeLibraryWeights(BackendId backend) {
+        if (BackendId.METAL.equals(backend)) {
+            // Batched prefill projections and attention on Apple MLX.
+            return Set.of(DataType.Q4_K);
+        }
         return BackendId.CUDA.equals(backend)
                 ? TornadoSupportSets.F16_AND_NATIVE_QUANTIZED
                 : Set.of();
     }
 
-    /** Llama's tensor-core layers' attention, split-K and decoded-projection buffers. */
+    /**
+     * Llama's tensor-core layers' attention, split-K and decoded-projection buffers; on Metal under
+     * native libraries, what the MLX prefill allocates.
+     */
     @Override
     public Optional<BatchPrefillWorkspace> batchPrefillWorkspace(
             DataType weights,
@@ -149,6 +158,19 @@ public final class DevstralPlanProvider implements TornadoPlanProvider {
             int batchSize,
             ExecutionPolicy policy,
             boolean fp16Cache) {
+        // On Metal under native libraries, what the MLX prefill allocates (MlxPrefill), for the
+        // types Metal's native libraries take here (nativeLibraryWeights).
+        Optional<BatchPrefillWorkspace> mlx =
+                nativeLibraryWeights(BackendId.METAL).contains(weights)
+                        ? MlxPrefill.resolve(policy, weights, config)
+                                .map(
+                                        m ->
+                                                MlxPrefill.workspace(
+                                                        weights, config, batchSize, false, false))
+                        : Optional.empty();
+        if (mlx.isPresent()) {
+            return mlx;
+        }
         if (!TensorCoreSupport.isTensorCoreCapableBackend()) {
             return Optional.empty();
         }
