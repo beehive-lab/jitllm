@@ -19,6 +19,7 @@ package org.beehive.jitllm.runtime.kv;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -59,6 +60,7 @@ public final class PrefixCache {
     private long hits;
     private long misses;
     private long blocksReused;
+    private long evictions;
 
     public PrefixCache(BlockPool pool, int maxEntries) {
         if (maxEntries <= 0) {
@@ -150,6 +152,73 @@ public final class PrefixCache {
             releaseEntry(entry);
         }
         entries.clear();
+    }
+
+    /**
+     * Evicts least recently used entries until the pool has {@code freeBlocks} free blocks, taking
+     * only entries that hold a block no live lease references — evicting any other entry frees
+     * nothing. This is how a growing sequence gets blocks that only the cache is keeping.
+     *
+     * <p>All or nothing: if evicting every such entry would still leave the pool short, nothing is
+     * evicted and the answer is {@code false}, so the caller's fallback (preempt or fail) does not
+     * also cost the cache. A block a live lease references is never released here — the lease keeps
+     * its own reference — so captured-graph replay is unaffected.
+     *
+     * @return {@code true} if the pool now has at least {@code freeBlocks} free blocks
+     */
+    public boolean evictUntilFree(int freeBlocks) {
+        int free = pool.capacity().freeBlocks();
+        if (free >= freeBlocks) {
+            return true;
+        }
+        Map<Integer, Integer> cacheRefs = cacheReferences();
+        int reclaimable = 0;
+        for (Map.Entry<Integer, Integer> block : cacheRefs.entrySet()) {
+            reclaimable += onlyCached(block.getKey(), cacheRefs) ? 1 : 0;
+        }
+        if (free + reclaimable < freeBlocks) {
+            return false;
+        }
+        var it = entries.entrySet().iterator();
+        while (pool.capacity().freeBlocks() < freeBlocks && it.hasNext()) {
+            Entry entry = it.next().getValue();
+            boolean frees = false;
+            for (int block : entry.blocks) {
+                frees |= onlyCached(block, cacheRefs);
+            }
+            if (!frees) {
+                continue; // every block is pinned by a live lease: keep the entry
+            }
+            releaseEntry(entry);
+            for (int block : entry.blocks) {
+                cacheRefs.merge(block, -1, Integer::sum);
+            }
+            it.remove();
+            evictions++;
+        }
+        return pool.capacity().freeBlocks() >= freeBlocks;
+    }
+
+    /** Entries evicted because the pool needed their blocks, not because of the entry bound. */
+    public long pressureEvictions() {
+        return evictions;
+    }
+
+    /** How many references the cache itself holds on each block it names. */
+    private Map<Integer, Integer> cacheReferences() {
+        Map<Integer, Integer> refs = new HashMap<>();
+        for (Entry entry : entries.values()) {
+            for (int block : entry.blocks) {
+                refs.merge(block, 1, Integer::sum);
+            }
+        }
+        return refs;
+    }
+
+    /** True when every reference on {@code block} is the cache's, so evicting frees it. */
+    private boolean onlyCached(int block, Map<Integer, Integer> cacheRefs) {
+        int held = cacheRefs.getOrDefault(block, 0);
+        return held > 0 && pool.references(block) == held;
     }
 
     private void evictIfNeeded() {

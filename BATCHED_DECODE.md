@@ -237,7 +237,9 @@ Same 512-request continuous workload (Llama-1B, B=128, ctx=512, blockSize=16):
 **~10.7× less KV memory** (384 MB vs 4096 MB) at ~1% throughput overhead, output still
 bit-exact. The pool floor is the peak concurrent block demand (~372 here); undersizing it
 throws a clear `KV block pool exhausted` (the point where admission control / backpressure
-takes over — the vLLM behavior). One reserved *scratch* block absorbs the KV writes of
+takes over — the vLLM behavior; `LLMEngine`, which backs `serve --continuous-batching`, now
+grows leases lazily and preempts the latest-admitted request instead, see
+[memory-and-concurrency](docs/architecture/memory-and-concurrency.md#lazy-allocation-and-preemption-in-the-engine)). One reserved *scratch* block absorbs the KV writes of
 inactive slots (they still execute the kernels each step) so they never corrupt a live
 block. Paging is the prerequisite for prefix caching (share a prompt's blocks across
 requests via the block table + refcounting).

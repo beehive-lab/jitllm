@@ -199,16 +199,31 @@ public final class BlockPool {
      * @throws IllegalStateException if the pool cannot satisfy the request
      */
     int[] reserve(int slot, int count) {
+        return reserveAt(slot, 0, count);
+    }
+
+    /**
+     * Reserves {@code count} more blocks and maps them into {@code slot}'s range starting at
+     * logical block {@code firstLogical} — how a lease grows as its sequence does.
+     *
+     * <p>Only the table's <i>contents</i> change; the array is the one the pool was built with, so
+     * a captured graph walking it sees the new mapping on its next upload and nothing is rebound.
+     *
+     * @return the block indices reserved, in logical order
+     * @throws IllegalStateException if the pool cannot satisfy the request, or the slot would grow
+     *     past its fixed length
+     */
+    int[] reserveAt(int slot, int firstLogical, int count) {
         if (count < 0) {
             throw new IllegalArgumentException(
                     "cannot reserve a negative number of blocks: " + count);
         }
-        if (count > blocksPerSlot) {
+        if (firstLogical < 0 || firstLogical + count > blocksPerSlot) {
             throw new IllegalStateException(
                     "a slot holds at most "
                             + blocksPerSlot
                             + " blocks, asked for "
-                            + count
+                            + (firstLogical + count)
                             + ". The pool's slot length is fixed at"
                             + " construction, because changing it reshapes the table every graph captured");
         }
@@ -229,7 +244,7 @@ public final class BlockPool {
                 block = leasedBlocks.nextClearBit(block + 1)) {
             leasedBlocks.set(block);
             references[block] = 1;
-            blockTable[slot * blocksPerSlot + found] = block;
+            blockTable[slot * blocksPerSlot + firstLogical + found] = block;
             blocks[found++] = block;
         }
         return blocks;

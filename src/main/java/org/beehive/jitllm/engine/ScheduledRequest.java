@@ -33,9 +33,9 @@ public final class ScheduledRequest {
     /**
      * Tokens this request may occupy — prompt plus generation budget.
      *
-     * <p>Reservation is against this number and nothing else: admission takes the blocks it needs
-     * once, up front, and holds them to a terminal state. There is no incremental growth, which is
-     * why a request cannot be starved after it has been admitted.
+     * <p>Under {@link KvAllocation#WHOLE_BUDGET} admission reserves against this number once and
+     * holds it to a terminal state. Under {@link KvAllocation#LAZY} it is only the ceiling: blocks
+     * are taken as the sequence grows, and this bounds how far it can.
      */
     private final int declaredBudgetTokens;
 
@@ -49,8 +49,26 @@ public final class ScheduledRequest {
      */
     private int[] promptTokens = new int[0];
 
+    /**
+     * Tokens this request had already generated, and delivered, when it was last preempted.
+     *
+     * <p>Recompute preemption: on readmission they are fed again after the prompt, exactly as the
+     * prompt is, so the KV is rebuilt position by position and the next sample is taken from the
+     * same context the uninterrupted run would have had. Their samples are discarded — they were
+     * emitted once already, and emitting them twice is a duplicated stream.
+     */
+    private int[] resumeTokens = new int[0];
+
     /** How many tokens have been fed to the model — the next sequence position. */
     private int consumed;
+
+    /** Times this request was preempted. Never reset. */
+    private int preemptions;
+
+    /**
+     * When the scheduler last admitted it, in its own admission order; victim selection reads it.
+     */
+    private long admissionOrder = -1;
 
     private int maxNewTokens;
 
@@ -114,7 +132,29 @@ public final class ScheduledRequest {
      * produces the first generation logits".
      */
     void skipPrefilled(int tokens) {
-        this.consumed = Math.max(0, Math.min(tokens, promptTokens.length - 1));
+        this.consumed = Math.max(0, Math.min(tokens, knownLength() - 1));
+    }
+
+    /**
+     * Tokens whose identity is already known: the prompt, then anything generated before a
+     * preemption. Feeding all of them is what a (re)admitted request does before it samples output.
+     */
+    public int knownLength() {
+        return promptTokens.length + resumeTokens.length;
+    }
+
+    /** Generated tokens to replay after the prompt on readmission; empty unless preempted. */
+    public int[] resumeTokens() {
+        return resumeTokens;
+    }
+
+    /** Times this request has been preempted. */
+    public int preemptionCount() {
+        return preemptions;
+    }
+
+    long admissionOrder() {
+        return admissionOrder;
     }
 
     /**
@@ -126,12 +166,19 @@ public final class ScheduledRequest {
      * first thing the model actually generated.
      */
     public boolean isGenerating() {
-        return consumed >= promptTokens.length - 1;
+        return consumed >= knownLength() - 1;
     }
 
-    /** The token to feed this step: the next prompt token, or the last one sampled. */
+    /**
+     * The token to feed this step: the next prompt token, the next replayed one after a preemption,
+     * or the last one sampled.
+     */
     public int nextInput(int lastSampled) {
-        return consumed < promptTokens.length ? promptTokens[consumed] : lastSampled;
+        if (consumed < promptTokens.length) {
+            return promptTokens[consumed];
+        }
+        int replay = consumed - promptTokens.length;
+        return replay < resumeTokens.length ? resumeTokens[replay] : lastSampled;
     }
 
     public RequestState state() {
@@ -172,11 +219,24 @@ public final class ScheduledRequest {
         this.rejectionReason = reason;
     }
 
-    void admit(int slot, KvLease lease) {
+    void admit(int slot, KvLease lease, long admissionOrder) {
         require(state == RequestState.QUEUED, RequestState.RUNNING);
         this.state = RequestState.RUNNING;
         this.slot = slot;
         this.lease = lease;
+        this.admissionOrder = admissionOrder;
+    }
+
+    /**
+     * Back to the queue, keeping what it produced: the generated tokens become the replay, and the
+     * sequence restarts at position zero. The scheduler releases the slot and the lease.
+     */
+    void preempt(int[] generatedSoFar) {
+        require(state == RequestState.RUNNING, RequestState.QUEUED);
+        this.state = RequestState.QUEUED;
+        this.resumeTokens = generatedSoFar;
+        this.consumed = 0;
+        this.preemptions++;
     }
 
     void complete() {
@@ -214,7 +274,7 @@ public final class ScheduledRequest {
                             + target
                             + "; terminal states never transition and the"
                             + " allowed set is QUEUED → RUNNING|REJECTED|CANCELLED,"
-                            + " RUNNING → COMPLETED|FAILED|CANCELLED");
+                            + " RUNNING → COMPLETED|FAILED|CANCELLED|QUEUED (preempted)");
         }
     }
 
@@ -225,6 +285,7 @@ public final class ScheduledRequest {
                 + " "
                 + state
                 + (slot >= 0 ? " slot=" + slot : "")
+                + (preemptions > 0 ? " preempted=" + preemptions : "")
                 + (rejectionReason != null ? " (" + rejectionReason + ")" : "");
     }
 }

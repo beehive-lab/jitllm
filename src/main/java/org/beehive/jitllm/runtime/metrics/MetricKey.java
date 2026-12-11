@@ -108,7 +108,15 @@ public enum MetricKey {
      * the offered prompt work the cache is actually removing, which is the number that decides
      * whether a prefix cache is earning the pool capacity it holds.
      */
-    PREFIX_BLOCKS_REUSED(Unit.COUNT, Aggregation.SUM);
+    PREFIX_BLOCKS_REUSED(Unit.COUNT, Aggregation.SUM),
+
+    /**
+     * Running requests preempted because the KV pool could not grow them; each preemption counts.
+     *
+     * <p>Every one costs a recompute of the victim's prompt and generated tokens, so against {@link
+     * #REQUESTS_ADMITTED} it says whether the pool is sized for the load it is carrying.
+     */
+    REQUESTS_PREEMPTED(Unit.COUNT, Aggregation.SUM);
 
     /** The unit of a recorded value. Every metric is a {@code long} in exactly one of these. */
     public enum Unit {

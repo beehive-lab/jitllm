@@ -17,6 +17,8 @@
  */
 package org.beehive.jitllm.runtime.kv;
 
+import java.util.Arrays;
+
 /**
  * A session's claim on KV storage: the blocks it may write, and nothing more.
  *
@@ -33,8 +35,8 @@ package org.beehive.jitllm.runtime.kv;
 public final class KvLease implements AutoCloseable {
 
     private final KvCacheManager manager;
-    private final int[] blocks;
-    private final int tokenCapacity;
+    private int[] blocks;
+    private int tokenCapacity;
     private final int slot;
     private final long generation;
     private final KvStorage storage;
@@ -137,6 +139,17 @@ public final class KvLease implements AutoCloseable {
 
     int[] blocks() {
         return blocks;
+    }
+
+    /**
+     * Appends blocks the manager reserved for this lease's slot as the sequence grew. The slot and
+     * the generation are unchanged: a lease grows in place, it is never re-issued.
+     */
+    void extend(int[] added, int blockSizeTokens) {
+        int[] grown = Arrays.copyOf(blocks, blocks.length + added.length);
+        System.arraycopy(added, 0, grown, blocks.length, added.length);
+        this.blocks = grown;
+        this.tokenCapacity = grown.length * blockSizeTokens;
     }
 
     private void ensureOpen() {
