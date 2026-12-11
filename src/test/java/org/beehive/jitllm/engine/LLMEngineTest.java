@@ -27,6 +27,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import org.beehive.jitllm.auxiliary.metrics.InMemoryMetricsSink;
 import org.beehive.jitllm.model.Model;
 import org.beehive.jitllm.runtime.batch.BatchExecutor;
 import org.beehive.jitllm.runtime.kv.BlockPool;
@@ -344,6 +345,122 @@ public class LLMEngineTest {
                 driver.join();
                 assertEquals(RequestState.COMPLETED, handle.state());
             }
+        }
+    }
+
+    // ── per-request engine state is released at the end ─────────────────────────────────────────
+
+    /**
+     * Metrics on, so every per-request map is populated. A long-lived server engine must not keep
+     * an entry per request it has ever seen.
+     */
+    private static LLMEngine meteredEngine(KvCacheManager manager, int tokensBeforeStop, int b) {
+        return new LLMEngine(
+                TestModels.sharedKvCapable(),
+                manager,
+                new FakeBatchExecutor(b, tokensBeforeStop),
+                b,
+                8,
+                new InMemoryMetricsSink());
+    }
+
+    @Test
+    public void completedRequestsLeaveNoPerRequestStateBehind() {
+        try (KvCacheManager manager = manager(2, 4)) {
+            try (LLMEngine engine = meteredEngine(manager, 3, 2)) {
+                List<RequestHandle> handles = new ArrayList<>();
+                for (int round = 0; round < 5; round++) {
+                    for (int i = 0; i < 4; i++) {
+                        handles.add(
+                                engine.addRequest(PROMPT, BLOCK_TOKENS * 4 - PROMPT.length, null));
+                    }
+                    assertEquals(4, engine.trackedRequestCount());
+                    while (engine.queueDepth() > 0 || engine.runningCount() > 0) {
+                        engine.step();
+                    }
+                    assertEquals(
+                            "nothing tracked once every request is done",
+                            0,
+                            engine.trackedRequestCount());
+                }
+                for (RequestHandle handle : handles) {
+                    assertEquals(RequestState.COMPLETED, handle.state());
+                    assertEquals("the handle still holds its tokens", 4, handle.tokenCount());
+                }
+            }
+        }
+    }
+
+    @Test
+    public void cancelledRequestsLeaveNoPerRequestStateBehind() {
+        try (KvCacheManager manager = manager(2, 4)) {
+            try (LLMEngine engine = meteredEngine(manager, 50, 1)) {
+                RequestHandle running =
+                        engine.addRequest(PROMPT, BLOCK_TOKENS * 4 - PROMPT.length, null);
+                RequestHandle queued =
+                        engine.addRequest(PROMPT, BLOCK_TOKENS * 4 - PROMPT.length, null);
+                engine.step();
+                engine.step();
+                assertEquals(RequestState.RUNNING, running.state());
+                assertEquals(RequestState.QUEUED, queued.state());
+
+                engine.cancel(queued);
+                assertEquals(1, engine.trackedRequestCount());
+                engine.cancel(running);
+                assertEquals(0, engine.trackedRequestCount());
+                assertTrue("the tokens stay readable", running.tokenCount() > 0);
+            }
+        }
+    }
+
+    @Test
+    public void rejectedRequestsLeaveNoPerRequestStateBehind() {
+        try (KvCacheManager manager = manager(2, 4)) {
+            try (LLMEngine engine = meteredEngine(manager, 3, 2)) {
+                RequestHandle tooBig =
+                        engine.addRequest(PROMPT, BLOCK_TOKENS * 1000, null); // CANNOT_EVER_FIT
+                assertEquals(RequestState.REJECTED, tooBig.state());
+                assertEquals(0, engine.trackedRequestCount());
+
+                for (int i = 0; i < 8; i++) {
+                    engine.addRequest(PROMPT, BLOCK_TOKENS * 4 - PROMPT.length, null);
+                }
+                RequestHandle full =
+                        engine.addRequest(PROMPT, BLOCK_TOKENS * 4 - PROMPT.length, null);
+                assertEquals(RejectionReason.QUEUE_FULL, full.rejectionReason());
+                assertEquals("only the eight queued are tracked", 8, engine.trackedRequestCount());
+            }
+        }
+    }
+
+    @Test
+    public void failedRequestsLeaveNoPerRequestStateBehind() {
+        try (KvCacheManager manager = manager(2, 4)) {
+            try (LLMEngine engine = meteredEngine(manager, 50, 2)) {
+                RequestHandle failing =
+                        engine.addRequest(
+                                PROMPT,
+                                BLOCK_TOKENS * 4 - PROMPT.length,
+                                token -> {
+                                    throw new RuntimeException("callback threw");
+                                });
+                engine.step();
+                engine.step();
+                assertEquals(RequestState.FAILED, failing.state());
+                assertEquals(0, engine.trackedRequestCount());
+            }
+        }
+    }
+
+    @Test
+    public void closeLeavesNoPerRequestStateBehind() {
+        try (KvCacheManager manager = manager(2, 4)) {
+            LLMEngine engine = meteredEngine(manager, 50, 1);
+            engine.addRequest(PROMPT, BLOCK_TOKENS * 4 - PROMPT.length, null);
+            engine.addRequest(PROMPT, BLOCK_TOKENS * 4 - PROMPT.length, null);
+            engine.step();
+            engine.close();
+            assertEquals(0, engine.trackedRequestCount());
         }
     }
 }
