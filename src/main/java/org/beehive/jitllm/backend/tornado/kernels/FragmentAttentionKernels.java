@@ -50,6 +50,10 @@ public final class FragmentAttentionKernels {
     public static final int ROWS = 64;
 
     private static final int KEYS = 64;
+
+    /** Rows of one key fragment: the span {@link #zeroPagedValueTail} clears past the valid keys. */
+    public static final int TAIL_ROWS = 16;
+
     private static final int HEAD = 128;
     private static final int HEAD64 = 64;
 
@@ -66,6 +70,44 @@ public final class FragmentAttentionKernels {
     private FragmentAttentionKernels() {}
 
     // @formatter:off
+    /**
+     * Zeroes the cached values of the positions from {@code start + tokens} to the next multiple of
+     * 16, which the paged flash kernels load inside the last 16-key fragment and multiply
+     * by a zero probability: a never-written slot holding NaN or infinity would otherwise reach the
+     * output. Those positions sit in the block of the last valid one and are written later by the
+     * tokens that own them. One thread per element of {@link #TAIL_ROWS} rows.
+     */
+    public static void zeroPagedValueTail(
+            KernelContext context,
+            IntArray batchInfo,
+            HalfFloatArray valueCache,
+            int layer,
+            int kvDim,
+            IntArray blockTable,
+            int blockCfg,
+            int blockStride) {
+        int id = context.globalIdx;
+        int total = TAIL_ROWS * kvDim;
+        if (id < total) {
+            int valid = batchInfo.get(0) + batchInfo.get(1);
+            int filled = ((valid + TAIL_ROWS - 1) / TAIL_ROWS) * TAIL_ROWS;
+            int pos = valid + id / kvDim;
+            if (pos < filled) {
+                int layerOff = KvBlockAddress.layerOffset(layer, kvDim, blockCfg);
+                int off =
+                        KvBlockAddress.offset(
+                                blockTable,
+                                batchInfo.get(2),
+                                pos,
+                                layerOff,
+                                kvDim,
+                                blockCfg,
+                                blockStride);
+                valueCache.set(off + id % kvDim, new HalfFloat(0.0f));
+            }
+        }
+    }
+
     /**
      * The keys and values of positions {@code [0, valid)} of {@code layer} as {@code keys[g][t][d]}
      * and {@code values[g][t][d]}, positions up to the next multiple of 64 zero. Worker: {@code

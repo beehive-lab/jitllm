@@ -199,7 +199,8 @@ public final class SplitKGemm {
             return;
         }
         int s = slices(m, n, k);
-        if (PrefillFragments.enabled() && k % (32 * s) == 0) {
+        // Fragment tiles are 128 x 128 with no tail handling, so only whole tiles go to them.
+        if (PrefillFragments.enabled() && m % 128 == 0 && n % 128 == 0 && k % (32 * s) == 0) {
             gemmFragments(layer, task, a, b, c, m, n, k, s);
             return;
         }

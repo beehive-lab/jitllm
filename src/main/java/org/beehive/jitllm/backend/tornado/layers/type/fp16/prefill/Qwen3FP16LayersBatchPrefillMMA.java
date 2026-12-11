@@ -1134,7 +1134,7 @@ public class Qwen3FP16LayersBatchPrefillMMA
         String p = graph + "." + taskPrefix(step.layer());
         switch (step.first(MatMul.class).weight().role()) {
             case ATTENTION_QKV -> {
-                if (PrefillFragments.enabled()) {
+                if (fragmentQkv()) {
                     scheduler.addWorkerGrid(p + "qkvProj", mmaGrid(paddedBatch, qDim));
                     scheduler.addWorkerGrid(p + "qkvProjK", mmaGrid(paddedBatch, kvDim));
                     scheduler.addWorkerGrid(p + "qkvProjV", mmaGrid(paddedBatch, kvDim));
@@ -1146,7 +1146,7 @@ public class Qwen3FP16LayersBatchPrefillMMA
             case ATTENTION_OUTPUT ->
                     scheduler.addWorkerGrid(p + "woProj", mmaGrid(paddedBatch, config.dim()));
             case FFN_GATE_UP -> {
-                if (PrefillFragments.enabled()) {
+                if (fragmentGateUp()) {
                     scheduler.addWorkerGrid(
                             p + "gateUpProj", mmaGrid(paddedBatch, config.hiddenDim()));
                     scheduler.addWorkerGrid(
@@ -1340,7 +1340,7 @@ public class Qwen3FP16LayersBatchPrefillMMA
                     0.0f,
                     state.workspace.qkvResultBatch,
                     qDim + 2 * kvDim);
-        } else if (PrefillFragments.enabled()) {
+        } else if (fragmentQkv()) {
             // Three fragment GEMMs into the packed [q | k | v] rows.
             int stride = qDim + 2 * kvDim;
             HalfFloatArray x = state.workspace.wrapXbFP16Batch;
@@ -1471,7 +1471,7 @@ public class Qwen3FP16LayersBatchPrefillMMA
                     0.0f,
                     state.workspace.gateUpResultBatch,
                     2 * hidDim);
-        } else if (PrefillFragments.enabled()) {
+        } else if (fragmentGateUp()) {
             // Two fragment GEMMs into the packed [gate | up] rows.
             batchPrefillLayer.task(
                     tp + "gateUpProj",
@@ -1648,6 +1648,24 @@ public class Qwen3FP16LayersBatchPrefillMMA
                                 columns,
                                 tokens,
                                 DataType.F16)));
+    }
+
+    /**
+     * Whether q|k|v run as fragment GEMMs: each output whole 128-column tiles and the depth whole
+     * 32-wide steps, since a tile past the row's end would write into the next projection.
+     */
+    private boolean fragmentQkv() {
+        return PrefillFragments.enabled()
+                && qDim % 128 == 0
+                && kvDim % 128 == 0
+                && config.dim() % 32 == 0;
+    }
+
+    /** Whether gate|up run as fragment GEMMs, on the same tile terms as {@link #fragmentQkv}. */
+    private boolean fragmentGateUp() {
+        return PrefillFragments.enabled()
+                && config.hiddenDim() % 128 == 0
+                && config.dim() % 32 == 0;
     }
 
     // gemmMMA family: 256 threads/block (1D within block), grid over M- and N-blocks.

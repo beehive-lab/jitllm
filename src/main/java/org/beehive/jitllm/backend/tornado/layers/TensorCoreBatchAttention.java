@@ -510,6 +510,17 @@ public final class TensorCoreBatchAttention {
                     qkvStride,
                     rows * qDim);
             layer.task(
+                    tp + "attn_vtail",
+                    FragmentAttentionKernels::zeroPagedValueTail,
+                    context,
+                    state.workspace.batchStartPosHolder,
+                    state.workspace.wrapValueCacheFP16,
+                    kvLayer,
+                    kvDim,
+                    state.workspace.wrapBlockTable,
+                    state.kvBlockCfg,
+                    state.kvBlockStride);
+            layer.task(
                     tp + "attn_flash",
                     FragmentAttentionKernels::flashHead128Paged,
                     context,
@@ -642,6 +653,9 @@ public final class TensorCoreBatchAttention {
         String p = graph + "." + tp;
         if (!paged()) {
             scheduler.addWorkerGrid(p + "attn_gather", elementwise(paddedPositions * kvDim));
+        } else {
+            scheduler.addWorkerGrid(
+                    p + "attn_vtail", elementwise(FragmentAttentionKernels.TAIL_ROWS * kvDim));
         }
         scheduler.addWorkerGrid(p + "attn_q16", elementwise(rows * qDim));
         if (fragments) {
