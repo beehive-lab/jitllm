@@ -26,6 +26,7 @@ import org.beehive.jitllm.inference.sampler.SamplingParams;
 import org.beehive.jitllm.model.Model;
 import org.beehive.jitllm.runtime.batch.BatchExecutor;
 import org.beehive.jitllm.runtime.batch.BatchSlots;
+import org.beehive.jitllm.runtime.batch.SlotSampling;
 import org.beehive.jitllm.runtime.kv.KvCacheManager;
 import org.beehive.jitllm.runtime.metrics.MetricKey;
 import org.beehive.jitllm.runtime.metrics.MetricsSink;
@@ -166,9 +167,11 @@ public final class LLMEngine implements AutoCloseable {
      * Submits a request with its sampling parameters, which travel with it on its {@link
      * ScheduledRequest}.
      *
-     * <p>The batched plan picks every slot's token by device-side argmax and never shows the host
-     * the scores, so only {@link SamplingParams#isGreedyArgmax() greedy argmax} parameters are
-     * accepted. Anything else is refused here rather than run greedily without a word.
+     * <p>The batched plan picks every slot's token on the device and never shows the host the
+     * scores. It honours temperature, top-k, top-p, min-p and the seed when the executor {@link
+     * BatchExecutor#supportsSampling() samples}, and greedy argmax always. Penalties and logits
+     * processors read the generated history on the host, so they are refused here rather than
+     * ignored without a word — as is sampling on an executor that only takes the argmax.
      *
      * @throws IllegalArgumentException for parameters the batched plan cannot honour
      */
@@ -180,12 +183,9 @@ public final class LLMEngine implements AutoCloseable {
         if (samplingParams == null) {
             throw new IllegalArgumentException("samplingParams must not be null");
         }
-        if (!samplingParams.isGreedyArgmax()) {
-            throw new IllegalArgumentException(
-                    "the engine samples by device-side argmax, so it accepts only greedy sampling"
-                            + " (temperature 0, no top-k, min-p, penalties or logits processors);"
-                            + " got "
-                            + samplingParams);
+        String unsupported = unsupportedSampling(samplingParams, executor.supportsSampling());
+        if (unsupported != null) {
+            throw new IllegalArgumentException(unsupported + "; got " + samplingParams);
         }
         if (promptTokens == null || promptTokens.length == 0) {
             throw new IllegalArgumentException(
@@ -429,6 +429,8 @@ public final class LLMEngine implements AutoCloseable {
         int[] tokens = new int[slots.length];
         int[] positions = new int[slots.length];
         int[] kvSlots = new int[slots.length];
+        SlotSampling[] sampling = new SlotSampling[slots.length];
+        java.util.Arrays.fill(sampling, SlotSampling.GREEDY);
         for (int slot = 0; slot < slots.length; slot++) {
             ScheduledRequest request = slots[slot];
             if (request == null) {
@@ -439,12 +441,57 @@ public final class LLMEngine implements AutoCloseable {
             int lastSampled =
                     handle.tokenCount() > 0 ? handle.tokens().get(handle.tokenCount() - 1) : 0;
             tokens[slot] = request.nextInput(lastSampled);
+            // A prompt-feeding step's sample is discarded, so it takes the cheap argmax. The
+            // stream counter is the request's own token index, not the engine's step, so a seed
+            // draws the same tokens whatever shares the batch.
+            sampling[slot] =
+                    request.isGenerating()
+                            ? slotSampling(request.samplingParams(), handle.tokenCount())
+                            : SlotSampling.GREEDY;
             // The absolute sequence position, which is how many tokens this sequence has been fed —
             // prompt and generated alike. The KV block table is indexed by it.
             positions[slot] = request.consumed();
             kvSlots[slot] = request.lease().slot();
         }
-        return new BatchSlots(active, tokens, positions, kvSlots);
+        return new BatchSlots(active, tokens, positions, kvSlots, sampling);
+    }
+
+    /**
+     * Why the batched plan cannot honour {@code params}, or null if it can.
+     *
+     * <p>Package-private for the tests. Temperature 0 is argmax whatever the filters say, as on the
+     * CPU sampler.
+     */
+    static String unsupportedSampling(SamplingParams params, boolean executorSamples) {
+        if (params.hasPenalties() || !params.logitsProcessors().isEmpty()) {
+            return "the batched engine samples on the device and does not support repetition,"
+                    + " presence or frequency penalties or logits processors";
+        }
+        float t = params.temperature();
+        if (!(t >= 0f) || Float.isInfinite(t)) {
+            return "temperature must be 0 (greedy) or positive and finite";
+        }
+        if (t > 0f && !executorSamples) {
+            return "this engine's executor takes only the argmax, so it accepts only greedy"
+                    + " sampling (temperature 0)";
+        }
+        if (Float.isNaN(params.topP()) || !(params.minP() <= 1f)) {
+            return "top_p must be a number and min_p at most 1";
+        }
+        return null;
+    }
+
+    private static SlotSampling slotSampling(SamplingParams params, int step) {
+        if (params.temperature() == 0f) {
+            return SlotSampling.GREEDY;
+        }
+        return new SlotSampling(
+                params.temperature(),
+                params.topK(),
+                params.topP(),
+                params.minP(),
+                params.seed(),
+                step);
     }
 
     private static boolean isEmpty(ScheduledRequest[] slots) {

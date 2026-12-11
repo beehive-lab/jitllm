@@ -28,13 +28,21 @@ package org.beehive.jitllm.runtime.batch;
  * @param tokens per slot: the token to feed it this step. Ignored where inactive
  * @param positions per slot: the sequence position this token occupies. Ignored where inactive
  * @param kvSlots per slot: its row in the KV block table. Ignored where inactive
+ * @param sampling per slot: how to pick its token. {@link SlotSampling#GREEDY} where inactive
  */
-public record BatchSlots(boolean[] active, int[] tokens, int[] positions, int[] kvSlots) {
+public record BatchSlots(
+        boolean[] active, int[] tokens, int[] positions, int[] kvSlots, SlotSampling[] sampling) {
+
+    /** Every slot greedy. */
+    public BatchSlots(boolean[] active, int[] tokens, int[] positions, int[] kvSlots) {
+        this(active, tokens, positions, kvSlots, greedy(active.length));
+    }
 
     public BatchSlots {
         if (active.length != tokens.length
                 || active.length != positions.length
-                || active.length != kvSlots.length) {
+                || active.length != kvSlots.length
+                || active.length != sampling.length) {
             throw new IllegalArgumentException(
                     "a batch is fixed width: got "
                             + active.length
@@ -44,8 +52,32 @@ public record BatchSlots(boolean[] active, int[] tokens, int[] positions, int[] 
                             + positions.length
                             + " positions, "
                             + kvSlots.length
-                            + " kv slots");
+                            + " kv slots, "
+                            + sampling.length
+                            + " sampling entries");
         }
+        for (int slot = 0; slot < sampling.length; slot++) {
+            if (sampling[slot] == null) {
+                throw new IllegalArgumentException(
+                        "slot " + slot + " has no sampling; an inactive slot is GREEDY, not null");
+            }
+        }
+    }
+
+    private static SlotSampling[] greedy(int width) {
+        SlotSampling[] all = new SlotSampling[width];
+        java.util.Arrays.fill(all, SlotSampling.GREEDY);
+        return all;
+    }
+
+    /** Whether any active slot samples rather than taking the argmax. */
+    public boolean anySampled() {
+        for (int slot = 0; slot < active.length; slot++) {
+            if (active[slot] && !sampling[slot].isGreedy()) {
+                return true;
+            }
+        }
+        return false;
     }
 
     public int width() {

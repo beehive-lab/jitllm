@@ -13,6 +13,7 @@ properties are now `-Djitllm.*`.
 ### Other Changes
 
 - [feat][sampler] LogitsProcessor SPI and full per-request SamplingParams
+- [feat][batch] On-device temperature/top-k/top-p/min-p sampling for continuous batching
 
 ## [3.1.1] - 2026-12-10
 
