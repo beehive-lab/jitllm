@@ -27,6 +27,10 @@ name: PR code review
 # Because of pull_request_target, changes to this file take effect only once merged to main.
 
 on:
+  # TEMPORARY, for testing this workflow on its own pull request before merge: drop before merging.
+  pull_request:
+    branches: [ main ]
+    types: [labeled]
   pull_request_target:
     branches: [ main ]
     types: [labeled]
@@ -84,7 +88,8 @@ jobs:
       - name: Checkout jitllm (main)
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.repository.default_branch }}
+          # TEMPORARY: the pull request's branch while testing, since main lacks scripts/post_pr_review.py
+          ref: ${{ github.event_name == 'pull_request' && github.head_ref || github.event.repository.default_branch }}
           clean: false
           persist-credentials: false
 
