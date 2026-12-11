@@ -355,7 +355,7 @@ public class GraniteChatFormat implements ChatFormat {
      * spelling is read too. Nothing else is: without one of the two markers, JSON in a response is
      * an answer, not a call.
      */
-    static List<ToolCallExtract> parseGranite32(String responseText) {
+    public static List<ToolCallExtract> parseGranite32(String responseText) {
         List<ToolCallExtract> calls = new ArrayList<>();
         if (responseText == null) {
             return calls;
