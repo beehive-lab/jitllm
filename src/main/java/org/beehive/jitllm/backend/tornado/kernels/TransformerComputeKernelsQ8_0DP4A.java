@@ -36,27 +36,38 @@ import uk.ac.manchester.tornado.api.utils.QuantizationUtils;
  *
  * <p>One workgroup per output row, as in the Q4_0 kernels: each lane walks blocks, each warp
  * reduces with shuffles, and lane 0 combines the warps. {@code localWorkGroupSize} must be a
- * multiple of 32. The weight bytes are read two at a time, which keeps every read aligned: a block
- * starts at an even offset and its quants two bytes later.
+ * multiple of 32. A block's quants are read as nine aligned 32-bit words ({@link #blockDot}), and a
+ * weight must hold an even number of blocks.
  */
 // @formatter:on
 public final class TransformerComputeKernelsQ8_0DP4A {
 
     private static final int QK = 32;
     private static final int BLOCK_BYTES = 34;
-    private static final int QS_OFFSET = 2;
 
     private TransformerComputeKernelsQ8_0DP4A() {}
 
-    /** The integer dot product of one weight block with the activation block it multiplies. */
-    private static int blockDot(ByteArray w, int blockByteOffset, IntArray xQuants, int quantBase) {
+    /**
+     * The integer dot product of weight block {@code blockIndex} with the activation block it
+     * multiplies, from nine aligned 32-bit reads.
+     *
+     * <p>A block is 34 bytes, so an even block starts on a 4-byte boundary and its quants two bytes
+     * later, and an odd block starts two bytes past one and its quants on it. Both read the nine
+     * words from the boundary at or before the block: an odd block's eight quant words are words 1
+     * to 8, and an even block's quant word {@code g} is the high half of word {@code g} and the low
+     * half of word {@code g + 1}. An even block's last word reaches two bytes into the next block,
+     * which exists because a weight holds an even number of blocks.
+     */
+    private static int blockDot(ByteArray w, int blockIndex, IntArray xQuants, int quantBase) {
+        int odd = blockIndex & 1;
+        int base = blockIndex * BLOCK_BYTES - (odd << 1);
         int dot = 0;
+        int word = w.getInt(base);
         for (int g = 0; g < QK / 4; g++) {
-            int offset = blockByteOffset + QS_OFFSET + g * 4;
-            int packed =
-                    (w.getHalfFloat(offset).getHalfFloatValue() & 0xFFFF)
-                            | ((w.getHalfFloat(offset + 2).getHalfFloatValue() & 0xFFFF) << 16);
+            int next = w.getInt(base + 4 + g * 4);
+            int packed = odd != 0 ? next : (word >>> 16) | (next << 16);
             dot = QuantizationUtils.dp4a_packed(packed, xQuants.get(quantBase + g), dot);
+            word = next;
         }
         return dot;
     }
@@ -74,14 +85,46 @@ public final class TransformerComputeKernelsQ8_0DP4A {
         int rowBlockOffset = rowId * blocksPerRow;
         float partial = 0.0f;
         for (int block = context.localIdx; block < blocksPerRow; block += localWorkGroupSize) {
-            int blockByteOffset = (rowBlockOffset + block) * BLOCK_BYTES;
-            float weightScale = w.getHalfFloat(blockByteOffset).getFloat32();
+            int blockIndex = rowBlockOffset + block;
+            float weightScale = w.getHalfFloat(blockIndex * BLOCK_BYTES).getFloat32();
             partial +=
                     weightScale
                             * xScales.get(block)
-                            * blockDot(w, blockByteOffset, xQuants, block * (QK / 4));
+                            * blockDot(w, blockIndex, xQuants, block * (QK / 4));
         }
         return partial;
+    }
+
+    /**
+     * {@link #rowPartial} of two weights of the same shape at once (gate and up): each step reads
+     * both weights' blocks, so twice the loads are in flight. Each sum takes its blocks in the
+     * order {@link #rowPartial} does, so the results are the same.
+     */
+    private static void rowPartialPair(
+            KernelContext context,
+            IntArray xQuants,
+            FloatArray xScales,
+            ByteArray w1,
+            ByteArray w3,
+            int n,
+            int rowId,
+            int localWorkGroupSize,
+            float[] partials) {
+        int blocksPerRow = n / QK;
+        int rowBlockOffset = rowId * blocksPerRow;
+        float first = 0.0f;
+        float second = 0.0f;
+        for (int block = context.localIdx; block < blocksPerRow; block += localWorkGroupSize) {
+            int blockIndex = rowBlockOffset + block;
+            int quantBase = block * (QK / 4);
+            float xScale = xScales.get(block);
+            int dot1 = blockDot(w1, blockIndex, xQuants, quantBase);
+            int dot3 = blockDot(w3, blockIndex, xQuants, quantBase);
+            first += w1.getHalfFloat(blockIndex * BLOCK_BYTES).getFloat32() * xScale * dot1;
+            second += w3.getHalfFloat(blockIndex * BLOCK_BYTES).getFloat32() * xScale * dot3;
+        }
+        partials[0] = first;
+        partials[1] = second;
     }
 
     /** {@code output[row] = w[row]·x}, the activation quantized. */
@@ -328,8 +371,10 @@ public final class TransformerComputeKernelsQ8_0DP4A {
         // Gate in the first warpCount entries, up in the second.
         float[] warpSums = context.allocateFloatLocalArray(warpCount * 2);
 
-        float gate = rowPartial(context, xQuants, xScales, w1, n, rowId, localWorkGroupSize);
-        float up = rowPartial(context, xQuants, xScales, w3, n, rowId, localWorkGroupSize);
+        float[] partials = new float[2];
+        rowPartialPair(context, xQuants, xScales, w1, w3, n, rowId, localWorkGroupSize, partials);
+        float gate = partials[0];
+        float up = partials[1];
         gate += context.simdShuffleDown(gate, 16);
         gate += context.simdShuffleDown(gate, 8);
         gate += context.simdShuffleDown(gate, 4);
@@ -381,8 +426,10 @@ public final class TransformerComputeKernelsQ8_0DP4A {
         // Gate in the first warpCount entries, up in the second.
         float[] warpSums = context.allocateFloatLocalArray(warpCount * 2);
 
-        float gate = rowPartial(context, xQuants, xScales, w1, n, rowId, localWorkGroupSize);
-        float up = rowPartial(context, xQuants, xScales, w3, n, rowId, localWorkGroupSize);
+        float[] partials = new float[2];
+        rowPartialPair(context, xQuants, xScales, w1, w3, n, rowId, localWorkGroupSize, partials);
+        float gate = partials[0];
+        float up = partials[1];
         gate += context.simdShuffleDown(gate, 16);
         gate += context.simdShuffleDown(gate, 8);
         gate += context.simdShuffleDown(gate, 4);

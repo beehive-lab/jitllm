@@ -513,6 +513,97 @@ public final class Qwen35DeltaNetKernels {
         }
     }
 
+    /** Columns of a value head one workgroup of {@link #deltaRuleSplit8Columns} takes. */
+    public static final int DELTA_RULE_COLUMNS = 32;
+
+    // @formatter:off
+    /**
+     * {@link #deltaRuleSplit8} with a value head's columns spread over {@code stateDim / 32}
+     * workgroups: a column's reductions run over its rows only, so columns need no workgroup in
+     * common. Workgroup {@code head * (stateDim / 32) + block} takes columns {@code [32 block, 32
+     * block + 32)}; lane {@code tid} is part {@code tid >> 5} of column {@code 32 block + (tid &
+     * 31)}, so each warp reads 32 consecutive floats of a row. With one workgroup per head only as
+     * many multiprocessors as heads work; this gives each head {@code stateDim / 32} of them.
+     *
+     * <p>Arithmetic per element, and the order the eight parts are combined, are {@link
+     * #deltaRuleSplit8}'s, so the results are bit-identical to it.
+     *
+     * <p>Worker: {@code valueHeads * stateDim / 32} workgroups of {@code 8 * 32} lanes; {@code
+     * stateDim} a multiple of 32.
+     */
+    // @formatter:on
+    public static void deltaRuleSplit8Columns(
+            KernelContext context,
+            FloatArray q,
+            FloatArray k,
+            FloatArray v,
+            FloatArray decay,
+            FloatArray beta,
+            FloatArray state,
+            FloatArray out,
+            int valueHeads,
+            int keyHeads,
+            int stateDim,
+            int stateOffset) {
+        int blocksPerHead = stateDim / DELTA_RULE_COLUMNS;
+        int head = context.groupIdx / blocksPerHead;
+        int tid = context.localIdx;
+        float[] shared = context.allocateFloatLocalArray(DELTA_RULE_PARTS * DELTA_RULE_COLUMNS);
+        // Uniform across the workgroup, so every lane reaches the barriers inside or none does.
+        if (head < valueHeads) {
+            int block = context.groupIdx - head * blocksPerHead;
+            int lane = tid & (DELTA_RULE_COLUMNS - 1);
+            int part = tid / DELTA_RULE_COLUMNS;
+            int column = block * DELTA_RULE_COLUMNS + lane;
+
+            int stateBase = stateOffset + head * stateDim * stateDim;
+            int kvBase = (head % keyHeads) * stateDim;
+            int valueBase = head * stateDim;
+
+            float g = decay.get(head);
+            float b = beta.get(head);
+
+            int rows = stateDim / DELTA_RULE_PARTS;
+            int rowStart = part * rows;
+            int rowEnd = rowStart + rows;
+
+            float partial = 0.0f;
+            for (int i = rowStart; i < rowEnd; i++) {
+                int index = stateBase + i * stateDim + column;
+                float decayed = state.get(index) * g;
+                state.set(index, decayed);
+                partial += decayed * k.get(kvBase + i);
+            }
+            shared[tid] = partial;
+            context.localBarrier();
+
+            float prediction = 0.0f;
+            for (int p = 0; p < DELTA_RULE_PARTS; p++) {
+                prediction += shared[p * DELTA_RULE_COLUMNS + lane];
+            }
+            float correction = (v.get(valueBase + column) - prediction) * b;
+            context.localBarrier();
+
+            float partialReadout = 0.0f;
+            for (int i = rowStart; i < rowEnd; i++) {
+                int index = stateBase + i * stateDim + column;
+                float updated = state.get(index) + k.get(kvBase + i) * correction;
+                state.set(index, updated);
+                partialReadout += updated * q.get(kvBase + i);
+            }
+            shared[tid] = partialReadout;
+            context.localBarrier();
+
+            if (part == 0) {
+                float readout = 0.0f;
+                for (int p = 0; p < DELTA_RULE_PARTS; p++) {
+                    readout += shared[p * DELTA_RULE_COLUMNS + lane];
+                }
+                out.set(valueBase + column, readout);
+            }
+        }
+    }
+
     /** One lane per (value head, value column) — {@code valueHeads * stateDim} of them. */
     public static void deltaRule(
             KernelContext context,

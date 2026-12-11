@@ -84,9 +84,30 @@ public class Qwen3Q8_0FFNLayers
 
     /**
      * Lanes per output row for the packed projections: a multiple of 32. One warp covers a
-     * 1024-wide row with a block per lane.
+     * 1024-wide row with a block per lane. The per-weight projections of a mixed layer use it; the
+     * Q8_0 layer's own projections take the widths below.
      */
     private static final int PACKED_LOCAL = 32;
+
+    // @formatter:off
+    /**
+     * Lanes per output row of the fused Q, K and V projection. The four widths here are measured on
+     * Qwen3-8B Q8_0 on an A100 (tg128, 106.1 tok/s with 32 lanes for all four): a wider workgroup
+     * keeps more loads in flight where a projection has few rows or long ones. The down projection
+     * gains most, its 4096 rows each 12288 long: 108.2 at 128 lanes, 107.6 at 256; then 109.2 with
+     * 64 for the output projection; 64 for Q, K and V gave 108.5 against 108.2.
+     */
+    // @formatter:on
+    private static final int QKV_LOCAL = PACKED_LOCAL;
+
+    /** Lanes per output row of the attention output projection; see {@link #QKV_LOCAL}. */
+    private static final int OUTPUT_LOCAL = 64;
+
+    /** Lanes per output row of the fused gate and up projection; see {@link #QKV_LOCAL}. */
+    private static final int GATE_UP_LOCAL = 64;
+
+    /** Lanes per output row of the down projection; see {@link #QKV_LOCAL}. */
+    private static final int DOWN_LOCAL = 128;
 
     /** The per-weight projections of a layer that is not entirely Q8_0. */
     private final QuantizedProjections projections;
@@ -112,8 +133,8 @@ public class Qwen3Q8_0FFNLayers
 
     static final int LAYERS_PER_GRAPH = 7;
 
-    private static WorkerGrid packedWorker(int rows) {
-        return PackedActivationTasks.projectionWorker(rows, PACKED_LOCAL);
+    private static WorkerGrid packedWorker(int rows, int local) {
+        return PackedActivationTasks.projectionWorker(rows, local);
     }
 
     public Qwen3Q8_0FFNLayers(
@@ -202,17 +223,21 @@ public class Qwen3Q8_0FFNLayers
             } else if (packed) {
                 gridScheduler.addWorkerGrid(
                         l + "attn_rms_apply", PackedActivationTasks.quantizeWorker(config.dim()));
-                gridScheduler.addWorkerGrid(l + "qkv_projection", packedWorker(fusedQKVRows));
+                gridScheduler.addWorkerGrid(
+                        l + "qkv_projection", packedWorker(fusedQKVRows, QKV_LOCAL));
                 gridScheduler.addWorkerGrid(
                         l + "attn_out_quantize", PackedActivationTasks.quantizeWorker(qDim0));
-                gridScheduler.addWorkerGrid(l + "attn_output_proj", packedWorker(config.dim()));
+                gridScheduler.addWorkerGrid(
+                        l + "attn_output_proj", packedWorker(config.dim(), OUTPUT_LOCAL));
                 gridScheduler.addWorkerGrid(
                         l + "ffn_rms_apply", PackedActivationTasks.quantizeWorker(config.dim()));
-                gridScheduler.addWorkerGrid(l + "ffn_gate_up", packedWorker(config.hiddenDim()));
+                gridScheduler.addWorkerGrid(
+                        l + "ffn_gate_up", packedWorker(config.hiddenDim(), GATE_UP_LOCAL));
                 gridScheduler.addWorkerGrid(
                         l + "ffn_down_quantize",
                         PackedActivationTasks.quantizeWorker(config.hiddenDim()));
-                gridScheduler.addWorkerGrid(l + "ffn_down_proj", packedWorker(config.dim()));
+                gridScheduler.addWorkerGrid(
+                        l + "ffn_down_proj", packedWorker(config.dim(), DOWN_LOCAL));
             } else {
                 gridScheduler.addWorkerGrid(l + "attn_rms_qkv_projection", fusedQKVWorker);
                 gridScheduler.addWorkerGrid(l + "attn_output_proj", matmul1Worker);
@@ -379,7 +404,7 @@ public class Qwen3Q8_0FFNLayers
                     inputDim,
                     qDim,
                     kvDim,
-                    PACKED_LOCAL);
+                    QKV_LOCAL);
         } else if (useWarpMatmul) {
             unifiedLayer.task(
                     tp + "attn_rms_qkv_projection",
@@ -596,7 +621,7 @@ public class Qwen3Q8_0FFNLayers
                     weights.woLayered[layerIndex].asByteArray(),
                     qDim, // input dim
                     config.dim(), // output dim
-                    PACKED_LOCAL);
+                    OUTPUT_LOCAL);
         } else if (useWarpMatmul) {
             unifiedLayer.task(
                     tp + "attn_output_proj",
@@ -679,7 +704,7 @@ public class Qwen3Q8_0FFNLayers
                     weights.w3Layered[layerIndex].asByteArray(),
                     config.dim(),
                     config.hiddenDim(),
-                    PACKED_LOCAL);
+                    GATE_UP_LOCAL);
         } else if (useWarpMatmul) {
             unifiedLayer.task(
                     tp + "rms_ffn_gate_up",
@@ -738,7 +763,7 @@ public class Qwen3Q8_0FFNLayers
                     weights.w2Layered[layerIndex].asByteArray(),
                     config.hiddenDim(),
                     config.dim(),
-                    PACKED_LOCAL);
+                    DOWN_LOCAL);
         } else if (useWarpMatmul) {
             unifiedLayer.task(
                     tp + "ffn_down_proj",

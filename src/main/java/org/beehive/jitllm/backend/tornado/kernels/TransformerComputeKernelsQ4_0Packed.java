@@ -19,6 +19,7 @@ package org.beehive.jitllm.backend.tornado.kernels;
 
 import uk.ac.manchester.tornado.api.KernelContext;
 import uk.ac.manchester.tornado.api.math.TornadoMath;
+import uk.ac.manchester.tornado.api.types.HalfFloat;
 import uk.ac.manchester.tornado.api.types.arrays.ByteArray;
 import uk.ac.manchester.tornado.api.types.arrays.FloatArray;
 import uk.ac.manchester.tornado.api.types.arrays.IntArray;
@@ -33,13 +34,15 @@ import uk.ac.manchester.tornado.api.utils.QuantizationUtils;
  * 64 + 8g + 7} of a 128-column tile, whose nibbles of a round are 512 contiguous bytes (the GEMM
  * lanes {@code 64g .. 64g + 63}). Lane {@code L} of a warp reads two of those lanes' eight bytes,
  * one aligned 64-bit load each: column pair {@code L >> 3} of the group, quants {@code 4 (L & 7)}
- * to {@code 4 (L & 7) + 3} of both blocks of the round, in both column halves. Its nibbles expand
- * to signed bytes, four per row, multiplied by DP4A against one activation word; each product is
- * scaled by its weight and activation block scales and summed in FP32. The {@link #WARPS} warps
- * split the rounds between them and meet in shared memory.
+ * to {@code 4 (L & 7) + 3} of both blocks of the round, in both column halves. Its nibbles spread
+ * to bytes, four per row, multiplied by DP4A against one activation word from a start of minus
+ * eight times the word's sum, which recentres them; each product is scaled by its weight and
+ * activation block scales and summed in FP32. The {@link #WARPS} warps split the rounds between
+ * them and meet in shared memory.
  *
- * <p>Worker: {@code d / 16 * LOCAL} lanes, local {@link #LOCAL}. Requires {@code d % 128 == 0} and
- * {@code n % 64 == 0}, as the packing does.
+ * <p>Worker: {@code d / 16 * local} lanes, local {@link #matVecLocal}{@code (d)} ({@link
+ * #FUSED_LOCAL} for the fused gate/up). Requires {@code d % 128 == 0} and {@code n % 64 == 0}, as
+ * the packing does.
  */
 // @formatter:on
 public final class TransformerComputeKernelsQ4_0Packed {
@@ -62,21 +65,30 @@ public final class TransformerComputeKernelsQ4_0Packed {
     /** The most warps a workgroup may have: the size of the shared partial sums. */
     private static final int MAX_WARPS = 16;
 
+    /** Threads of a matrix-vector workgroup over a narrow output ({@link #matVecLocal}). */
+    public static final int NARROW_LOCAL = MAX_WARPS * 32;
+
+    /** The most output rows a matrix-vector product runs with {@link #NARROW_LOCAL} threads. */
+    public static final int NARROW_ROWS = 6144;
+
+    /**
+     * Threads of a matrix-vector workgroup over {@code rows} outputs. A narrow output has too few
+     * workgroups of {@link #LOCAL} threads to keep enough loads in flight, so its workgroups take
+     * {@link #MAX_WARPS} warps instead.
+     *
+     * <p>Qwen3.8-27B Q4_0 on an A100 (tg128): 43.7 tok/s with {@link #LOCAL} everywhere, 46.4 with
+     * {@link #NARROW_LOCAL} up to 6144 rows ({@code ffn_down}, {@code attn_output}, {@code
+     * attn_gate}, K, V), 46.1 up to 10240 and 46.3 up to 12288.
+     */
+    public static int matVecLocal(int rows) {
+        return rows <= NARROW_ROWS ? NARROW_LOCAL : LOCAL;
+    }
+
     private static final int TILE_BYTES = Int8GemmKernels.PACKED_Q4_TILE_BYTES;
 
     private static final int QUANT_BYTES = Int8GemmKernels.PACKED_Q4_QUANT_BYTES;
 
     private TransformerComputeKernelsQ4_0Packed() {}
-
-    /** The int8 word of a 16-bit group of four nibbles (see Int8GemmKernels#q4Word). */
-    private static int q4Word(int group) {
-        int x =
-                (group & 0xF)
-                        | ((group & 0xF0) << 4)
-                        | ((group & 0xF00) << 8)
-                        | ((group & 0xF000) << 12);
-        return ((x | 0x80808080) - 0x08080808) ^ 0x80808080;
-    }
 
     /**
      * The four weights of a 16-bit nibble group, each its nibble minus eight, against four
@@ -159,8 +171,28 @@ public final class TransformerComputeKernelsQ4_0Packed {
             long g1 = w1.getLong(tile + laneBytes + 8);
             long u0 = w3.getLong(tile + laneBytes);
             long u1 = w3.getLong(tile + laneBytes + 8);
-            roundDot(w1, xQuants, xScales, tile, round, g0, g1, quad, column, gate);
-            roundDot(w3, xQuants, xScales, tile, round, u0, u1, quad, column, up);
+            for (int b = 0; b < 2; b++) {
+                int block = (round << 1) + b;
+                int x = xQuants.get((block << 3) + quad);
+                float xScale = xScales.get(block);
+                int scales = tile + QUANT_BYTES + (((b << 7) + column) << 1);
+                blockDot(
+                        b == 0 ? (int) g0 : (int) (g0 >>> 32),
+                        b == 0 ? (int) g1 : (int) (g1 >>> 32),
+                        x,
+                        xScale,
+                        w1.getInt(scales),
+                        w1.getInt(scales + 128),
+                        gate);
+                blockDot(
+                        b == 0 ? (int) u0 : (int) (u0 >>> 32),
+                        b == 0 ? (int) u1 : (int) (u1 >>> 32),
+                        x,
+                        xScale,
+                        w3.getInt(scales),
+                        w3.getInt(scales + 128),
+                        up);
+            }
         }
     }
 
@@ -189,28 +221,46 @@ public final class TransformerComputeKernelsQ4_0Packed {
             int x = xQuants.get((block << 3) + quad);
             float xScale = xScales.get(block);
             int scales = tile + QUANT_BYTES + (((b << 7) + column) << 1);
-            // Each row's four nibbles gathered while they are a small 16-bit group, then expanded:
-            // no step masks or shifts a word with its top bit set (TornadoVM miscompiles such
-            // masks here). Group g holds (c, k), (c, k + 1), (c + 1, k), (c + 1, k + 1).
-            int g0h = g0 >> 16;
-            int g1h = g1 >> 16;
-            int even = q4Word((g0 & 0xFF) | ((g1 & 0xFF) << 8));
-            int odd = q4Word(((g0 >> 8) & 0xFF) | (((g1 >> 8) & 0xFF) << 8));
-            acc[0] +=
-                    QuantizationUtils.dp4a_packed(even, x, 0)
-                            * (w.getHalfFloat(scales).getFloat32() * xScale);
-            acc[1] +=
-                    QuantizationUtils.dp4a_packed(odd, x, 0)
-                            * (w.getHalfFloat(scales + 2).getFloat32() * xScale);
-            even = q4Word((g0h & 0xFF) | ((g1h & 0xFF) << 8));
-            odd = q4Word(((g0h >> 8) & 0xFF) | (((g1h >> 8) & 0xFF) << 8));
-            acc[2] +=
-                    QuantizationUtils.dp4a_packed(even, x, 0)
-                            * (w.getHalfFloat(scales + 128).getFloat32() * xScale);
-            acc[3] +=
-                    QuantizationUtils.dp4a_packed(odd, x, 0)
-                            * (w.getHalfFloat(scales + 130).getFloat32() * xScale);
+            blockDot(g0, g1, x, xScale, w.getInt(scales), w.getInt(scales + 128), acc);
         }
+    }
+
+    /**
+     * One block's products of this lane's four rows: nibble groups {@code g0}, {@code g1} against
+     * activation word {@code x}. The rows' FP16 scales come as two words, each the scales of a
+     * column pair: {@code lowScales} the pair in the low half, {@code highScales} the pair in the
+     * high half.
+     */
+    private static void blockDot(
+            int g0, int g1, int x, float xScale, int lowScales, int highScales, float[] acc) {
+        // Byte r of g0 holds row r's nibbles k and k + 1 (rows: low-half even, odd, high-half
+        // even, odd), byte r of g1 its k + 2 and k + 3. Each nibble is spread to a byte of its
+        // own and the four bytes of a row gathered into one word (a 4x4 byte transpose). Every
+        // word below has its top bit clear, so no step masks or shifts a word with it set
+        // (TornadoVM miscompiles such masks here).
+        int k0 = g0 & 0x0F0F0F0F;
+        int k1 = (g0 >> 4) & 0x0F0F0F0F;
+        int k2 = g1 & 0x0F0F0F0F;
+        int k3 = (g1 >> 4) & 0x0F0F0F0F;
+        int k01Low = (k0 & 0x00FF00FF) | ((k1 & 0x00FF00FF) << 8);
+        int k01High = ((k0 >> 8) & 0x00FF00FF) | (((k1 >> 8) & 0x00FF00FF) << 8);
+        int k23Low = (k2 & 0x00FF00FF) | ((k3 & 0x00FF00FF) << 8);
+        int k23High = ((k2 >> 8) & 0x00FF00FF) | (((k3 >> 8) & 0x00FF00FF) << 8);
+        // The nibbles are unsigned; each weight is its nibble minus eight, so every row's dot
+        // product starts from minus eight times the sum of the activation quad.
+        int bias = -(QuantizationUtils.dp4a_packed(0x01010101, x, 0) << 3);
+        acc[0] +=
+                QuantizationUtils.dp4a_packed((k01Low & 0xFFFF) | (k23Low << 16), x, bias)
+                        * (new HalfFloat((short) lowScales).getFloat32() * xScale);
+        acc[1] +=
+                QuantizationUtils.dp4a_packed((k01High & 0xFFFF) | (k23High << 16), x, bias)
+                        * (new HalfFloat((short) (lowScales >>> 16)).getFloat32() * xScale);
+        acc[2] +=
+                QuantizationUtils.dp4a_packed((k01Low >> 16) | ((k23Low >> 16) << 16), x, bias)
+                        * (new HalfFloat((short) highScales).getFloat32() * xScale);
+        acc[3] +=
+                QuantizationUtils.dp4a_packed((k01High >> 16) | ((k23High >> 16) << 16), x, bias)
+                        * (new HalfFloat((short) (highScales >>> 16)).getFloat32() * xScale);
     }
 
     /** {@link #accumulate} against an FP32 activation. */

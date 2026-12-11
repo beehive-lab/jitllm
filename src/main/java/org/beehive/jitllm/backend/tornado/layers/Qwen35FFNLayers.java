@@ -1200,6 +1200,11 @@ public class Qwen35FFNLayers
     public enum DeltaRuleGeometry {
         /** {@code deltaRuleSplit8}: a workgroup of {@code 8 * headDim} lanes per value head. */
         SPLIT8(Qwen35DeltaNetKernels.DELTA_RULE_PARTS),
+        /**
+         * {@code deltaRuleSplit8Columns}: {@code headDim / 32} workgroups of {@code 8 * 32} lanes
+         * per value head.
+         */
+        SPLIT8_COLUMNS(Qwen35DeltaNetKernels.DELTA_RULE_PARTS),
         /** {@code deltaRuleSplit}: a workgroup of {@code 2 * headDim} lanes per value head. */
         SPLIT2(2),
         /** {@code deltaRule}: a lane per column, the elementwise workgroup. */
@@ -1213,7 +1218,16 @@ public class Qwen35FFNLayers
 
         /** The workgroup the kernel needs, or 0 for the elementwise default. */
         int localSize(int headDim) {
-            return parts * headDim;
+            return this == SPLIT8_COLUMNS
+                    ? parts * Qwen35DeltaNetKernels.DELTA_RULE_COLUMNS
+                    : parts * headDim;
+        }
+
+        /** Whether a value head of {@code headDim} columns can run this geometry. */
+        boolean fits(int headDim) {
+            return this == SPLIT8_COLUMNS
+                    ? headDim % Qwen35DeltaNetKernels.DELTA_RULE_COLUMNS == 0
+                    : headDim % parts == 0;
         }
     }
 
@@ -1229,16 +1243,21 @@ public class Qwen35FFNLayers
      * kernel, it runs a wrong one. So a split geometry is chosen only when the device reports a
      * limit that admits it, in full; an unknown limit admits none. The eight-part kernel is
      * preferred (measured +1.7-1.9% decode over the two-part one on this family's 128-wide head,
-     * closer to FP64); the two-part kernel is the fallback it replaced; the lane-per-column kernel
-     * needs no assumption beyond the elementwise workgroup and always runs.
+     * closer to FP64). Where its {@code 8 * headDim} lanes do not fit, the column-split form runs
+     * the same arithmetic in 256-lane workgroups of 32 columns each, which also spreads a head over
+     * several multiprocessors; the two-part kernel remains for a width that is not a multiple of
+     * 32; the lane-per-column kernel needs no assumption beyond the elementwise workgroup and
+     * always runs.
      */
     // @formatter:on
     public static DeltaRuleGeometry selectDeltaRuleGeometry(int headDim, long maxWorkGroup) {
         for (DeltaRuleGeometry g :
-                new DeltaRuleGeometry[] {DeltaRuleGeometry.SPLIT8, DeltaRuleGeometry.SPLIT2}) {
-            if (headDim % g.parts == 0
-                    && maxWorkGroup > 0
-                    && g.localSize(headDim) <= maxWorkGroup) {
+                new DeltaRuleGeometry[] {
+                    DeltaRuleGeometry.SPLIT8,
+                    DeltaRuleGeometry.SPLIT8_COLUMNS,
+                    DeltaRuleGeometry.SPLIT2
+                }) {
+            if (g.fits(headDim) && maxWorkGroup > 0 && g.localSize(headDim) <= maxWorkGroup) {
                 return g;
             }
         }
@@ -1901,6 +1920,24 @@ public class Qwen35FFNLayers
                     config.numberOfKeyHeads(),
                     headV,
                     recurrent * config.deltaNetStateSize());
+        } else if (geometry == DeltaRuleGeometry.SPLIT8_COLUMNS) {
+            // SPLIT8's arithmetic with a head's columns over several workgroups, so the heads
+            // reach every multiprocessor; bit-identical to SPLIT8.
+            layer.task(
+                    tn("ssm_delta_rule"),
+                    Qwen35DeltaNetKernels::deltaRuleSplit8Columns,
+                    context,
+                    qwen35State.workspace.wrapSsmQ,
+                    qwen35State.workspace.wrapSsmK,
+                    qwen35State.workspace.wrapSsmV,
+                    qwen35State.workspace.wrapSsmAlpha,
+                    qwen35State.workspace.wrapSsmBeta,
+                    qwen35State.workspace.wrapDeltaState,
+                    qwen35State.workspace.wrapSsmOut,
+                    valueHeads,
+                    config.numberOfKeyHeads(),
+                    headV,
+                    recurrent * config.deltaNetStateSize());
         } else if (geometry == DeltaRuleGeometry.SPLIT2) {
             // Two lanes a column: the kernel the eight-part one replaced, for a device whose
             // workgroup limit admits 2 * headDim but not 8 * headDim.
@@ -2441,7 +2478,7 @@ public class Qwen35FFNLayers
             int local =
                     task.equals("ffn_gate_up")
                             ? TransformerComputeKernelsQ4_0Packed.FUSED_LOCAL
-                            : TransformerComputeKernelsQ4_0Packed.LOCAL;
+                            : TransformerComputeKernelsQ4_0Packed.matVecLocal(rows);
             return WorkerGridFactory.genericWorker(rows / 16 * local, local);
         }
         if (prepackedQ8Tasks().contains(layer + "." + task)) {
@@ -2459,12 +2496,22 @@ public class Qwen35FFNLayers
         return WorkerGridFactory.genericWorker(rows * matVecLocal(), matVecLocal());
     }
 
-    /** The delta-rule worker grid for a geometry: one workgroup per value head. */
+    /**
+     * The delta-rule worker grid for a geometry: one workgroup per value head, or per 32 columns of
+     * one for {@link DeltaRuleGeometry#SPLIT8_COLUMNS}.
+     */
     static WorkerGrid deltaRuleWorker(DeltaRuleGeometry geometry, Qwen35Configuration config) {
         int headDim = config.headValueDim();
         if (geometry == DeltaRuleGeometry.LANE_PER_COLUMN) {
             return WorkerGridFactory.genericWorker(
                     config.numberOfValueHeads() * headDim, ELEMENTWISE_LOCAL);
+        }
+        if (geometry == DeltaRuleGeometry.SPLIT8_COLUMNS) {
+            return WorkerGridFactory.genericWorker(
+                    config.numberOfValueHeads()
+                            * (headDim / Qwen35DeltaNetKernels.DELTA_RULE_COLUMNS)
+                            * geometry.localSize(headDim),
+                    geometry.localSize(headDim));
         }
         return WorkerGridFactory.genericWorker(
                 config.numberOfValueHeads() * geometry.localSize(headDim),

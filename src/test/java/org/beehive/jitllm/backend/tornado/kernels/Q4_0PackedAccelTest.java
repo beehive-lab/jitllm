@@ -236,10 +236,13 @@ public class Q4_0PackedAccelTest {
         return out;
     }
 
+    /** The grid the decode layers give a {@code d}-row product ({@code matVecLocal(d)}). */
     private static WorkerGrid packedGrid(int d) {
-        return grid(
-                d / 16 * TransformerComputeKernelsQ4_0Packed.LOCAL,
-                TransformerComputeKernelsQ4_0Packed.LOCAL);
+        return packedGrid(d, TransformerComputeKernelsQ4_0Packed.matVecLocal(d));
+    }
+
+    private static WorkerGrid packedGrid(int d, int local) {
+        return grid(d / 16 * local, local);
     }
 
     @Test
@@ -428,7 +431,7 @@ public class Q4_0PackedAccelTest {
                         .transferToHost(DataTransferMode.EVERY_EXECUTION, ref, got);
         GridScheduler s = new GridScheduler();
         s.addWorkerGrid("q4f.r", grid(d * MATVEC_LOCAL, MATVEC_LOCAL));
-        s.addWorkerGrid("q4f.p", packedGrid(d));
+        s.addWorkerGrid("q4f.p", packedGrid(d, TransformerComputeKernelsQ4_0Packed.FUSED_LOCAL));
         try (TornadoExecutionPlan plan = new TornadoExecutionPlan(g.snapshot())) {
             plan.withGridScheduler(s).execute();
         }
