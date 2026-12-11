@@ -47,6 +47,7 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import org.beehive.jitllm.auxiliary.Pair;
 import org.beehive.jitllm.runtime.backend.Device;
+import org.beehive.jitllm.runtime.tensor.MappedFileRegions;
 
 public final class GGUF {
     private static FileChannel fileChannel;
@@ -422,6 +423,9 @@ public final class GGUF {
             for (int i = 0; i < headerBytes; i++) {
                 memorySegment.set(ValueLayout.JAVA_BYTE, i, (byte) 0);
             }
+            // a part of the values can be mapped again on its own (a tensor split's shards)
+            MappedFileRegions.record(
+                    memorySegment.asSlice(headerBytes), fileChannel, mappingOffset);
 
             // store the device-compatible segment
             tensorEntries.put(
@@ -518,7 +522,7 @@ public final class GGUF {
         // The key of the metadata. It is a standard GGUF string, with the following caveats:
         // - It must be a valid ASCII string.
         // - It must be a hierarchical key, where each segment is `lower_snake_case` and separated
-        // by a `.`.
+        // by a `.`; llama.cpp's architecture prefixes may also hold a `-` (glm5-next, gpt-oss).
         // - It must be at most 2^16-1/65535 bytes long.
         // Any keys that do not follow these rules are invalid.
         String key = readString(fileChannel); // gguf_string_t key;
@@ -529,6 +533,7 @@ public final class GGUF {
                                 ('a' <= cp && cp <= 'z')
                                         || ('0' <= cp && cp <= '9')
                                         || cp == '_'
+                                        || cp == '-'
                                         || cp == '.');
         Object value = readMetadataValue(fileChannel);
         return new Pair<>(key, value);

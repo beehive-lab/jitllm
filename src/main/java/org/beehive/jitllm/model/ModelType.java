@@ -36,6 +36,8 @@ public enum ModelType {
     DEEPSEEK_2,
     LFM2_MOE,
     GPT_OSS,
+    GLM_5_NEXT,
+    KIMI_LINEAR,
     UNKNOWN;
 
     public boolean isDeepSeekR1() {

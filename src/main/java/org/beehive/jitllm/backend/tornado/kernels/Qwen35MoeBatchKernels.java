@@ -60,7 +60,7 @@ public final class Qwen35MoeBatchKernels {
     /** Rows of one expert tile: four 16-row MMA sub-tiles sharing each staged weight tile. */
     public static final int TILE_ROWS = 64;
 
-    private static final int SUB_TILES = TILE_ROWS / 16;
+    static final int SUB_TILES = TILE_ROWS / 16;
 
     /** Output columns of one GEMM block. */
     public static final int TILE_COLS = 128;
@@ -72,10 +72,10 @@ public final class Qwen35MoeBatchKernels {
     private static final int BLOCK_BYTES = 34;
 
     /** Words of one round's activation tile per 32-block: 64 rows of 32 bytes. */
-    private static final int A_WORDS = 512;
+    static final int A_WORDS = 512;
 
     /** Words of one round's weight tile per 32-block: 128 columns of 32 bytes. */
-    private static final int B_WORDS = 1024;
+    static final int B_WORDS = 1024;
 
     /** The most tiles a chunk of {@code assignments} over {@code experts} experts can cut into. */
     public static int maxTiles(int assignments, int experts) {
@@ -355,7 +355,12 @@ public final class Qwen35MoeBatchKernels {
      * {@code row}, and {@code position[token * used + slot]} the sorted row of that assignment.
      * Which row of its expert's range an assignment gets depends on timing, and nothing computed
      * depends on it: every row of a tile is computed from its own token alone, and {@link #combine}
-     * reads each assignment back through {@code position}. Worker: one block of {@link
+     * reads each assignment back through {@code position}.
+     *
+     * <p>An assignment to an expert id of {@code experts} or more (a device of a tensor split sends
+     * there every assignment to an expert another device holds, with weight 0) is neither counted
+     * nor sorted: it takes row 0 as its position, which {@link #combine} weighs by 0, and does not
+     * queue on one counter with every other such assignment. Worker: one block of {@link
      * #GROUP_THREADS} lanes ({@code experts} at most that).
      */
     // @formatter:on
@@ -378,7 +383,10 @@ public final class Qwen35MoeBatchKernels {
         }
         context.localBarrier();
         for (int a = tid; a < total; a += GROUP_THREADS) {
-            context.atomicAdd(counts, ids.get(a), 1);
+            int e = ids.get(a);
+            if (e < experts) {
+                context.atomicAdd(counts, e, 1);
+            }
         }
         context.localBarrier();
         if (tid == 0) {
@@ -400,14 +408,18 @@ public final class Qwen35MoeBatchKernels {
         context.localBarrier();
         for (int a = tid; a < total; a += GROUP_THREADS) {
             int e = ids.get(a);
-            int expected = cursor[e];
-            int seen = context.atomicCAS(cursor, e, expected, expected + 1);
-            while (seen != expected) {
-                expected = seen;
-                seen = context.atomicCAS(cursor, e, expected, expected + 1);
+            if (e < experts) {
+                int expected = cursor[e];
+                int seen = context.atomicCAS(cursor, e, expected, expected + 1);
+                while (seen != expected) {
+                    expected = seen;
+                    seen = context.atomicCAS(cursor, e, expected, expected + 1);
+                }
+                sortedToken.set(expected, a / used);
+                position.set(a, expected);
+            } else {
+                position.set(a, 0);
             }
-            sortedToken.set(expected, a / used);
-            position.set(a, expected);
         }
     }
 
@@ -416,7 +428,7 @@ public final class Qwen35MoeBatchKernels {
     }
 
     /** Stages one round's activation tile and scales: 64 rows, two blocks, four words a lane. */
-    private static void stageA(
+    static void stageA(
             KernelContext ctx,
             int[] aTile,
             float[] sA,
@@ -458,7 +470,7 @@ public final class Qwen35MoeBatchKernels {
      * Stages one round's weight tile of one matrix — 128 columns starting at weight row {@code
      * firstRow}, two blocks — and its scales: eight words a lane, read with 16-bit loads.
      */
-    private static void stageB(
+    static void stageB(
             int[] bTile,
             float[] sW,
             ByteArray w,
@@ -764,7 +776,7 @@ public final class Qwen35MoeBatchKernels {
      * {@link #stageB} for Q4_0 weights: the same tile, each word the int8 quants of two columns at
      * one pair of k, decoded from Q4_0 blocks.
      */
-    private static void stageBQ4_0(
+    static void stageBQ4_0(
             int[] bTile,
             float[] sW,
             ByteArray w,

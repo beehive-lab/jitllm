@@ -14,3 +14,5 @@ org.beehive.jitllm.model.provider.Qwen4ExpProvider
 org.beehive.jitllm.model.provider.DeepSeek2Provider
 org.beehive.jitllm.model.provider.Lfm2Provider
 org.beehive.jitllm.model.provider.GptOssProvider
+org.beehive.jitllm.model.provider.Glm5NextProvider
+org.beehive.jitllm.model.provider.KimiLinearProvider
