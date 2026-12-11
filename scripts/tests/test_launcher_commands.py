@@ -71,6 +71,11 @@ class Commands(unittest.TestCase):
         self.assertIn("--no-prefix-caching", legacy_off)
         on = self.java_args("serve", "-m", "stub.gguf", "--gpu", "--continuous-batching", "2")
         self.assertNotIn("--no-prefix-caching", on)
+        self.assertNotIn("--scheduling-policy", on)
+        prio = self.java_args("serve", "-m", "stub.gguf", "--gpu", "--continuous-batching", "2",
+                              "--scheduling-policy", "priority")
+        self.assertEqual("priority", prio[prio.index("--scheduling-policy") + 1])
+        self.reject("serve", "-m", "stub.gguf", "--scheduling-policy", "priority")
         self.assertNotIn("--prompt", args)
         self.assertNotIn("--temperature", args)
         # Off unless asked for, and then its options are not forwarded either.

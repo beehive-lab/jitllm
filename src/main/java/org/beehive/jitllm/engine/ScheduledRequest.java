@@ -76,6 +76,12 @@ public final class ScheduledRequest {
 
     private int maxNewTokens;
 
+    /**
+     * Lower runs sooner, vLLM's semantics. Only {@link SchedulingPolicy#PRIORITY} reads it; ties go
+     * to {@link #sequenceNumber}, the arrival order.
+     */
+    private int priority;
+
     private RequestState state = RequestState.QUEUED;
     private RejectionReason rejectionReason;
     private Throwable failure;
@@ -112,6 +118,15 @@ public final class ScheduledRequest {
 
     void maxNewTokens(int maxNewTokens) {
         this.maxNewTokens = maxNewTokens;
+    }
+
+    /** Lower runs sooner under {@link SchedulingPolicy#PRIORITY}; {@code 0} by default. */
+    public int priority() {
+        return priority;
+    }
+
+    void priority(int priority) {
+        this.priority = priority;
     }
 
     /** Tokens fed so far, which is also the position the next one occupies. */

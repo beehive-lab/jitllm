@@ -116,6 +116,31 @@ public final class LLMEngine implements AutoCloseable {
             int maxQueuedRequests,
             MetricsSink metrics,
             KvAllocation allocation) {
+        this(
+                model,
+                manager,
+                executor,
+                maxBatchSize,
+                maxQueuedRequests,
+                metrics,
+                allocation,
+                SchedulingPolicy.FCFS);
+    }
+
+    /**
+     * @param policy {@link SchedulingPolicy#FCFS} (arrival order) or {@link
+     *     SchedulingPolicy#PRIORITY} (lower {@code priority} first, ties by arrival, and a better
+     *     waiting request may preempt a worse running one)
+     */
+    public LLMEngine(
+            Model model,
+            KvCacheManager manager,
+            BatchExecutor executor,
+            int maxBatchSize,
+            int maxQueuedRequests,
+            MetricsSink metrics,
+            KvAllocation allocation,
+            SchedulingPolicy policy) {
         if (model == null || manager == null || executor == null) {
             throw new IllegalArgumentException(
                     "an engine needs a model, a KV runtime and an executor");
@@ -142,7 +167,8 @@ public final class LLMEngine implements AutoCloseable {
         this.manager = manager;
         this.executor = executor;
         this.metrics = metrics == null ? MetricsSink.disabled() : metrics;
-        this.scheduler = new Scheduler(manager, maxBatchSize, maxQueuedRequests, allocation);
+        this.scheduler =
+                new Scheduler(manager, maxBatchSize, maxQueuedRequests, allocation, policy);
     }
 
     /** The model this engine borrows. It is not this engine's to close. */
@@ -175,6 +201,10 @@ public final class LLMEngine implements AutoCloseable {
         return scheduler.allocation();
     }
 
+    public SchedulingPolicy schedulingPolicy() {
+        return scheduler.policy();
+    }
+
     /**
      * Submits a request. Non-blocking, thread-safe, and never runs model work.
      *
@@ -183,6 +213,18 @@ public final class LLMEngine implements AutoCloseable {
      * "full" from "broken" should not have to read an exception type to do it.
      */
     public RequestHandle addRequest(int[] promptTokens, int maxNewTokens, IntConsumer onToken) {
+        return addRequest(promptTokens, maxNewTokens, onToken, 0);
+    }
+
+    /**
+     * Submits a request with a priority.
+     *
+     * @param priority lower runs sooner under {@link SchedulingPolicy#PRIORITY}, ties going to the
+     *     earlier arrival; {@code 0} by default. Ignored under {@link SchedulingPolicy#FCFS}, as
+     *     vLLM ignores it under {@code fcfs}
+     */
+    public RequestHandle addRequest(
+            int[] promptTokens, int maxNewTokens, IntConsumer onToken, int priority) {
         if (promptTokens == null || promptTokens.length == 0) {
             throw new IllegalArgumentException(
                     "a request needs prepared prompt tokens. The engine"
@@ -202,7 +244,7 @@ public final class LLMEngine implements AutoCloseable {
                 scheduler.cancel(request); // no-op; keeps the handle terminal and consistent
                 return handle;
             }
-            request = scheduler.submit(declaredBudgetTokens);
+            request = scheduler.submit(declaredBudgetTokens, priority);
             request.promptTokens(promptTokens);
             request.maxNewTokens(maxNewTokens);
             handle = new RequestHandle(request, onToken);
@@ -278,8 +320,17 @@ public final class LLMEngine implements AutoCloseable {
                 if (metrics.isEnabled() && !growth.preempted().isEmpty()) {
                     metrics.record(MetricKey.REQUESTS_PREEMPTED, growth.preempted().size());
                 }
+                // Under PRIORITY, admission may itself preempt a worse running request for a better
+                // waiting one; those preemptions are counted like the growth ones.
+                long preemptionsBefore = scheduler.preemptionCount();
                 List<ScheduledRequest> admittedNow =
-                        growth.preempted().isEmpty() ? scheduler.admit() : List.of();
+                        growth.preempted().isEmpty()
+                                ? scheduler.admit(this::generatedSoFar)
+                                : List.of();
+                long admissionPreemptions = scheduler.preemptionCount() - preemptionsBefore;
+                if (metrics.isEnabled() && admissionPreemptions > 0) {
+                    metrics.record(MetricKey.REQUESTS_PREEMPTED, admissionPreemptions);
+                }
                 boolean prefixCaching = manager.prefixCachingEnabled();
                 for (ScheduledRequest admitted : admittedNow) {
                     if (metrics.isEnabled() && prefixCaching) {

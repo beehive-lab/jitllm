@@ -18,6 +18,7 @@
 package org.beehive.jitllm.server;
 
 import java.nio.file.Path;
+import org.beehive.jitllm.engine.SchedulingPolicy;
 import org.beehive.jitllm.integration.cli.ModelRunConfig;
 
 /** HTTP configuration, independent of terminal prompts and sampling. */
@@ -27,7 +28,26 @@ record ServerOptions(
         int port,
         int batchSlots,
         int maxQueuedRequests,
-        boolean prefixCaching) {
+        boolean prefixCaching,
+        SchedulingPolicy schedulingPolicy) {
+
+    ServerOptions(
+            ModelRunConfig model,
+            String host,
+            int port,
+            int batchSlots,
+            int maxQueuedRequests,
+            boolean prefixCaching) {
+        this(
+                model,
+                host,
+                port,
+                batchSlots,
+                maxQueuedRequests,
+                prefixCaching,
+                SchedulingPolicy.FCFS);
+    }
+
     // The checks use the parameter, not continuousBatching(): in a compact constructor the
     // fields are not assigned until it returns, so the accessor would read the default.
     ServerOptions {
@@ -37,6 +57,11 @@ record ServerOptions(
             throw new IllegalArgumentException("Invalid server concurrency or queue capacity");
         if (batchSlots > 1 && !model.gpu())
             throw new IllegalArgumentException("--continuous-batching requires --gpu");
+        if (schedulingPolicy == null) schedulingPolicy = SchedulingPolicy.FCFS;
+        if (schedulingPolicy != SchedulingPolicy.FCFS && batchSlots <= 1)
+            // The single-session path serves one request at a time; there is nothing to order.
+            throw new IllegalArgumentException(
+                    "--scheduling-policy priority requires --continuous-batching");
         if (batchSlots > 1
                 && (Boolean.getBoolean("jitllm.withPrefillDecode")
                         || Integer.getInteger("jitllm.prefillBatchSize", 1) > 1
@@ -85,6 +110,7 @@ record ServerOptions(
         Integer legacyEntries = Integer.getInteger("server.prefixCacheEntries");
         boolean prefixCaching = legacyEntries == null || legacyEntries > 0;
         boolean prefixEntriesGiven = false;
+        SchedulingPolicy schedulingPolicy = SchedulingPolicy.FCFS;
         boolean gpu = Boolean.getBoolean("use.tornadovm"), contextSet = false;
         for (int i = 0; i < args.length; i++) {
             String option = args[i];
@@ -185,6 +211,7 @@ record ServerOptions(
                         System.err.println(option + " is deprecated; use --continuous-batching.");
                 }
                 case "--max-queued-requests" -> queued = Integer.parseInt(value);
+                case "--scheduling-policy" -> schedulingPolicy = SchedulingPolicy.parse(value);
                 case "--prefix-cache-entries" -> {
                     int entries = Integer.parseInt(value);
                     if (entries < 0)
@@ -218,6 +245,7 @@ record ServerOptions(
                 port,
                 batchSlots,
                 queued,
-                prefixCaching);
+                prefixCaching,
+                schedulingPolicy);
     }
 }

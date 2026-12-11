@@ -372,7 +372,8 @@ public final class OpenAIServer implements AutoCloseable {
                             options.batchSlots(),
                             options.maxQueuedRequests(),
                             contextLength,
-                            options.prefixCaching());
+                            options.prefixCaching(),
+                            options.schedulingPolicy());
             server = new OpenAIServer(service, served, config.gpu(), contextLength);
             try {
                 if (StartupDiagnostics.verbose()) {
@@ -663,7 +664,10 @@ public final class OpenAIServer implements AutoCloseable {
         int promptChars = promptCharacters(messages);
         String path = chat ? "POST /v1/chat/completions" : "POST /v1/completions";
 
-        var req = new InferenceService.Request(messages, maxTokens, temperature, topP, seed);
+        int priority = Json.intVal(body, "priority", 0); // vLLM's extension; lower runs sooner
+        var req =
+                new InferenceService.Request(
+                        messages, maxTokens, temperature, topP, seed, priority);
         String id = (chat ? "chatcmpl-" : "cmpl-") + seq.incrementAndGet();
         long created = System.currentTimeMillis() / 1000;
         String summary = requestSummary(id, path, requestedModel, promptChars, maxTokens, stream);

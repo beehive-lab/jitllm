@@ -592,6 +592,8 @@ class LlamaRunner:
                 # on (N > 0) or off (0).
                 if args.no_prefix_caching or args.prefix_cache_entries == 0:
                     srv.append("--no-prefix-caching")
+                if args.scheduling_policy != "fcfs":
+                    srv += ["--scheduling-policy", args.scheduling_policy]
             if args.use_gpu:
                 srv.append("--gpu")
             return cmd + srv
@@ -1097,8 +1099,8 @@ def parse_cli_args(argv):
         batching = args.continuous_batching
         if batching is not None and batching < 2:
             parser.error("--continuous-batching needs at least 2 request slots")
-        if not batching and supplied & {"--max-queued-requests", "--prefix-cache-entries", "--no-prefix-caching"}:
-            parser.error("--max-queued-requests, --no-prefix-caching and --prefix-cache-entries belong to --continuous-batching")
+        if not batching and supplied & {"--max-queued-requests", "--prefix-cache-entries", "--no-prefix-caching", "--scheduling-policy"}:
+            parser.error("--max-queued-requests, --no-prefix-caching, --prefix-cache-entries and --scheduling-policy belong to --continuous-batching")
         if args.max_queued_requests < 1 or (args.prefix_cache_entries is not None and args.prefix_cache_entries < 0):
             parser.error("--max-queued-requests must be positive; --prefix-cache-entries must be non-negative")
         if batching and not args.use_gpu:
@@ -1111,7 +1113,7 @@ def parse_cli_args(argv):
         parser.error("--print-taskgraph-chain describes the accelerator plan; add --gpu")
     if mode in {"serve", "bench"} and (args.prompt is not None or args.system_prompt is not None or args.max_new_tokens is not None):
         parser.error("prompt and generation-limit options belong to run/chat; serve receives them in HTTP requests")
-    if mode != "serve" and supplied & {"--port", "--host", "--continuous-batching", "--max-queued-requests", "--prefix-cache-entries", "--no-prefix-caching"}:
+    if mode != "serve" and supplied & {"--port", "--host", "--continuous-batching", "--max-queued-requests", "--prefix-cache-entries", "--no-prefix-caching", "--scheduling-policy"}:
         parser.error("HTTP server options require serve/--server")
     if mode != "bench" and supplied & {"--pp", "--tg", "--depth", "--repetitions", "--output", "--bench-args"}:
         parser.error("Benchmark options require bench/--bench")
@@ -1302,6 +1304,10 @@ def create_parser(command=None) -> argparse.ArgumentParser:
     advanced_group.add_argument("--max-queued-requests", type=int, default=64, metavar="N",
                                 help="[experimental] (serve) Requests that may wait for a "
                                      "--continuous-batching slot before new ones are refused")
+    advanced_group.add_argument("--scheduling-policy", choices=["fcfs", "priority"], default="fcfs",
+                                help="[experimental] (serve) --continuous-batching admission order: "
+                                     "fcfs (arrival) or priority (the request's 'priority' field, "
+                                     "lower first, ties by arrival; may preempt a worse running request)")
     advanced_group.add_argument("--no-prefix-caching", action="store_true",
                                 help="[experimental] (serve) Turn off automatic prefix caching, "
                                      "which --continuous-batching otherwise does: full KV blocks "
@@ -1317,7 +1323,7 @@ def create_parser(command=None) -> argparse.ArgumentParser:
     parser.set_defaults(command=command, legacy_context=False)
     if command:
         generation = {"prompt", "system_prompt", "temperature", "top_p", "seed", "max_new_tokens", "stream", "suffix"}
-        server = {"host", "port", "continuous_batching", "max_queued_requests", "prefix_cache_entries", "no_prefix_caching"}
+        server = {"host", "port", "continuous_batching", "max_queued_requests", "prefix_cache_entries", "no_prefix_caching", "scheduling_policy"}
         bench = {"bench_args", "pp", "tg", "depth", "repetitions", "output"}
         modes = {"interactive", "instruct", "server", "bench"}
         hidden = modes | (server if command != "serve" else set()) | (bench if command != "bench" else set())

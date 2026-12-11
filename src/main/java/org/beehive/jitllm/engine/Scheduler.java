@@ -17,10 +17,11 @@
  */
 package org.beehive.jitllm.engine;
 
-import java.util.ArrayDeque;
 import java.util.ArrayList;
-import java.util.Deque;
+import java.util.Comparator;
+import java.util.LinkedList;
 import java.util.List;
+import java.util.ListIterator;
 import java.util.function.Function;
 import org.beehive.jitllm.runtime.backend.CapacityQuery;
 import org.beehive.jitllm.runtime.backend.KvCapacity;
@@ -51,6 +52,13 @@ import org.beehive.jitllm.runtime.kv.KvLease;
  * There is no growth and no preemption, so any exhaustion afterwards is an invariant violation
  * rather than a capacity event.
  *
+ * <p><b>Scheduling policy</b> ({@link SchedulingPolicy}). Under {@code FCFS}, the default, the
+ * queue is arrival order and the victim is the request admitted last. Under {@code PRIORITY} the
+ * queue is ordered by {@code (priority, arrival)} — a preempted request is requeued by the same key
+ * rather than at the front — the victim is the running request with the worst key, and a waiting
+ * head whose priority is strictly better than a running request's may preempt it to be admitted.
+ * Admission still looks only at the head, so head-of-line blocking holds within each policy.
+ *
  * <p><b>Fixed B</b>. The slot count is set at construction; each step may have 0…B running and
  * empty slots are inactive, not errors. Changing B means constructing again.
  *
@@ -75,8 +83,19 @@ public final class Scheduler {
     private final int maxBatchSize;
     private final int maxQueuedRequests;
     private final KvAllocation allocation;
+    private final SchedulingPolicy policy;
 
-    private final Deque<ScheduledRequest> queue = new ArrayDeque<>();
+    /**
+     * {@code (priority, arrival)}, smaller first: the order {@link SchedulingPolicy#PRIORITY}
+     * admits in, and the reverse of the order it preempts in. Arrival is the sequence number, which
+     * is unique, so the order is total.
+     */
+    private static final Comparator<ScheduledRequest> PRIORITY_ORDER =
+            Comparator.<ScheduledRequest>comparingInt(ScheduledRequest::priority)
+                    .thenComparingLong(ScheduledRequest::sequenceNumber);
+
+    /** A list rather than a deque so {@code PRIORITY} can insert by key. */
+    private final LinkedList<ScheduledRequest> queue = new LinkedList<>();
 
     /**
      * Indexed by <b>KV slot</b>, not by an independent batch position.
@@ -121,6 +140,19 @@ public final class Scheduler {
             int maxBatchSize,
             int maxQueuedRequests,
             KvAllocation allocation) {
+        this(manager, maxBatchSize, maxQueuedRequests, allocation, SchedulingPolicy.FCFS);
+    }
+
+    /**
+     * @param policy who is admitted next and who is preempted: arrival order, or {@code (priority,
+     *     arrival)}
+     */
+    public Scheduler(
+            KvCacheManager manager,
+            int maxBatchSize,
+            int maxQueuedRequests,
+            KvAllocation allocation,
+            SchedulingPolicy policy) {
         if (manager == null) {
             throw new IllegalArgumentException("a scheduler needs a KV runtime to reserve against");
         }
@@ -151,7 +183,11 @@ public final class Scheduler {
         if (allocation == null) {
             throw new IllegalArgumentException("a scheduler needs a KV allocation mode");
         }
+        if (policy == null) {
+            throw new IllegalArgumentException("a scheduler needs a scheduling policy");
+        }
         this.allocation = allocation;
+        this.policy = policy;
         this.manager = manager;
         this.maxBatchSize = maxBatchSize;
         this.maxQueuedRequests = maxQueuedRequests;
@@ -165,7 +201,16 @@ public final class Scheduler {
      * rejections are the ones no amount of waiting fixes, plus the queue bound itself.
      */
     public synchronized ScheduledRequest submit(int declaredBudgetTokens) {
+        return submit(declaredBudgetTokens, 0);
+    }
+
+    /**
+     * @param priority lower runs sooner under {@link SchedulingPolicy#PRIORITY}; ignored under
+     *     {@code FCFS}
+     */
+    public synchronized ScheduledRequest submit(int declaredBudgetTokens, int priority) {
         ScheduledRequest request = new ScheduledRequest(nextSequenceNumber++, declaredBudgetTokens);
+        request.priority(priority);
         if (shuttingDown) {
             request.reject(RejectionReason.SHUTDOWN);
             return request;
@@ -182,7 +227,11 @@ public final class Scheduler {
             request.reject(RejectionReason.QUEUE_FULL);
             return request;
         }
-        queue.addLast(request);
+        if (policy == SchedulingPolicy.PRIORITY) {
+            enqueueByPriority(request);
+        } else {
+            queue.addLast(request);
+        }
         return request;
     }
 
@@ -195,18 +244,47 @@ public final class Scheduler {
      * @return the requests that moved to {@code RUNNING}, in admission order
      */
     public synchronized List<ScheduledRequest> admit() {
+        return admit(null);
+    }
+
+    /**
+     * Admission that may preempt for priority: under {@link SchedulingPolicy#PRIORITY} and {@link
+     * KvAllocation#LAZY}, a head that does not fit — no slot, or no blocks — preempts the running
+     * request with the worst {@code (priority, arrival)}, if that request's priority is strictly
+     * worse than the head's, and tries again.
+     *
+     * <p>Two guards keep this from thrashing. A request admitted in this call is never the victim,
+     * and a request preempted in this call is not readmitted in it: admission stops when one
+     * reaches the head. Equal priorities never preempt each other, so two requests cannot take
+     * turns evicting one another.
+     *
+     * @param generatedSoFar the tokens a running request has delivered, which it replays if
+     *     preempted; {@code null} admits without preempting, as {@link #admit()} does
+     */
+    public synchronized List<ScheduledRequest> admit(
+            Function<ScheduledRequest, int[]> generatedSoFar) {
         List<ScheduledRequest> admitted = new ArrayList<>();
+        List<ScheduledRequest> preemptedNow = new ArrayList<>();
         while (!queue.isEmpty()) {
+            ScheduledRequest head = queue.peekFirst();
+            if (preemptedNow.contains(head)) {
+                break; // a victim of this admission is not readmitted by it
+            }
             if (runningCount() >= maxBatchSize) {
+                if (preemptForPriority(head, admitted, preemptedNow, generatedSoFar)) {
+                    continue;
+                }
                 break; // B is full; nothing to admit into
             }
-            ScheduledRequest head = queue.peekFirst();
             // Reuses the longest cached prefix of the known tokens — prompt, plus the replay of
             // a preempted request, which so finds its own blocks again if nothing evicted them.
             // Without prefix caching the lease comes back with nothing prefilled. Blocks the cache
             // supplies are not asked of the pool, so a hit can admit a request a miss could not.
             KvLease lease = manager.tryAcquire(admissionTokens(head), head.knownPrefix());
             if (lease == null) {
+                if (preemptForPriority(head, admitted, preemptedNow, generatedSoFar)) {
+                    continue;
+                }
                 break; // head-of-line blocking, deliberately
             }
             // The lease's slot is the batch position. See the field note: two allocators would be
@@ -227,11 +305,12 @@ public final class Scheduler {
      * Grows every running lease to cover the position it writes next, preempting when the pool is
      * dry. Called at a step boundary, before {@link #admit}.
      *
-     * <p>Running requests are visited oldest admission first, so the requests that have waited
-     * longest get blocks first, and a victim is always one not yet visited or the one asking. A
-     * request that is the only one running and still cannot grow — the pool is smaller than its
-     * sequence — fails with {@code KV_POOL_EXHAUSTED} rather than waiting for blocks that no
-     * running request will ever give back.
+     * <p>Running requests are visited oldest admission first (best {@code (priority, arrival)}
+     * first under {@link SchedulingPolicy#PRIORITY}), so the requests with the strongest claim get
+     * blocks first, and a victim is always one not yet visited or the one asking. A request that is
+     * the only one running and still cannot grow — the pool is smaller than its sequence — fails
+     * with {@code KV_POOL_EXHAUSTED} rather than waiting for blocks that no running request will
+     * ever give back.
      *
      * @param generatedSoFar the tokens a request has already delivered, which it replays if
      *     preempted
@@ -266,21 +345,62 @@ public final class Scheduler {
     }
 
     /**
-     * The running request to preempt when the pool cannot supply a block: the one admitted last.
+     * The running request to preempt when the pool cannot supply a block.
      *
-     * <p>FCFS, as vLLM's {@code fcfs} policy is — the most recently admitted request has the least
-     * work to recompute and the weakest claim to the blocks. This is the single place a scheduling
-     * policy chooses a victim, so priority scheduling changes only this.
+     * <p>Under FCFS, the one admitted last, as vLLM's {@code fcfs} policy does: the most recently
+     * admitted request has the least work to recompute and the weakest claim to the blocks. Under
+     * PRIORITY, the one with the worst {@code (priority, arrival)} — the highest priority value,
+     * then the latest arrival — as vLLM's {@code priority} policy does. Either way the request that
+     * sorts first is never the victim while another runs, which is what guarantees progress.
      */
     private ScheduledRequest selectVictim() {
+        return selectVictim(List.of());
+    }
+
+    private ScheduledRequest selectVictim(List<ScheduledRequest> exempt) {
         ScheduledRequest victim = null;
         for (ScheduledRequest request : slots) {
-            if (request != null
-                    && (victim == null || request.admissionOrder() > victim.admissionOrder())) {
+            if (request == null || exempt.contains(request)) {
+                continue;
+            }
+            if (victim == null || worse(request, victim)) {
                 victim = request;
             }
         }
         return victim;
+    }
+
+    /** Whether {@code a} is a better victim than {@code b} under this policy. */
+    private boolean worse(ScheduledRequest a, ScheduledRequest b) {
+        if (policy == SchedulingPolicy.PRIORITY) {
+            return PRIORITY_ORDER.compare(a, b) > 0;
+        }
+        return a.admissionOrder() > b.admissionOrder();
+    }
+
+    /**
+     * Preempts the worst running request for a waiting head with strictly better priority, so the
+     * head can be admitted. Never one admitted in this same admission pass.
+     *
+     * @return whether a request was preempted, so admission should try the head again
+     */
+    private boolean preemptForPriority(
+            ScheduledRequest head,
+            List<ScheduledRequest> admittedNow,
+            List<ScheduledRequest> preemptedNow,
+            Function<ScheduledRequest, int[]> generatedSoFar) {
+        if (policy != SchedulingPolicy.PRIORITY
+                || allocation != KvAllocation.LAZY
+                || generatedSoFar == null) {
+            return false;
+        }
+        ScheduledRequest victim = selectVictim(admittedNow);
+        if (victim == null || victim.priority() <= head.priority()) {
+            return false; // strictly better only: equal priorities wait their turn
+        }
+        preempt(victim, generatedSoFar.apply(victim));
+        preemptedNow.add(victim);
+        return true;
     }
 
     /**
@@ -291,8 +411,24 @@ public final class Scheduler {
     private void preempt(ScheduledRequest victim, int[] generated) {
         victim.preempt(generated);
         release(victim);
-        queue.addFirst(victim);
+        if (policy == SchedulingPolicy.PRIORITY) {
+            enqueueByPriority(victim); // readmitted by the same key it was first admitted by
+        } else {
+            queue.addFirst(victim);
+        }
         preemptions++;
+    }
+
+    /** Inserts after every request whose key sorts before it; the queue stays sorted. */
+    private void enqueueByPriority(ScheduledRequest request) {
+        ListIterator<ScheduledRequest> it = queue.listIterator();
+        while (it.hasNext()) {
+            if (PRIORITY_ORDER.compare(it.next(), request) > 0) {
+                it.previous();
+                break;
+            }
+        }
+        it.add(request);
     }
 
     /** Preemptions since construction. */
@@ -302,6 +438,10 @@ public final class Scheduler {
 
     public KvAllocation allocation() {
         return allocation;
+    }
+
+    public SchedulingPolicy policy() {
+        return policy;
     }
 
     /** Finished generating: stop token, budget reached, or context full. */
@@ -428,7 +568,13 @@ public final class Scheduler {
                 running.add(request);
             }
         }
-        running.sort((a, b) -> Long.compare(a.admissionOrder(), b.admissionOrder()));
+        // Under PRIORITY the best key grows first, so a victim is still always one not yet visited
+        // or the one asking.
+        running.sort(
+                policy == SchedulingPolicy.PRIORITY
+                        ? PRIORITY_ORDER
+                        : Comparator.<ScheduledRequest>comparingLong(
+                                ScheduledRequest::admissionOrder));
         return running;
     }
 
