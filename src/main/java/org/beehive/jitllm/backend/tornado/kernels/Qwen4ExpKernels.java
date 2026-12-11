@@ -965,4 +965,331 @@ public final class Qwen4ExpKernels {
             x.set(r, x.get(r) + total);
         }
     }
+
+    /** Bytes of a Q4_K block of 256 weights: d, dmin, twelve scale bytes, 128 nibble bytes. */
+    private static final int Q4_K_BLOCK_BYTES = 144;
+
+    /** Bytes of a Q5_K block: d, dmin, twelve scale bytes, 32 high-bit bytes, 128 nibble bytes. */
+    private static final int Q5_K_BLOCK_BYTES = 176;
+
+    // @formatter:off
+    /**
+     * The K-quant lane share of a 256-weight block, as the warp kernels below walk it: lane {@code
+     * l} takes eight consecutive weights of 32-weight group {@code l / 4}, weights {@code 8 * (l %
+     * 4)} on, so a warp covers the block once and its activation loads are two {@code Float4}s a
+     * lane. Every helper returns the lane's eight-term dot product with {@code x0} (weights 0..3)
+     * and {@code x1} (weights 4..7), already scaled.
+     */
+    // @formatter:on
+    private static float q4kLaneDot(
+            ByteArray w, int blockAt, int group, int first, Float4 x0, Float4 x1) {
+        int sm = TransformerComputeKernelsQ4_K.scaleAndMin(w, blockAt + 4, group);
+        float d = w.getHalfFloat(blockAt).getFloat32() * (sm >> 8);
+        float m = w.getHalfFloat(blockAt + 2).getFloat32() * (sm & 0xFF);
+        int qAt = blockAt + 16 + (group >> 1) * 32 + first;
+        int shift = (group & 1) << 2;
+        int w0 = w.getInt(qAt) >>> shift;
+        int w1 = w.getInt(qAt + 4) >>> shift;
+        float dot =
+                (w0 & 15) * x0.getX()
+                        + ((w0 >>> 8) & 15) * x0.getY()
+                        + ((w0 >>> 16) & 15) * x0.getZ()
+                        + ((w0 >>> 24) & 15) * x0.getW()
+                        + (w1 & 15) * x1.getX()
+                        + ((w1 >>> 8) & 15) * x1.getY()
+                        + ((w1 >>> 16) & 15) * x1.getZ()
+                        + ((w1 >>> 24) & 15) * x1.getW();
+        float sum =
+                x0.getX() + x0.getY() + x0.getZ() + x0.getW() + x1.getX() + x1.getY() + x1.getZ()
+                        + x1.getW();
+        return d * dot - m * sum;
+    }
+
+    /**
+     * {@link #q4kLaneDot} for Q5_K: the fifth bit of weight {@code i} is bit {@code group} of
+     * qh[i].
+     */
+    private static float q5kLaneDot(
+            ByteArray w, int blockAt, int group, int first, Float4 x0, Float4 x1) {
+        int sm = TransformerComputeKernelsQ4_K.scaleAndMin(w, blockAt + 4, group);
+        float d = w.getHalfFloat(blockAt).getFloat32() * (sm >> 8);
+        float m = w.getHalfFloat(blockAt + 2).getFloat32() * (sm & 0xFF);
+        int qAt = blockAt + 48 + (group >> 1) * 32 + first;
+        int hAt = blockAt + 16 + first;
+        int shift = (group & 1) << 2;
+        int w0 = w.getInt(qAt) >>> shift;
+        int w1 = w.getInt(qAt + 4) >>> shift;
+        int h0 = w.getInt(hAt) >>> group;
+        int h1 = w.getInt(hAt + 4) >>> group;
+        float dot =
+                ((w0 & 15) | ((h0 & 1) << 4)) * x0.getX()
+                        + (((w0 >>> 8) & 15) | (((h0 >>> 8) & 1) << 4)) * x0.getY()
+                        + (((w0 >>> 16) & 15) | (((h0 >>> 16) & 1) << 4)) * x0.getZ()
+                        + (((w0 >>> 24) & 15) | (((h0 >>> 24) & 1) << 4)) * x0.getW()
+                        + ((w1 & 15) | ((h1 & 1) << 4)) * x1.getX()
+                        + (((w1 >>> 8) & 15) | (((h1 >>> 8) & 1) << 4)) * x1.getY()
+                        + (((w1 >>> 16) & 15) | (((h1 >>> 16) & 1) << 4)) * x1.getZ()
+                        + (((w1 >>> 24) & 15) | (((h1 >>> 24) & 1) << 4)) * x1.getW();
+        float sum =
+                x0.getX() + x0.getY() + x0.getZ() + x0.getW() + x1.getX() + x1.getY() + x1.getZ()
+                        + x1.getW();
+        return d * dot - m * sum;
+    }
+
+    /** One Q6_K weight, {@code q - 32}, from its low-bit and high-bit bytes. */
+    private static int q6kValue(ByteArray w, int lowAt, int highAt, int lowShift, int highShift) {
+        return ((((w.get(lowAt) & 0xFF) >> lowShift) & 15)
+                        | ((((w.get(highAt) & 0xFF) >> highShift) & 3) << 4))
+                - 32;
+    }
+
+    /**
+     * {@link #q4kLaneDot} for Q6_K. Group {@code group} is group {@code group % 4} of half {@code
+     * group / 4}; a 210-byte block leaves its bytes unaligned, so they are read one at a time.
+     */
+    private static float q6kLaneDot(
+            ByteArray w, int blockAt, int group, int first, Float4 x0, Float4 x1) {
+        int half = group >> 2;
+        int inHalf = group & 3;
+        int lowAt = blockAt + half * 64 + (inHalf & 1) * 32 + first;
+        int highAt = blockAt + 128 + half * 32 + first;
+        int lowShift = (inHalf >> 1) << 2;
+        int highShift = inHalf << 1;
+        float scale =
+                w.getHalfFloat(blockAt + 208).getFloat32()
+                        * w.get(blockAt + 192 + half * 8 + (first >> 4) + inHalf * 2);
+        float dot =
+                q6kValue(w, lowAt, highAt, lowShift, highShift) * x0.getX()
+                        + q6kValue(w, lowAt + 1, highAt + 1, lowShift, highShift) * x0.getY()
+                        + q6kValue(w, lowAt + 2, highAt + 2, lowShift, highShift) * x0.getZ()
+                        + q6kValue(w, lowAt + 3, highAt + 3, lowShift, highShift) * x0.getW()
+                        + q6kValue(w, lowAt + 4, highAt + 4, lowShift, highShift) * x1.getX()
+                        + q6kValue(w, lowAt + 5, highAt + 5, lowShift, highShift) * x1.getY()
+                        + q6kValue(w, lowAt + 6, highAt + 6, lowShift, highShift) * x1.getZ()
+                        + q6kValue(w, lowAt + 7, highAt + 7, lowShift, highShift) * x1.getW();
+        return scale * dot;
+    }
+
+    /** The sum of {@code value} over the warp, in lane 0. */
+    private static float warpSum(KernelContext context, float value) {
+        float sum = value;
+        sum += context.simdShuffleDown(sum, 16);
+        sum += context.simdShuffleDown(sum, 8);
+        sum += context.simdShuffleDown(sum, 4);
+        sum += context.simdShuffleDown(sum, 2);
+        sum += context.simdShuffleDown(sum, 1);
+        return sum;
+    }
+
+    // @formatter:off
+    /**
+     * {@link #expertGateUpSiLUIQ4_XSWarp} for Q4_K gate and up tensors: a warp per (slot, row),
+     * {@value #EXPERT_WARP_ROWS} rows per workgroup, each lane eight weights of every block (see
+     * {@link #q4kLaneDot}). Worker: as {@link #expertGateUpSiLUIQ4_XSWarp}'s.
+     */
+    // @formatter:on
+    public static void expertGateUpSiLUQ4_KWarp(
+            KernelContext context,
+            FloatArray x,
+            FloatArray hb,
+            ByteArray gate,
+            ByteArray up,
+            IntArray selected,
+            int n,
+            int expertHidden,
+            int used) {
+        int lane = context.localIdx & 31;
+        int row = context.groupIdx * EXPERT_WARP_ROWS + (context.localIdx >> 5);
+        if (row < used * expertHidden) {
+            int slot = row / expertHidden;
+            int wrow = selected.get(slot) * expertHidden + (row - slot * expertHidden);
+            int blocks = n >> 8;
+            int group = lane >> 2;
+            int first = (lane & 3) << 3;
+            int rowAt = wrow * blocks * Q4_K_BLOCK_BYTES;
+            float g = 0.0f;
+            float u = 0.0f;
+            for (int b = 0; b < blocks; b++) {
+                int blockAt = rowAt + b * Q4_K_BLOCK_BYTES;
+                int xAt = (b << 8) + (group << 5) + first;
+                Float4 x0 = x.getFloat4(xAt);
+                Float4 x1 = x.getFloat4(xAt + 4);
+                g += q4kLaneDot(gate, blockAt, group, first, x0, x1);
+                u += q4kLaneDot(up, blockAt, group, first, x0, x1);
+            }
+            g = warpSum(context, g);
+            u = warpSum(context, u);
+            if (lane == 0) {
+                hb.set(row, g / (1.0f + TornadoMath.exp(-g)) * u);
+            }
+        }
+    }
+
+    /** {@link #expertGateUpSiLUQ4_KWarp} for Q5_K gate and up tensors. */
+    public static void expertGateUpSiLUQ5_KWarp(
+            KernelContext context,
+            FloatArray x,
+            FloatArray hb,
+            ByteArray gate,
+            ByteArray up,
+            IntArray selected,
+            int n,
+            int expertHidden,
+            int used) {
+        int lane = context.localIdx & 31;
+        int row = context.groupIdx * EXPERT_WARP_ROWS + (context.localIdx >> 5);
+        if (row < used * expertHidden) {
+            int slot = row / expertHidden;
+            int wrow = selected.get(slot) * expertHidden + (row - slot * expertHidden);
+            int blocks = n >> 8;
+            int group = lane >> 2;
+            int first = (lane & 3) << 3;
+            int rowAt = wrow * blocks * Q5_K_BLOCK_BYTES;
+            float g = 0.0f;
+            float u = 0.0f;
+            for (int b = 0; b < blocks; b++) {
+                int blockAt = rowAt + b * Q5_K_BLOCK_BYTES;
+                int xAt = (b << 8) + (group << 5) + first;
+                Float4 x0 = x.getFloat4(xAt);
+                Float4 x1 = x.getFloat4(xAt + 4);
+                g += q5kLaneDot(gate, blockAt, group, first, x0, x1);
+                u += q5kLaneDot(up, blockAt, group, first, x0, x1);
+            }
+            g = warpSum(context, g);
+            u = warpSum(context, u);
+            if (lane == 0) {
+                hb.set(row, g / (1.0f + TornadoMath.exp(-g)) * u);
+            }
+        }
+    }
+
+    // @formatter:off
+    /**
+     * {@code x[r] += Σ_s weights[s] · (down_e[r] . hb[s·H ..])}, {@code e = selected[s]}, for Q4_K
+     * down tensors: a warp per output row over every slot and block of the expert hidden width,
+     * {@value #EXPERT_WARP_ROWS} rows per workgroup, each lane eight weights of every block (see
+     * {@link #q4kLaneDot}). Worker: {@code ceil(dim / 8) * 256} lanes, local 256.
+     */
+    // @formatter:on
+    public static void expertDownResidualQ4_KWarp(
+            KernelContext context,
+            FloatArray hb,
+            FloatArray x,
+            ByteArray down,
+            IntArray selected,
+            FloatArray weights,
+            int dim,
+            int expertHidden,
+            int used) {
+        int lane = context.localIdx & 31;
+        int r = context.groupIdx * EXPERT_WARP_ROWS + (context.localIdx >> 5);
+        if (r < dim) {
+            int blocks = expertHidden >> 8;
+            int group = lane >> 2;
+            int first = (lane & 3) << 3;
+            float acc = 0.0f;
+            for (int s = 0; s < used; s++) {
+                int rowAt = (selected.get(s) * dim + r) * blocks * Q4_K_BLOCK_BYTES;
+                float partial = 0.0f;
+                for (int b = 0; b < blocks; b++) {
+                    int hAt = s * expertHidden + (b << 8) + (group << 5) + first;
+                    partial +=
+                            q4kLaneDot(
+                                    down,
+                                    rowAt + b * Q4_K_BLOCK_BYTES,
+                                    group,
+                                    first,
+                                    hb.getFloat4(hAt),
+                                    hb.getFloat4(hAt + 4));
+                }
+                acc += weights.get(s) * partial;
+            }
+            acc = warpSum(context, acc);
+            if (lane == 0) {
+                x.set(r, x.get(r) + acc);
+            }
+        }
+    }
+
+    /** {@link #expertDownResidualQ4_KWarp} for Q5_K down tensors. */
+    public static void expertDownResidualQ5_KWarp(
+            KernelContext context,
+            FloatArray hb,
+            FloatArray x,
+            ByteArray down,
+            IntArray selected,
+            FloatArray weights,
+            int dim,
+            int expertHidden,
+            int used) {
+        int lane = context.localIdx & 31;
+        int r = context.groupIdx * EXPERT_WARP_ROWS + (context.localIdx >> 5);
+        if (r < dim) {
+            int blocks = expertHidden >> 8;
+            int group = lane >> 2;
+            int first = (lane & 3) << 3;
+            float acc = 0.0f;
+            for (int s = 0; s < used; s++) {
+                int rowAt = (selected.get(s) * dim + r) * blocks * Q5_K_BLOCK_BYTES;
+                float partial = 0.0f;
+                for (int b = 0; b < blocks; b++) {
+                    int hAt = s * expertHidden + (b << 8) + (group << 5) + first;
+                    partial +=
+                            q5kLaneDot(
+                                    down,
+                                    rowAt + b * Q5_K_BLOCK_BYTES,
+                                    group,
+                                    first,
+                                    hb.getFloat4(hAt),
+                                    hb.getFloat4(hAt + 4));
+                }
+                acc += weights.get(s) * partial;
+            }
+            acc = warpSum(context, acc);
+            if (lane == 0) {
+                x.set(r, x.get(r) + acc);
+            }
+        }
+    }
+
+    /** {@link #expertDownResidualQ4_KWarp} for Q6_K down tensors. */
+    public static void expertDownResidualQ6_KWarp(
+            KernelContext context,
+            FloatArray hb,
+            FloatArray x,
+            ByteArray down,
+            IntArray selected,
+            FloatArray weights,
+            int dim,
+            int expertHidden,
+            int used) {
+        int lane = context.localIdx & 31;
+        int r = context.groupIdx * EXPERT_WARP_ROWS + (context.localIdx >> 5);
+        if (r < dim) {
+            int blocks = expertHidden >> 8;
+            int group = lane >> 2;
+            int first = (lane & 3) << 3;
+            float acc = 0.0f;
+            for (int s = 0; s < used; s++) {
+                int rowAt = (selected.get(s) * dim + r) * blocks * Q6_K_BLOCK_BYTES;
+                float partial = 0.0f;
+                for (int b = 0; b < blocks; b++) {
+                    int hAt = s * expertHidden + (b << 8) + (group << 5) + first;
+                    partial +=
+                            q6kLaneDot(
+                                    down,
+                                    rowAt + b * Q6_K_BLOCK_BYTES,
+                                    group,
+                                    first,
+                                    hb.getFloat4(hAt),
+                                    hb.getFloat4(hAt + 4));
+                }
+                acc += weights.get(s) * partial;
+            }
+            acc = warpSum(context, acc);
+            if (lane == 0) {
+                x.set(r, x.get(r) + acc);
+            }
+        }
+    }
 }

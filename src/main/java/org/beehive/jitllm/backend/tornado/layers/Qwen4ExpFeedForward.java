@@ -66,10 +66,18 @@ public final class Qwen4ExpFeedForward implements Qwen35FeedForward {
     private final boolean warpDown;
 
     /**
-     * Whether the routed gate/up runs a warp per row ({@code expertGateUpSiLUIQ4_XSWarp}): every
-     * trunk layer's gate and up tensors IQ4_XS.
+     * Whether the routed gate/up runs a warp per row ({@code expertGateUpSiLUIQ4_XSWarp}, {@code
+     * expertGateUpSiLUQ4_KWarp}, {@code expertGateUpSiLUQ5_KWarp}): every trunk layer's gate and up
+     * tensors of one of those types, so that the grid, set once for all layers, fits each layer.
      */
     private final boolean warpGateUp;
+
+    /**
+     * Whether the routed down projection runs a warp per output row ({@code
+     * expertDownResidualQ4_KWarp}, {@code ...Q5_KWarp}, {@code ...Q6_KWarp}) where {@link
+     * #warpDown} does not apply: every trunk layer's down tensor of one of those types.
+     */
+    private final boolean warpRowDown;
 
     /**
      * Whether the shared expert runs a warp per row ({@code sharedGateUpSiLUQ8_0Warp}, {@code
@@ -103,13 +111,21 @@ public final class Qwen4ExpFeedForward implements Qwen35FeedForward {
                         // stacked here too, in its own type, and never runs.
                         && java.util.Arrays.stream(tensors.downExperts(), 0, layers)
                                 .allMatch(t -> t.dataType() == DataType.Q4_K);
+        boolean wholeBlocks = dim % 256 == 0 && experts.hiddenDim() % 256 == 0;
         this.warpGateUp =
-                java.util.stream.IntStream.range(0, layers)
-                        .allMatch(
-                                l ->
-                                        tensors.gateExperts()[l].dataType() == DataType.IQ4_XS
-                                                && tensors.upExperts()[l].dataType()
-                                                        == DataType.IQ4_XS);
+                wholeBlocks
+                        && java.util.stream.IntStream.range(0, layers)
+                                .allMatch(
+                                        l ->
+                                                warpGateUpType(tensors.gateExperts()[l].dataType())
+                                                        && tensors.upExperts()[l].dataType()
+                                                                == tensors.gateExperts()[l]
+                                                                        .dataType());
+        this.warpRowDown =
+                !warpDown
+                        && wholeBlocks
+                        && java.util.Arrays.stream(tensors.downExperts(), 0, layers)
+                                .allMatch(t -> warpRowDownType(t.dataType()));
         this.warpShared =
                 java.util.stream.IntStream.range(0, layers)
                         .allMatch(
@@ -118,6 +134,14 @@ public final class Qwen4ExpFeedForward implements Qwen35FeedForward {
                                                 && tensors.sharedUp()[l].dataType() == DataType.Q8_0
                                                 && tensors.sharedDown()[l].dataType()
                                                         == DataType.Q8_0);
+    }
+
+    private static boolean warpGateUpType(DataType type) {
+        return type == DataType.IQ4_XS || type == DataType.Q4_K || type == DataType.Q5_K;
+    }
+
+    private static boolean warpRowDownType(DataType type) {
+        return type == DataType.Q4_K || type == DataType.Q5_K || type == DataType.Q6_K;
     }
 
     @Override
@@ -338,18 +362,47 @@ public final class Qwen4ExpFeedForward implements Qwen35FeedForward {
         FloatArray x = ws.wrapXb;
         // The routed experts only: the shared expert comes through here too, as one slot.
         if (warpGateUp && slots == experts.used() && hidden == experts.hiddenDim()) {
-            layer.task(
-                    name,
-                    Qwen4ExpKernels::expertGateUpSiLUIQ4_XSWarp,
-                    c,
-                    x,
-                    hb,
-                    g,
-                    u,
-                    selected,
-                    dim,
-                    hidden,
-                    slots);
+            switch (type) {
+                case Q4_K ->
+                        layer.task(
+                                name,
+                                Qwen4ExpKernels::expertGateUpSiLUQ4_KWarp,
+                                c,
+                                x,
+                                hb,
+                                g,
+                                u,
+                                selected,
+                                dim,
+                                hidden,
+                                slots);
+                case Q5_K ->
+                        layer.task(
+                                name,
+                                Qwen4ExpKernels::expertGateUpSiLUQ5_KWarp,
+                                c,
+                                x,
+                                hb,
+                                g,
+                                u,
+                                selected,
+                                dim,
+                                hidden,
+                                slots);
+                default ->
+                        layer.task(
+                                name,
+                                Qwen4ExpKernels::expertGateUpSiLUIQ4_XSWarp,
+                                c,
+                                x,
+                                hb,
+                                g,
+                                u,
+                                selected,
+                                dim,
+                                hidden,
+                                slots);
+            }
             return;
         }
         switch (type) {
@@ -456,6 +509,51 @@ public final class Qwen4ExpFeedForward implements Qwen35FeedForward {
                     dim,
                     hidden,
                     slots);
+            return;
+        }
+        if (warpRowDown && slots == experts.used()) {
+            // A warp per output row over every slot (grid: downGrid).
+            switch (type) {
+                case Q4_K ->
+                        layer.task(
+                                name,
+                                Qwen4ExpKernels::expertDownResidualQ4_KWarp,
+                                c,
+                                hb,
+                                x,
+                                d,
+                                selected,
+                                weights,
+                                dim,
+                                hidden,
+                                slots);
+                case Q5_K ->
+                        layer.task(
+                                name,
+                                Qwen4ExpKernels::expertDownResidualQ5_KWarp,
+                                c,
+                                hb,
+                                x,
+                                d,
+                                selected,
+                                weights,
+                                dim,
+                                hidden,
+                                slots);
+                default ->
+                        layer.task(
+                                name,
+                                Qwen4ExpKernels::expertDownResidualQ6_KWarp,
+                                c,
+                                hb,
+                                x,
+                                d,
+                                selected,
+                                weights,
+                                dim,
+                                hidden,
+                                slots);
+            }
             return;
         }
         switch (type) {
@@ -629,6 +727,9 @@ public final class Qwen4ExpFeedForward implements Qwen35FeedForward {
                     (dim + TransformerComputeKernelsQ4_K.SIMDGROUP_ROWS - 1)
                             / TransformerComputeKernelsQ4_K.SIMDGROUP_ROWS;
             return WorkerGridFactory.genericWorker(groups * 32 * used, 32 * used);
+        }
+        if (warpRowDown) {
+            return warpRows(dim);
         }
         return Qwen4ExpTasks.groups(dim);
     }
