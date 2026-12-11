@@ -136,7 +136,8 @@ public class Qwen35FFNLayersBatchDecode extends Qwen35FFNLayers {
                 state.workspace.wrapV,
                 state.workspace.wrapAtt,
                 state.workspace.wrapAttSplit,
-                state.workspace.wrapHb);
+                state.workspace.wrapHb,
+                state.workspace.wrapHb2);
         layer.transferToDevice(
                 DataTransferMode.FIRST_EXECUTION,
                 state.workspace.wrapSsmQkv,
