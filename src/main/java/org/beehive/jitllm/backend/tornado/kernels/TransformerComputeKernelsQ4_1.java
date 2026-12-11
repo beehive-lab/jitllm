@@ -235,32 +235,22 @@ public final class TransformerComputeKernelsQ4_1 {
         float partialSum = 0.0f;
         for (int block = localId; block < blocksPerRow; block += localWorkGroupSize) {
             int blockByteOffset = (rowBlockOffset + block) * BLOCK_BYTES;
-            float weightScale = w.getHalfFloat(blockByteOffset).getFloat32();
-            float weightMin = w.getHalfFloat(blockByteOffset + 2).getFloat32();
+            // A block is 20 bytes and its quants start 4 bytes in, so every word below is
+            // four-byte aligned: the scale and minimum are the first, the quants the next four.
+            int header = w.getInt(blockByteOffset);
+            float weightScale = new HalfFloat((short) header).getFloat32();
+            float weightMin = new HalfFloat((short) (header >>> 16)).getFloat32();
             int quantBase = block * (QK / 4);
 
             int dot = 0;
             for (int g = 0; g < 4; g++) {
-                int b0 = w.get(blockByteOffset + QS_OFFSET + g * 4) & 0xFF;
-                int b1 = w.get(blockByteOffset + QS_OFFSET + g * 4 + 1) & 0xFF;
-                int b2 = w.get(blockByteOffset + QS_OFFSET + g * 4 + 2) & 0xFF;
-                int b3 = w.get(blockByteOffset + QS_OFFSET + g * 4 + 3) & 0xFF;
+                int qs = w.getInt(blockByteOffset + QS_OFFSET + g * 4);
                 dot =
                         QuantizationUtils.dp4a_packed(
-                                (b0 & 0xF)
-                                        | ((b1 & 0xF) << 8)
-                                        | ((b2 & 0xF) << 16)
-                                        | ((b3 & 0xF) << 24),
-                                xQuants.get(quantBase + g),
-                                dot);
+                                qs & 0x0F0F0F0F, xQuants.get(quantBase + g), dot);
                 dot =
                         QuantizationUtils.dp4a_packed(
-                                ((b0 >> 4) & 0xF)
-                                        | (((b1 >> 4) & 0xF) << 8)
-                                        | (((b2 >> 4) & 0xF) << 16)
-                                        | (((b3 >> 4) & 0xF) << 24),
-                                xQuants.get(quantBase + 4 + g),
-                                dot);
+                                (qs >>> 4) & 0x0F0F0F0F, xQuants.get(quantBase + 4 + g), dot);
             }
             partialSum += xScales.get(block) * (weightScale * dot + weightMin * xSums.get(block));
         }

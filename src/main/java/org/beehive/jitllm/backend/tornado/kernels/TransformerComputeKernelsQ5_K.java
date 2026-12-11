@@ -769,8 +769,10 @@ public final class TransformerComputeKernelsQ5_K {
         int subInBlock = subBlockIndex - block * 8;
         int blockByteOffset = (rowBlockOffset + block) * BLOCK_BYTES;
 
-        float d = halfFromBytes(w, blockByteOffset);
-        float dmin = halfFromBytes(w, blockByteOffset + 2);
+        // d and dmin, the block's first word.
+        int scales = w.getInt(blockByteOffset);
+        float d = new HalfFloat((short) scales).getFloat32();
+        float dmin = new HalfFloat((short) (scales >>> 16)).getFloat32();
         int packedScale = scaleAndMin(w, blockByteOffset + SCALES_OFFSET, subInBlock);
         float scale = d * (packedScale >> 8);
         float minimum = dmin * (packedScale & 0xFF);
@@ -785,21 +787,16 @@ public final class TransformerComputeKernelsQ5_K {
         int dot = 0;
         for (int g = 0; g < 8; g++) {
             int t = g * 4;
-            // Both planes two bytes at a time, as TransformerComputeKernelsQ4_0 documents. Q5_K
-            // needs no alignment argument beyond its layout: a super-block is 176 bytes, qs starts
-            // at 48 and steps by 32, qh starts at 16, and t is a multiple of four, so every one of
-            // these addresses is four-byte aligned.
-            int lowBits = w.getHalfFloat(qsBase + t).getHalfFloatValue() & 0xFFFF;
-            int highBits = w.getHalfFloat(qsBase + t + 2).getHalfFloatValue() & 0xFFFF;
-            int qs = lowBits | (highBits << 16);
+            // Both planes a word at a time: a super-block is 176 bytes, qs starts at 48 and steps
+            // by 32, qh starts at 16, and t is a multiple of four, so every one of these addresses
+            // is four-byte aligned.
+            int qs = w.getInt(qsBase + t);
             // The same nibble for all four weights, taken across the word instead of per byte.
             int packedWeights = qs & 0x0F0F0F0F;
             if (highNibble == 1) {
                 packedWeights = (qs >>> 4) & 0x0F0F0F0F;
             }
-            int hLowBits = w.getHalfFloat(qhBase + t).getHalfFloatValue() & 0xFFFF;
-            int hHighBits = w.getHalfFloat(qhBase + t + 2).getHalfFloatValue() & 0xFFFF;
-            int qh = hLowBits | (hHighBits << 16);
+            int qh = w.getInt(qhBase + t);
             // bitShift is at most seven, so shifting the whole word moves each byte's selected
             // bit to that byte's bit zero; the mask discards what crosses in from the byte above.
             // The nibbles are at most fifteen, so setting bit four cannot carry and the or is the

@@ -38,14 +38,24 @@ public class Qwen35DeltaRuleGeometryTest {
     }
 
     @Test
-    public void aLimitOf512FallsBackToTheTwoPartKernel() {
-        assertEquals(DeltaRuleGeometry.SPLIT2, Qwen35FFNLayers.selectDeltaRuleGeometry(HEAD, 512));
+    public void aLimitOf512TakesTheColumnSplitEightPartKernel() {
+        assertEquals(
+                DeltaRuleGeometry.SPLIT8_COLUMNS,
+                Qwen35FFNLayers.selectDeltaRuleGeometry(HEAD, 512));
+        assertEquals(256, DeltaRuleGeometry.SPLIT8_COLUMNS.localSize(HEAD));
         assertEquals(256, DeltaRuleGeometry.SPLIT2.localSize(HEAD));
     }
 
     @Test
-    public void aLimitOf256StillAdmitsTheTwoPartKernelExactly() {
-        assertEquals(DeltaRuleGeometry.SPLIT2, Qwen35FFNLayers.selectDeltaRuleGeometry(HEAD, 256));
+    public void aLimitOf256StillAdmitsTheColumnSplitKernelExactly() {
+        assertEquals(
+                DeltaRuleGeometry.SPLIT8_COLUMNS,
+                Qwen35FFNLayers.selectDeltaRuleGeometry(HEAD, 256));
+    }
+
+    @Test
+    public void aWidthNotAMultipleOf32KeepsTheTwoPartKernelUnderTheCap() {
+        assertEquals(DeltaRuleGeometry.SPLIT2, Qwen35FFNLayers.selectDeltaRuleGeometry(80, 256));
     }
 
     @Test
@@ -97,22 +107,22 @@ public class Qwen35DeltaRuleGeometryTest {
     }
 
     /**
-     * Every backend is capped at the two-part kernel's 256 lanes: a kernel's own limit is fixed
+     * Every backend is capped at 256 lanes, which the column-split kernel takes: a kernel's own limit is fixed
      * only when the driver compiles it, and the 1024-lane launch was refused on OpenCL
      * (CL_OUT_OF_RESOURCES) and on CUDA (CUDA_ERROR_LAUNCH_OUT_OF_RESOURCES).
      */
     @Test
-    public void everyBackendIsCappedAtTheTwoPartKernel() {
+    public void everyBackendIsCappedAtA256LaneKernel() {
         var cuda = device(org.beehive.jitllm.runtime.backend.BackendId.CUDA, 1024);
         var opencl = device(org.beehive.jitllm.runtime.backend.BackendId.OPENCL, 1024);
         assertEquals(256, Qwen35FFNLayers.deltaRuleWorkGroupLimit(cuda));
         assertEquals(256, Qwen35FFNLayers.deltaRuleWorkGroupLimit(opencl));
         assertEquals(
-                DeltaRuleGeometry.SPLIT2,
+                DeltaRuleGeometry.SPLIT8_COLUMNS,
                 Qwen35FFNLayers.selectDeltaRuleGeometry(
                         HEAD, Qwen35FFNLayers.deltaRuleWorkGroupLimit(cuda)));
         assertEquals(
-                DeltaRuleGeometry.SPLIT2,
+                DeltaRuleGeometry.SPLIT8_COLUMNS,
                 Qwen35FFNLayers.selectDeltaRuleGeometry(
                         HEAD, Qwen35FFNLayers.deltaRuleWorkGroupLimit(opencl)));
         // A smaller or unknown limit is never raised.
@@ -135,6 +145,9 @@ public class Qwen35DeltaRuleGeometryTest {
         var split2 = Qwen35FFNLayers.deltaRuleWorker(DeltaRuleGeometry.SPLIT2, config);
         assertEquals(32L * 256, split2.getGlobalWork()[0]);
         assertEquals(256L, split2.getLocalWork()[0]);
+        var columns = Qwen35FFNLayers.deltaRuleWorker(DeltaRuleGeometry.SPLIT8_COLUMNS, config);
+        assertEquals(32L * (HEAD / 32) * 256, columns.getGlobalWork()[0]);
+        assertEquals(256L, columns.getLocalWork()[0]);
         var lane = Qwen35FFNLayers.deltaRuleWorker(DeltaRuleGeometry.LANE_PER_COLUMN, config);
         assertEquals(32L * 128, lane.getGlobalWork()[0]);
         assertEquals(128L, lane.getLocalWork()[0]);
