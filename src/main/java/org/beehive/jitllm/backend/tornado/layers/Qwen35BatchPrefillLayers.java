@@ -25,6 +25,7 @@ import org.beehive.jitllm.backend.tornado.device.TornadoDevices;
 import org.beehive.jitllm.backend.tornado.kernels.Int8GemmKernels;
 import org.beehive.jitllm.backend.tornado.kernels.NativeProjectionKernels;
 import org.beehive.jitllm.backend.tornado.kernels.Qwen35BatchKernels;
+import org.beehive.jitllm.backend.tornado.kernels.Qwen35BatchPrefillSimdgroupAttentionKernels;
 import org.beehive.jitllm.backend.tornado.kernels.Qwen35MMAKernels;
 import org.beehive.jitllm.backend.tornado.kernels.Qwen4ExpKernels;
 import org.beehive.jitllm.backend.tornado.kernels.TransformerBatchPrefillKernels;
@@ -2547,6 +2548,25 @@ public class Qwen35BatchPrefillLayers
                         state.workspace.wrapAttnScoresBatch,
                         config.contextLength());
             }
+        } else if (simdgroupAttention(headDim)) {
+            // Eight queries of a head per workgroup, scores and value sums on SIMD-group matrices.
+            layer.task(
+                    "attention",
+                    Qwen35BatchPrefillSimdgroupAttentionKernels::attentionBatchFP16PagedHead256,
+                    context,
+                    state.workspace.batchStartPosHolder,
+                    state.workspace.wrapAttnQBatch,
+                    state.workspace.wrapKeyCacheFP16,
+                    state.workspace.wrapValueCacheFP16,
+                    state.workspace.wrapXbBatch,
+                    config.numberOfHeads(),
+                    headDim,
+                    kvDim,
+                    config.kvMul(),
+                    kvLayer,
+                    state.workspace.wrapBlockTable,
+                    state.kvBlockCfg,
+                    state.kvBlockStride);
         } else if (fp16Kv()) {
             layer.task(
                     "attention",
@@ -2848,7 +2868,7 @@ public class Qwen35BatchPrefillLayers
 
         // The other scan: one lane per (value head, value column), same order.
         // The warp-per-column scan where the state is 128 wide and the backend's warp shuffle is
-        // the one verified correct (CUDA: the same guard as the tensor-core path; OpenCL compiles
+        // verified correct (CUDA: the same guard as the tensor-core path; Metal; OpenCL compiles
         // the shuffle and computes the wrong answer); else the shared-state scan for a 128-wide
         // state; else the per-lane scan over the persistent state.
         layer.task(
@@ -3203,12 +3223,26 @@ public class Qwen35BatchPrefillLayers
     }
 
     /**
-     * Whether the batched delta-rule scan is the warp-per-column form: a 128-wide state, on the
-     * backend whose warp shuffle is verified correct — CUDA, the tensor-core guard.
+     * Whether the batched delta-rule scan is the warp-per-column form: a 128-wide state, on a
+     * backend whose warp shuffle is verified correct — CUDA, the tensor-core guard, and Metal's
+     * {@code simd_shuffle}.
      */
     private static boolean warpScan(int stateDim) {
         return Qwen35BatchKernels.deltaWarpEligible(stateDim)
-                && TensorCoreSupport.isTensorCoreCapableBackend();
+                && (TensorCoreSupport.isTensorCoreCapableBackend()
+                        || BackendId.METAL.equals(TornadoDevices.current().backend()));
+    }
+
+    /**
+     * Whether attention runs on Metal's SIMD-group matrices: the half-precision store, a 256-wide
+     * head, and cache blocks of a multiple of eight positions, so that every 8-key fragment is
+     * contiguous.
+     */
+    private boolean simdgroupAttention(int headDim) {
+        return fp16Kv()
+                && BackendId.METAL.equals(TornadoDevices.current().backend())
+                && Qwen35BatchPrefillSimdgroupAttentionKernels.eligible(
+                        headDim, state.kvBlockCfg & 0xFFFF);
     }
 
     /**
@@ -3296,6 +3330,11 @@ public class Qwen35BatchPrefillLayers
                 tensorCore
                         ? (batchSize / attentionRows) * config.numberOfHeads()
                         : batchSize * config.numberOfHeads();
+        if (!tensorCore && !scoredAttention() && simdgroupAttention(headDim)) {
+            int tile = Qwen35BatchPrefillSimdgroupAttentionKernels.QUERY_TILE;
+            attentionLocal = Qwen35BatchPrefillSimdgroupAttentionKernels.THREADS;
+            attentionGroups = ((batchSize + tile - 1) / tile) * config.numberOfHeads();
+        }
         WorkerGrid attention =
                 WorkerGridFactory.genericWorker(attentionGroups * attentionLocal, attentionLocal);
         WorkerGrid outputGate =
