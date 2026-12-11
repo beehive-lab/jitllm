@@ -127,6 +127,12 @@ prefix caching; `KvCacheManager.enablePrefixCaching()`, on by default for
   maps those blocks into the new slot's range of the one block table, takes fresh blocks for the
   rest, and sets `prefilledTokens`; the request starts feeding there. The capacity check counts a
   hit on an unreferenced cached block as taking a free block, so admission never over-commits.
+- **A blocked head is cheap to retry.** Admission retries the queue head every step until it
+  fits. `tryAcquire` first checks the best case — every block the lookup may match is a hit on a
+  block someone else holds — and refuses without hashing when even that does not fit. Otherwise
+  the head's chain hashes are kept on the request (`ScheduledRequest.knownPrefix()`,
+  `PrefixHashes`) until a preemption changes its known tokens, so a retry is map probes and token
+  comparisons, never SHA-256 again.
 - **Freed blocks stay cached.** At refcount zero a hashed block joins an LRU eviction queue on the
   pool and still counts as free. Allocation takes unhashed free blocks first, then evicts from the
   head of the queue, dropping the hash. A lease frees its blocks last to first, so a sequence's

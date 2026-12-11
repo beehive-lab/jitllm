@@ -97,6 +97,55 @@ public class PrefixCacheTest {
         assertNotEquals(first, BlockHash.chain(first, tokens, 0, 4));
     }
 
+    /** Kept hashes are the chain, computed lazily and only once per block. */
+    @Test
+    public void prefixHashesAreTheChainComputedOnce() {
+        int[] tokens = tokens(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12);
+        PrefixHashes known = new PrefixHashes(tokens);
+        assertEquals("nothing hashed before it is asked", 0, known.hashedBlocks());
+        BlockHash[] expected = chain(tokens);
+        assertEquals(expected[1], known.hash(1, BLOCK_TOKENS));
+        assertEquals("blocks 0 and 1, no further", 2, known.hashedBlocks());
+        assertEquals(expected[0], known.hash(0, BLOCK_TOKENS));
+        assertEquals(expected[2], known.hash(2, BLOCK_TOKENS));
+        assertEquals(3, known.hashedBlocks());
+    }
+
+    /**
+     * A head that cannot fit even if every block it might match were a hit is refused before any
+     * hashing; one that passes that check and still does not fit is hashed once, not per retry.
+     */
+    @Test
+    public void aBlockedHeadIsNotHashedAgainOnEveryRetry() {
+        // Four blocks, two slots of four. A holds three, one stays free.
+        try (KvCacheManager manager = manager(4, 2, 4)) {
+            int[] prompt = tokens(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12);
+            KvLease a = prefill(manager, prompt);
+            assertEquals(1, manager.pool().freeBlocks());
+
+            // Five known tokens, sixteen to cover: four blocks, at most one can be a hit.
+            PrefixHashes cold = new PrefixHashes(tokens(9, 9, 9, 9, 9));
+            assertNull(manager.tryAcquire(16, cold));
+            assertEquals("4 - 1 > 1 free: refused before hashing", 0, cold.hashedBlocks());
+
+            // Shares A's first two blocks, then diverges. Up to three hits would leave one fresh
+            // block, which fits, so it is looked up — but only two hit, and two fresh do not fit.
+            int[] longer = tokens(1, 2, 3, 4, 5, 6, 7, 8, 0, 0, 0, 0, 13);
+            PrefixHashes warm = new PrefixHashes(longer);
+            assertNull(manager.tryAcquire(16, warm));
+            int hashed = warm.hashedBlocks();
+            assertTrue("the lookup hashed the matching blocks", hashed > 0);
+            assertNull(manager.tryAcquire(16, warm));
+            assertEquals("and the retry hashed nothing new", hashed, warm.hashedBlocks());
+
+            a.close();
+            KvLease admitted = manager.tryAcquire(16, warm);
+            assertNotNull("admitted once blocks free up", admitted);
+            assertEquals("still reusing the prefix", 2 * BLOCK_TOKENS, admitted.prefilledTokens());
+            admitted.close();
+        }
+    }
+
     // ── sharing ─────────────────────────────────────────────────────────────────────────────
 
     /**

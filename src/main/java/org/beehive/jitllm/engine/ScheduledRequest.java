@@ -18,6 +18,7 @@
 package org.beehive.jitllm.engine;
 
 import org.beehive.jitllm.runtime.kv.KvLease;
+import org.beehive.jitllm.runtime.kv.PrefixHashes;
 
 /**
  * One request as the scheduler sees it: a declared budget, and — once admitted — a slot and a
@@ -59,6 +60,9 @@ public final class ScheduledRequest {
      */
     private int[] resumeTokens = new int[0];
 
+    /** {@link #knownPrefix()}, memoised; {@code null} until asked for or after it changes. */
+    private PrefixHashes known;
+
     /** How many tokens have been fed to the model — the next sequence position. */
     private int consumed;
 
@@ -98,6 +102,7 @@ public final class ScheduledRequest {
 
     void promptTokens(int[] tokens) {
         this.promptTokens = tokens;
+        this.known = null;
     }
 
     /** How many tokens the caller asked to generate, beyond the prompt. */
@@ -143,17 +148,29 @@ public final class ScheduledRequest {
         return promptTokens.length + resumeTokens.length;
     }
 
-    /** Generated tokens to replay after the prompt on readmission; empty unless preempted. */
     /** The known tokens themselves: the prompt, then the replay. What a prefix lookup hashes. */
     public int[] knownTokens() {
-        if (resumeTokens.length == 0) {
-            return promptTokens;
+        return knownPrefix().tokens();
+    }
+
+    /**
+     * The known tokens with their block hashes, built once per known-token set and kept until a
+     * preemption changes it — admission retries a blocked head every step, and neither the copy
+     * nor the hashing has to be repeated.
+     */
+    public PrefixHashes knownPrefix() {
+        if (known == null) {
+            int[] tokens = promptTokens;
+            if (resumeTokens.length > 0) {
+                tokens = java.util.Arrays.copyOf(promptTokens, knownLength());
+                System.arraycopy(resumeTokens, 0, tokens, promptTokens.length, resumeTokens.length);
+            }
+            known = new PrefixHashes(tokens);
         }
-        int[] known = java.util.Arrays.copyOf(promptTokens, knownLength());
-        System.arraycopy(resumeTokens, 0, known, promptTokens.length, resumeTokens.length);
         return known;
     }
 
+    /** Generated tokens to replay after the prompt on readmission; empty unless preempted. */
     public int[] resumeTokens() {
         return resumeTokens;
     }
@@ -245,6 +262,7 @@ public final class ScheduledRequest {
         require(state == RequestState.RUNNING, RequestState.QUEUED);
         this.state = RequestState.QUEUED;
         this.resumeTokens = generatedSoFar;
+        this.known = null; // the known tokens grew by the replay
         this.consumed = 0;
         this.preemptions++;
     }

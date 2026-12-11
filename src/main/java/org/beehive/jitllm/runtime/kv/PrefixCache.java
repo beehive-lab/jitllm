@@ -86,14 +86,23 @@ public final class PrefixCache {
      * #recordQuery}.
      */
     public Match lookup(int[] tokens, int maxBlocks) {
+        return lookup(new PrefixHashes(tokens), maxBlocks);
+    }
+
+    /**
+     * {@link #lookup(int[], int)} over a sequence whose block hashes are kept between lookups, so
+     * looking up the same sequence again hashes nothing it has hashed before.
+     */
+    public Match lookup(PrefixHashes known, int maxBlocks) {
         int blockSize = pool.blockSizeTokens();
-        int limit = Math.min(Math.max(0, tokens.length - 1) / blockSize, maxBlocks);
+        int[] tokens = known.tokens();
+        int limit = lookupLimit(tokens.length, maxBlocks);
         int[] found = new int[limit];
         BlockHash hash = BlockHash.ROOT;
         int matched = 0;
         while (matched < limit) {
             int from = matched * blockSize;
-            BlockHash next = BlockHash.chain(hash, tokens, from, from + blockSize);
+            BlockHash next = known.hash(matched, blockSize);
             int block = pool.cached(next, tokens, from);
             if (block == BlockPool.UNMAPPED) {
                 break; // a chain is only reachable from its head: the first miss ends the match
@@ -102,6 +111,11 @@ public final class PrefixCache {
             hash = next;
         }
         return matched == 0 ? Match.NONE : new Match(Arrays.copyOf(found, matched), hash);
+    }
+
+    /** The most blocks a lookup of {@code length} tokens may match: never the last token. */
+    int lookupLimit(int length, int maxBlocks) {
+        return Math.min(Math.max(0, length - 1) / pool.blockSizeTokens(), maxBlocks);
     }
 
     /**

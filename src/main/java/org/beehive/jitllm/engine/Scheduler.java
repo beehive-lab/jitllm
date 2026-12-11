@@ -205,7 +205,7 @@ public final class Scheduler {
             // a preempted request, which so finds its own blocks again if nothing evicted them.
             // Without prefix caching the lease comes back with nothing prefilled. Blocks the cache
             // supplies are not asked of the pool, so a hit can admit a request a miss could not.
-            KvLease lease = manager.tryAcquire(admissionTokens(head), head.knownTokens());
+            KvLease lease = manager.tryAcquire(admissionTokens(head), head.knownPrefix());
             if (lease == null) {
                 break; // head-of-line blocking, deliberately
             }

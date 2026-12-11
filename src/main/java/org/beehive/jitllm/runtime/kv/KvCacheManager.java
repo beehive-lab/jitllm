@@ -162,13 +162,33 @@ public final class KvCacheManager implements CapacityQuery, AutoCloseable {
      * @throws IllegalStateException if the manager is closed, or no slot is free
      */
     public synchronized KvLease tryAcquire(int tokens, int[] knownTokens) {
+        return tryAcquire(tokens, new PrefixHashes(knownTokens));
+    }
+
+    /**
+     * {@link #tryAcquire(int, int[])} over known tokens whose block hashes are kept by the caller,
+     * so a request retried every step while it waits at the head of the queue is hashed once.
+     *
+     * <p>Before any lookup, the best case is checked: even if every block the lookup may match is
+     * a hit on a block someone else already holds, the rest must come from free blocks. A request
+     * that does not fit even then is refused without hashing or probing the cache at all.
+     */
+    public synchronized KvLease tryAcquire(int tokens, PrefixHashes known) {
         ensureOpen();
         int blocksNeeded = ceilDiv(tokens, pool.blockSizeTokens());
+        int maxHits =
+                prefixCache == null
+                        ? 0
+                        : prefixCache.lookupLimit(
+                                known.length(), Math.min(blocksNeeded, pool.blocksPerSlot()));
+        if (blocksNeeded - maxHits > pool.freeBlocks()) {
+            return null; // no hit pattern can make it fit
+        }
+        int[] knownTokens = known.tokens();
         PrefixCache.Match match =
                 prefixCache == null
                         ? PrefixCache.Match.NONE
-                        : prefixCache.lookup(
-                                knownTokens, Math.min(blocksNeeded, pool.blocksPerSlot()));
+                        : prefixCache.lookup(known, Math.min(blocksNeeded, pool.blocksPerSlot()));
         int freeHits = 0;
         for (int block : match.blocks()) {
             freeHits += pool.references(block) == 0 ? 1 : 0;
