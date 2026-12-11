@@ -527,14 +527,14 @@ public final class Qwen35DeltaNetKernels {
      * <p>Columns of the delta rule are independent: a column's prediction, correction and readout
      * read only that column of the state. So a head splits into {@code stateDim / 32} workgroups,
      * which puts four times the workgroups on the device for a 128-wide head, and each workgroup
-     * reads its slice of the state from global memory once and writes it once, where the
-     * whole-head kernels read and write it twice.
+     * reads its slice of the state from global memory once and writes it once, where the whole-head
+     * kernels read and write it twice.
      *
-     * <p>Lane {@code (part, c)}, {@code tid = part * 32 + c}, owns rows {@code [part * rows,
-     * (part + 1) * rows)} of column {@code tile * 32 + c}, {@code rows = stateDim / 8}. The
-     * decayed value is stored to shared memory as a float and read back, the same rounding the
-     * eight-part kernel gets by storing it to global memory; both reductions are folded and
-     * combined in the same order, so the result is bit-identical to {@link #deltaRuleSplit8}.
+     * <p>Lane {@code (part, c)}, {@code tid = part * 32 + c}, owns rows {@code [part * rows, (part
+     * + 1) * rows)} of column {@code tile * 32 + c}, {@code rows = stateDim / 8}. The decayed value
+     * is stored to shared memory as a float and read back, the same rounding the eight-part kernel
+     * gets by storing it to global memory; both reductions are folded and combined in the same
+     * order, so the result is bit-identical to {@link #deltaRuleSplit8}.
      *
      * <p>Worker: {@code valueHeads * (stateDim / 32)} workgroups of 256 lanes. Requires {@code
      * stateDim} a multiple of 32 and at most 128.
@@ -562,7 +562,8 @@ public final class Qwen35DeltaNetKernels {
 
         float[] tileState =
                 context.allocateFloatLocalArray(DELTA_RULE_TILE_MAX_ROWS * DELTA_RULE_TILE_COLUMNS);
-        float[] shared = context.allocateFloatLocalArray(DELTA_RULE_PARTS * DELTA_RULE_TILE_COLUMNS);
+        float[] shared =
+                context.allocateFloatLocalArray(DELTA_RULE_PARTS * DELTA_RULE_TILE_COLUMNS);
 
         int stateBase = stateOffset + head * stateDim * stateDim;
         int kvBase = (head % keyHeads) * stateDim;
@@ -593,7 +594,8 @@ public final class Qwen35DeltaNetKernels {
 
         float partialReadout = 0.0f;
         for (int i = rowStart; i < rowEnd; i++) {
-            float updated = tileState[i * DELTA_RULE_TILE_COLUMNS + c] + k.get(kvBase + i) * correction;
+            float updated =
+                    tileState[i * DELTA_RULE_TILE_COLUMNS + c] + k.get(kvBase + i) * correction;
             state.set(stateBase + i * stateDim + column, updated);
             partialReadout += updated * q.get(kvBase + i);
         }

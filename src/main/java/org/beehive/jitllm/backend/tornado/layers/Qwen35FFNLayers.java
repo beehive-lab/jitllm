@@ -23,9 +23,11 @@ import org.beehive.jitllm.backend.tornado.device.TornadoDevices;
 import org.beehive.jitllm.backend.tornado.kernels.Gemma4Kernels;
 import org.beehive.jitllm.backend.tornado.kernels.Qwen35AttentionKernels;
 import org.beehive.jitllm.backend.tornado.kernels.Qwen35DeltaNetKernels;
+import org.beehive.jitllm.backend.tornado.kernels.Qwen35MMAKernels;
 import org.beehive.jitllm.backend.tornado.kernels.Qwen3Kernels;
 import org.beehive.jitllm.backend.tornado.kernels.Qwen4ExpKernels;
 import org.beehive.jitllm.backend.tornado.kernels.TransformerComputeKernels;
+import org.beehive.jitllm.backend.tornado.kernels.TransformerComputeKernelsIQ4_XS;
 import org.beehive.jitllm.backend.tornado.kernels.TransformerComputeKernelsLayered;
 import org.beehive.jitllm.backend.tornado.kernels.TransformerComputeKernelsQ4_0;
 import org.beehive.jitllm.backend.tornado.kernels.TransformerComputeKernelsQ4_0Packed;
@@ -43,8 +45,6 @@ import org.beehive.jitllm.backend.tornado.plan.prepacking.WeightPrepacking;
 import org.beehive.jitllm.backend.tornado.scheduling.LaneAttentionPolicy;
 import org.beehive.jitllm.backend.tornado.scheduling.SchedulerDetectionService;
 import org.beehive.jitllm.backend.tornado.scheduling.SchedulerType;
-import org.beehive.jitllm.backend.tornado.kernels.Qwen35MMAKernels;
-import org.beehive.jitllm.backend.tornado.kernels.TransformerComputeKernelsIQ4_XS;
 import org.beehive.jitllm.backend.tornado.scheduling.WorkerGridFactory;
 import org.beehive.jitllm.backend.tornado.tensor.TornadoTensor;
 import org.beehive.jitllm.inference.state.Qwen35State;
@@ -744,7 +744,8 @@ public class Qwen35FFNLayers
                 } else if (packedIQ4_XS && residual) {
                     graph.task(
                             tn(task),
-                            TransformerComputeKernelsIQ4_XS::matrixVectorGenericWithResidualIQ4_XSDP4A,
+                            TransformerComputeKernelsIQ4_XS
+                                    ::matrixVectorGenericWithResidualIQ4_XSDP4A,
                             context,
                             state.workspace.wrapXbQuants,
                             state.workspace.wrapXbScales,
@@ -1395,8 +1396,9 @@ public class Qwen35FFNLayers
      * preferred (measured +1.7-1.9% decode over the two-part one on this family's 128-wide head,
      * closer to FP64). Where its {@code 8 * headDim} lanes do not fit, the column-split form runs
      * the same arithmetic in 256-lane workgroups of 32 columns each, which also spreads a head over
-     * several multiprocessors; the two-part kernel remains for a width that is not a multiple of 32; the
-     * lane-per-column kernel needs no assumption beyond the elementwise workgroup and always runs.
+     * several multiprocessors; the two-part kernel remains for a width that is not a multiple of
+     * 32; the lane-per-column kernel needs no assumption beyond the elementwise workgroup and
+     * always runs.
      */
     // @formatter:on
     public static DeltaRuleGeometry selectDeltaRuleGeometry(int headDim, long maxWorkGroup) {
@@ -1406,9 +1408,7 @@ public class Qwen35FFNLayers
                     DeltaRuleGeometry.SPLIT8_COLUMNS,
                     DeltaRuleGeometry.SPLIT2
                 }) {
-            if (g.fits(headDim)
-                    && maxWorkGroup > 0
-                    && g.localSize(headDim) <= maxWorkGroup) {
+            if (g.fits(headDim) && maxWorkGroup > 0 && g.localSize(headDim) <= maxWorkGroup) {
                 return g;
             }
         }
@@ -1456,8 +1456,7 @@ public class Qwen35FFNLayers
                 && TILED_DELTA_RULE
                 && headDim % Qwen35DeltaNetKernels.DELTA_RULE_TILE_COLUMNS == 0
                 && headDim <= Qwen35DeltaNetKernels.DELTA_RULE_TILE_MAX_ROWS
-                && deltaRuleWorkGroupLimit(TornadoDevices.target())
-                        >= TILED32_LOCAL) {
+                && deltaRuleWorkGroupLimit(TornadoDevices.target()) >= TILED32_LOCAL) {
             return DeltaRuleGeometry.TILED32;
         }
         return selectDeltaRuleGeometry(
@@ -2553,8 +2552,7 @@ public class Qwen35FFNLayers
                             projWorker(layer, "ffn_up_proj", config.hiddenDim()));
                     scheduler.addWorkerGrid(
                             prefix + "ffn_swiglu",
-                            WorkerGridFactory.genericWorker(
-                                    config.hiddenDim(), ELEMENTWISE_LOCAL));
+                            WorkerGridFactory.genericWorker(config.hiddenDim(), ELEMENTWISE_LOCAL));
                 } else {
                     scheduler.addWorkerGrid(
                             prefix + "ffn_gate_up",
@@ -2616,8 +2614,7 @@ public class Qwen35FFNLayers
                 if (dp4a() && packedScratchHolds(config.attentionOutputInputDim())) {
                     scheduler.addWorkerGrid(
                             prefix + "attn_out_quantize",
-                            WorkerGridFactory.genericWorker(
-                                    config.attentionOutputInputDim(), 32));
+                            WorkerGridFactory.genericWorker(config.attentionOutputInputDim(), 32));
                 }
                 scheduler.addWorkerGrid(
                         prefix + "attn_output_proj",
@@ -2764,8 +2761,8 @@ public class Qwen35FFNLayers
     }
 
     /**
-     * The delta-rule worker grid for a geometry: one workgroup per value head, or per 32 columns
-     * of one for {@link DeltaRuleGeometry#SPLIT8_COLUMNS}.
+     * The delta-rule worker grid for a geometry: one workgroup per value head, or per 32 columns of
+     * one for {@link DeltaRuleGeometry#SPLIT8_COLUMNS}.
      */
     static WorkerGrid deltaRuleWorker(DeltaRuleGeometry geometry, Qwen35Configuration config) {
         int headDim = config.headValueDim();
