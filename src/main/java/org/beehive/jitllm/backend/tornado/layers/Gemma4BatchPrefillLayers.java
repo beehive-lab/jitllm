@@ -662,13 +662,17 @@ public class Gemma4BatchPrefillLayers
                 stride,
                 paddedBatch * qDim);
         int8Grids.put(graph + "attn_q16", elementwise(paddedBatch * qDim, 256));
+        // Fragment tiles have no tail: the scores step through hd 32 at a time, the values write hd
+        // in whole 128-column tiles. Other head sizes stay on the MMA kernels.
+        boolean fragmentScores = PrefillFragments.enabled() && hd % 32 == 0;
+        boolean fragmentValues = PrefillFragments.enabled() && hd % 128 == 0;
         int hp = headsPerPass;
         for (int pass = 0; pass * hp < nHead; pass++) {
             int z0 = pass * hp;
             String sTask = "attn_scores_" + pass;
             layer.task(
                     sTask,
-                    PrefillFragments.enabled()
+                    fragmentScores
                             ? FragmentGemmKernels::gemmStrided
                             : BatchMmaKernels::gemmMMAStrided,
                     context,
@@ -711,7 +715,7 @@ public class Gemma4BatchPrefillLayers
             String aTask = "attn_values_" + pass;
             layer.task(
                     aTask,
-                    PrefillFragments.enabled()
+                    fragmentValues
                             ? FragmentGemmKernels::gemmStrided
                             : BatchMmaKernels::gemmMMAStrided,
                     context,
