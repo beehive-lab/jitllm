@@ -1,0 +1,186 @@
+name: PR code review
+
+# An advisory review of every pull request, by a local LLM on our NVIDIA runner: the
+# gh-pr-code-reviewer sample of Quarkus LangChain4j (quarkiverse/quarkus-langchain4j,
+# samples/gh-pr-code-reviewer), run as it is on a jitllm built from this repository's main branch,
+# with Qwen3.8-27B (Q4_0) from the runner's model store. scripts/post_pr_review.py turns the
+# sample's Markdown findings into a GitHub review with comments on the changed lines.
+#
+# SECURITY: pull_request_target runs THIS file as it is on main, with a token that can write PR
+# reviews, on a self-hosted runner, for pull requests from forks too. That is safe only because
+# nothing that comes from the pull request is ever checked out, built or executed here:
+#   - jitllm and scripts/ are checked out from main; the reviewer is a tagged upstream release;
+#   - the pull request is read through the GitHub API, as data, by the reviewer;
+#   - no PR-controlled text (title, body, branch name) is expanded into a shell command.
+# Never add a checkout of github.event.pull_request.head.* (or of refs/pull/*) to this workflow,
+# and never interpolate github.event.pull_request.title/body/head.ref into a run: block.
+# A pull request can still try to steer the model through text in its diff ("prompt injection");
+# the worst it can do is change what the review says, which is why the review is advisory, never
+# approves or requests changes, and is not a required check.
+#
+# On request only, since a review occupies the GPU runner for several minutes:
+#   - add the label 'ai-review' to a pull request (needs triage or write access, so a fork's
+#     author cannot start it); the job removes the label when it ends, so adding it again
+#     reviews the latest push;
+#   - or run the workflow by hand with the pull request's number (Actions tab, or
+#     gh workflow run pr-code-review.yml -f pr_number=N).
+# Because of pull_request_target, changes to this file take effect only once merged to main.
+
+on:
+  pull_request_target:
+    branches: [ main ]
+    types: [labeled]
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: 'Pull request number to review'
+        required: true
+
+permissions:
+  contents: read
+  pull-requests: write
+
+concurrency:
+  group: pr-code-review-${{ github.event.pull_request.number || github.event.inputs.pr_number }}
+  cancel-in-progress: true
+
+env:
+  # quarkus-langchain4j 2.x is compiled for Java 25, so the reviewer runs on the jdk22plus line
+  JAVA_VERSION_25: 25.0.2-open
+  MODELS_DIR: /opt/models
+  REVIEWER_REPO: https://github.com/quarkiverse/quarkus-langchain4j.git
+  REVIEWER_REF: 2.0.0
+  REVIEWER_SAMPLE: samples/gh-pr-code-reviewer
+  # What the sample's application.properties asks for (model-name, quantization). The extension
+  # looks for ~/.langchain4j/models/<owner>_<name>/<name without -GGUF>-<quant>.gguf.
+  REVIEW_MODEL_DIR: unsloth_Qwen3.8-27B-GGUF
+  REVIEW_MODEL_FILE: Qwen3.8-27B-Q4_0.gguf
+
+jobs:
+  review:
+    if: >-
+      github.repository == 'beehive-lab/jitllm' &&
+      (github.event_name == 'workflow_dispatch' || github.event.label.name == 'ai-review')
+    runs-on: [self-hosted, Linux]
+    timeout-minutes: 60
+    # No SDK: jitllm's own build stages TornadoVM from Maven Central in target/tornadovm.
+    env:
+      TORNADOVM_HOME: ''
+      MAVEN_ARGS: ''
+
+    steps:
+      - name: Identify the pull request
+        id: pr
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NUMBER: ${{ github.event.pull_request.number || github.event.inputs.pr_number }}
+        run: |
+          set -euo pipefail
+          if ! [[ "$NUMBER" =~ ^[0-9]+$ ]]; then echo "::error::bad PR number '$NUMBER'"; exit 1; fi
+          echo "number=$NUMBER" >> "$GITHUB_OUTPUT"
+          echo "head_sha=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$NUMBER" --jq .head.sha)" >> "$GITHUB_OUTPUT"
+
+      # main, never the pull request: see SECURITY above.
+      - name: Checkout jitllm (main)
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          clean: false
+          persist-credentials: false
+
+      - name: Set up Java
+        uses: ./.github/actions/setup-java
+        with:
+          java_version: ${{ env.JAVA_VERSION_25 }}
+
+      - name: Build jitllm
+        run: |
+          set -euo pipefail
+          ./mvnw -B -q clean install -DskipTests
+          echo "JITLLM_VERSION=$(./mvnw -q help:evaluate -Dexpression=project.version -DforceStdout)" >> "$GITHUB_ENV"
+          test -f target/tornadovm/cuda.argfile
+
+      - name: Build the reviewer on this jitllm
+        run: |
+          set -euo pipefail
+          DIR="$RUNNER_TEMP/quarkus-langchain4j"
+          rm -rf "$DIR"
+          git clone --depth 1 --branch "$REVIEWER_REF" "$REVIEWER_REPO" "$DIR"
+          cd "$DIR/$REVIEWER_SAMPLE"
+          # The sample runs on whichever jitllm the extension release names; pin the one just
+          # built instead, in the sample's dependencyManagement. Configuration only: the sample's
+          # code is used as released.
+          python3 - pom.xml "$JITLLM_VERSION" <<'EOF'
+          import sys
+          path, version = sys.argv[1], sys.argv[2]
+          pom = open(path).read()
+          anchor = "<dependencyManagement>\n        <dependencies>"
+          assert anchor in pom, "the sample's pom has no dependencyManagement to extend"
+          pin = ("\n            <dependency>\n                <groupId>io.github.beehive-lab</groupId>"
+                 "\n                <artifactId>jitllm</artifactId>\n                <version>%s</version>"
+                 "\n            </dependency>" % version)
+          open(path, "w").write(pom.replace(anchor, anchor + pin, 1))
+          EOF
+          # The model comes from the runner's store (next step), not inside the app.
+          mvn -B -q package -DskipTests -Dquarkus.langchain4j.jitllm.include-models-in-artifact=false
+          test -f "target/quarkus-app/lib/main/io.github.beehive-lab.jitllm-$JITLLM_VERSION.jar" \
+            || { echo "::error::the reviewer does not run on jitllm $JITLLM_VERSION"; ls target/quarkus-app/lib/main; exit 1; }
+          echo "REVIEWER_JAR=$PWD/target/quarkus-app/quarkus-run.jar" >> "$GITHUB_ENV"
+
+      - name: Seed the model cache from the runner's model store
+        run: |
+          set -euo pipefail
+          SRC="$MODELS_DIR/$REVIEW_MODEL_FILE"
+          [ -f "$SRC" ] || { echo "::error::$SRC is not provisioned on this runner"; exit 1; }
+          # jitllm opens a model read-write (a copy-on-write PRIVATE mapping needs it; nothing is
+          # written), so the runner's user needs both.
+          [ -r "$SRC" ] && [ -w "$SRC" ] \
+            || { echo "::error::$(id -un) cannot open $SRC read-write, which jitllm needs: chmod 666 it on the runner"; exit 1; }
+          CACHE="$HOME/.langchain4j/models/$REVIEW_MODEL_DIR"
+          mkdir -p "$CACHE"
+          ln -sf "$SRC" "$CACHE/$REVIEW_MODEL_FILE"
+          touch "$CACHE/.finished"
+
+      - name: Wait for the GPU
+        run: |
+          # The model needs 22 GB of the 24 GB GPU. Another process on it (a manual benchmark, a
+          # stray JVM) would make the load fail rather than wait, so wait up to 10 minutes.
+          for i in $(seq 1 60); do
+            USED=$(nvidia-smi --query-gpu=memory.used,memory.total --format=csv,noheader,nounits \
+              | awk -F', ' 'NR==1 { printf "%d", 100 * $1 / $2 }')
+            [ "$USED" -lt 10 ] && exit 0
+            echo "GPU memory ${USED}% in use; waiting"; sleep 10
+          done
+          echo "::error::the GPU stayed busy"; exit 1
+
+      - name: Review
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          java @target/tornadovm/cuda.argfile --add-modules jdk.incubator.vector -jar "$REVIEWER_JAR" \
+            "${{ github.server_url }}/${{ github.repository }}/pull/${{ steps.pr.outputs.number }}" \
+            2>&1 | tee "$RUNNER_TEMP/review.log"
+
+      - name: Post the review on the pull request
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          python3 scripts/post_pr_review.py \
+            --log "$RUNNER_TEMP/review.log" \
+            --repo "${{ github.repository }}" \
+            --pr "${{ steps.pr.outputs.number }}" \
+            --sha "${{ steps.pr.outputs.head_sha }}" \
+            --footer "Reviewed ${{ steps.pr.outputs.head_sha }} with jitllm $JITLLM_VERSION ([run](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}))."
+
+      # So that adding the label again asks for a new review
+      - name: Remove the ai-review label
+        if: always() && github.event_name != 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X DELETE "repos/$GITHUB_REPOSITORY/issues/${{ steps.pr.outputs.number }}/labels/ai-review" > /dev/null || true
+
+      # Leave nothing on the runner: the review log and the reviewer's checkout and build.
+      - name: Clean up
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/review.log" "$RUNNER_TEMP/quarkus-langchain4j"
