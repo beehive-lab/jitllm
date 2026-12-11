@@ -27,6 +27,9 @@ import org.beehive.jitllm.backend.tornado.kernels.NativeProjectionKernels;
 import org.beehive.jitllm.backend.tornado.kernels.Qwen35BatchKernels;
 import org.beehive.jitllm.backend.tornado.kernels.Qwen35MMAKernels;
 import org.beehive.jitllm.backend.tornado.kernels.Qwen4ExpKernels;
+import org.beehive.jitllm.backend.tornado.kernels.FragmentAttentionKernels;
+import org.beehive.jitllm.backend.tornado.kernels.FragmentGemmKernels;
+import org.beehive.jitllm.backend.tornado.kernels.TensorCoreAttentionKernels;
 import org.beehive.jitllm.backend.tornado.kernels.TransformerBatchPrefillKernels;
 import org.beehive.jitllm.backend.tornado.kernels.TransformerBatchPrefillSimdgroupKernels;
 import org.beehive.jitllm.backend.tornado.kernels.TransformerComputeKernelsQ4_0;
@@ -57,6 +60,7 @@ import uk.ac.manchester.tornado.api.ImmutableTaskGraph;
 import uk.ac.manchester.tornado.api.KernelContext;
 import uk.ac.manchester.tornado.api.TaskGraph;
 import uk.ac.manchester.tornado.api.WorkerGrid;
+import uk.ac.manchester.tornado.api.WorkerGrid1D;
 import uk.ac.manchester.tornado.api.enums.DataTransferMode;
 import uk.ac.manchester.tornado.api.types.arrays.ByteArray;
 import uk.ac.manchester.tornado.api.types.arrays.FloatArray;
@@ -867,7 +871,10 @@ public class Qwen35BatchPrefillLayers
         for (Qwen35PrefillRegions.Projection p : projections) {
             for (int layer = firstLayer; layer < endLayer; layer++) {
                 TornadoTensor tensor = p.tensor(layer);
-                if (tensor != null && kQuantPair(tensor, null, p.outputs(), p.inputs())) {
+                if (tensor != null
+                        && (kQuantPair(tensor, null, p.outputs(), p.inputs())
+                                || (tensor.dataType() == DataType.Q8_0
+                                        && q8FragmentShape(p.outputs(), p.inputs())))) {
                     halves = Math.max(halves, (long) p.outputs() * p.inputs());
                 }
             }
@@ -1595,6 +1602,121 @@ public class Qwen35BatchPrefillLayers
         return int8TaskFilterForTests.test(task) && int8Quantizes(k) && outputs % GEMM_TILE == 0;
     }
 
+    /**
+     * Whether a Q8_0 projection of {@code outputs} over {@code k} inputs has the shape of the
+     * fragment GEMM: on HIP with matrix fragments ({@link PrefillFragments}), the chunk and the
+     * outputs in whole 128-row tiles and the inputs in whole 32-deep steps.
+     */
+    private boolean q8FragmentShape(int outputs, int k) {
+        return TENSOR_CORES
+                && PrefillFragments.enabled()
+                && Qwen35Configuration.dequantGemmWidth(batchSize)
+                && batchSize % GEMM_TILE == 0
+                && outputs % GEMM_TILE == 0
+                && k % 32 == 0;
+    }
+
+    /**
+     * Whether a Q8_0 projection runs as the weight decoded to FP16 in the shared scratch, then the
+     * fragment GEMM: its shape fits, the scratch holds the weight, and the input can be read as
+     * FP16.
+     */
+    private boolean q8FragmentEligible(FloatArray xBatch, int outputs, int k) {
+        return q8FragmentShape(outputs, k)
+                && (residentQ8()
+                        || (state.workspace.wrapDequantScratchFP16 != null
+                                && (long) outputs * k
+                                        <= state.workspace.wrapDequantScratchFP16.getSize()))
+                && fp16Readable(xBatch, k);
+    }
+
+    /**
+     * Whether each Q8_0 fragment projection keeps its own FP16 copy, decoded on the first chunk
+     * only, rather than decoding into the shared scratch every chunk: as the residency resolves
+     * ({@link FP16Projections#resident}). The narrow family keeps the scratch.
+     */
+    private boolean residentQ8() {
+        return !family.isNarrow()
+                && FP16Projections.resident(state.executionPolicy(), config.projectionWeights());
+    }
+
+    /** The mark tasks of the resident copies, for their one-lane grids. */
+    private final java.util.Set<String> residentMarks = new java.util.LinkedHashSet<>();
+
+    /**
+     * {@code out (+)= w . x} for a Q8_0 {@code w} on matrix fragments: {@code x} in FP16, {@code w}
+     * decoded to FP16 into the shared scratch in its row-major order, then the fragment GEMM. The
+     * GEMM stores, so a residual projection, which adds into {@code wrapXBatch}, stores into
+     * {@code wrapFFNDownBatch} and adds in a pass of its own.
+     */
+    private void q8FragmentProjection(
+            TaskGraph graph,
+            int layer,
+            String task,
+            TornadoTensor w,
+            FloatArray xBatch,
+            FloatArray outBatch,
+            int n,
+            int d,
+            boolean residual) {
+        String qualified = family.batchLayer(layer) + "." + task;
+        HalfFloatArray a = fp16Input(graph, layer, task, xBatch, n);
+        gemmTasks.put(qualified, d);
+        HalfFloatArray b;
+        if (residentQ8()) {
+            b = new HalfFloatArray(n * d);
+            IntArray decoded = new IntArray(1);
+            graph.transferToDevice(DataTransferMode.FIRST_EXECUTION, b, decoded);
+            dequantTasks.put(
+                    qualified + "_dequant",
+                    Math.min(n * d, TransformerBatchPrefillKernels.DECODE_ONCE_LANES));
+            graph.task(
+                    task + "_dequant",
+                    TransformerBatchPrefillKernels::dequantizeQ8_0ToFP16Once,
+                    context,
+                    w.asByteArray(),
+                    b,
+                    0,
+                    n * d,
+                    decoded,
+                    0);
+            residentMarks.add(qualified + "_decoded");
+            graph.task(
+                    task + "_decoded",
+                    TransformerBatchPrefillKernels::markDecoded,
+                    context,
+                    decoded,
+                    0);
+        } else {
+            b = state.workspace.wrapDequantScratchFP16;
+            dequantTasks.put(qualified + "_dequant", n * d);
+            graph.task(
+                    task + "_dequant",
+                    TransformerBatchPrefillKernels::dequantizeQ8_0ToFP16,
+                    context,
+                    w.asByteArray(),
+                    b,
+                    0,
+                    n * d);
+        }
+        graph.task(
+                task,
+                FragmentGemmKernels::gemm,
+                context,
+                a,
+                b,
+                residual ? state.workspace.wrapFFNDownBatch : outBatch,
+                batchSize,
+                d,
+                n,
+                1,
+                d,
+                0);
+        if (residual) {
+            residualPass(graph, layer, task.replace("_proj", "_residual"));
+        }
+    }
+
     /** Quantizes {@code x} into the int8 scratch unless the scratch already holds it. */
     private void quantizeInput(TaskGraph graph, int layer, String task, FloatArray x, int k) {
         if (quantizedInput != x) {
@@ -1688,6 +1810,10 @@ public class Qwen35BatchPrefillLayers
                         0,
                         batchSize);
             }
+            return;
+        }
+        if (q8FragmentEligible(xBatch, d, n)) {
+            q8FragmentProjection(graph, layer, task, w, xBatch, outBatch, n, d, residual);
             return;
         }
         FloatArray scratch = state.workspace.wrapDequantScratchF32;
@@ -2478,7 +2604,9 @@ public class Qwen35BatchPrefillLayers
                     state.kvBlockStride);
         }
 
-        if (scoredAttention()) {
+        if (fragmentAttention(headDim)) {
+            appendFragmentAttention(layer, kvLayer);
+        } else if (scoredAttention()) {
             // Each dot product once, kept in the state's score scratch for the two later passes.
             // The span stride is the context capacity the scratch was sized to. The warp form
             // computes each dot product with one warp (a 256-wide head over 128 lanes, on the
@@ -2845,7 +2973,9 @@ public class Qwen35BatchPrefillLayers
         layer.task(
                 "ssm_delta_rule",
                 warpScan(headV)
-                        ? Qwen35BatchKernels::deltaRuleScanWarp
+                        ? (segmentedScan()
+                                ? Qwen35BatchKernels::deltaRuleScanSegmented
+                                : Qwen35BatchKernels::deltaRuleScanWarp)
                         : Qwen35BatchKernels.deltaSharedEligible(headV)
                                 ? Qwen35BatchKernels::deltaRuleScanShared
                                 : Qwen35BatchKernels::deltaRuleScan,
@@ -3166,6 +3296,100 @@ public class Qwen35BatchPrefillLayers
     private static final int TC32_LOCAL = Qwen35BatchKernels.TC32_LANES;
 
     /** Whether the tensor-core attention takes 32 queries per workgroup: the width divides. */
+    /** Key shares of the fragment attention, merged by its combine task. */
+    private static final int FRAGMENT_ATTENTION_SPLITS =
+            Integer.getInteger("jitllm.qwen35.fragmentAttention.splits", 8);
+
+    /**
+     * Whether the batched attention runs {@link FragmentAttentionKernels#flashHead256Paged}: on HIP
+     * with matrix fragments, a 256-wide head, an FP16 cache in blocks of whole 16-key fragments
+     * and a chunk of whole 64-row blocks, unless {@code -Djitllm.qwen35.fragmentAttention=false}.
+     */
+    private boolean fragmentAttention(int headDim) {
+        return TENSOR_CORES
+                && PrefillFragments.enabled()
+                && !"false".equalsIgnoreCase(System.getProperty("jitllm.qwen35.fragmentAttention"))
+                && headDim == 256
+                && fp16Kv()
+                && (state.kvBlockCfg & 0xFFFF) % 16 == 0
+                && batchSize % FragmentAttentionKernels.ROWS == 0;
+    }
+
+    /** The fragment attention's FP16 queries and per-share partial outputs, allocated once. */
+    private HalfFloatArray fragmentQueries;
+
+    private FloatArray fragmentPartialO;
+    private FloatArray fragmentPartialML;
+
+    /**
+     * The fragment attention: the queries to FP16, one flash pass per (64-row block, head, key
+     * share) over the paged cache, and the shares merged into {@code wrapXbBatch}.
+     */
+    private void appendFragmentAttention(TaskGraph layer, int kvLayer) {
+        int heads = config.numberOfHeads();
+        int qDim = heads * 256;
+        int splits = FRAGMENT_ATTENTION_SPLITS;
+        if (fragmentQueries == null) {
+            fragmentQueries = TornadoWorkspaces.halfFloats(batchSize * qDim);
+            fragmentPartialO = TornadoWorkspaces.floats(splits * batchSize * qDim);
+            fragmentPartialML = TornadoWorkspaces.floats(splits * batchSize * heads * 2);
+        }
+        layer.task(
+                "attn_q16",
+                TensorCoreAttentionKernels::queriesToHalf,
+                context,
+                state.workspace.wrapAttnQBatch,
+                fragmentQueries,
+                qDim,
+                qDim,
+                batchSize * qDim);
+        layer.task(
+                "attn_vtail",
+                FragmentAttentionKernels::zeroPagedValueTail,
+                context,
+                state.workspace.batchStartPosHolder,
+                state.workspace.wrapValueCacheFP16,
+                kvLayer,
+                config.kvDim(),
+                state.workspace.wrapBlockTable,
+                state.kvBlockCfg,
+                state.kvBlockStride);
+        layer.task(
+                "attention",
+                FragmentAttentionKernels::flashHead256Paged,
+                context,
+                state.workspace.batchStartPosHolder,
+                fragmentQueries,
+                state.workspace.wrapKeyCacheFP16,
+                state.workspace.wrapValueCacheFP16,
+                fragmentPartialO,
+                fragmentPartialML,
+                heads,
+                config.kvMul(),
+                qDim,
+                batchSize / FragmentAttentionKernels.ROWS,
+                splits,
+                (float) (1.0 / Math.sqrt(256)),
+                kvLayer,
+                config.kvDim(),
+                state.workspace.wrapBlockTable,
+                state.kvBlockCfg,
+                state.kvBlockStride);
+        layer.task(
+                "attn_combine",
+                FragmentAttentionKernels::combineFloat,
+                context,
+                state.workspace.batchStartPosHolder,
+                fragmentPartialO,
+                fragmentPartialML,
+                state.workspace.wrapXbBatch,
+                heads,
+                qDim,
+                batchSize,
+                splits,
+                256);
+    }
+
     private boolean wideTensorCoreAttention() {
         return batchSize % Qwen35BatchKernels.TC32_QUERIES == 0;
     }
@@ -3197,6 +3421,15 @@ public class Qwen35BatchPrefillLayers
      * Whether the batched delta-rule scan is the warp-per-column form: a 128-wide state, on the
      * backend whose warp shuffle is verified correct — CUDA, the tensor-core guard.
      */
+    /**
+     * Whether the warp scan runs eight lanes a column instead of a warp a column: on HIP, where it
+     * is measured faster ({@code -Djitllm.qwen35.segmentedScan=false} keeps the warp a column).
+     */
+    private static boolean segmentedScan() {
+        return BackendId.HIP.equals(TornadoDevices.current().backend())
+                && Boolean.parseBoolean(System.getProperty("jitllm.qwen35.segmentedScan", "true"));
+    }
+
     private static boolean warpScan(int stateDim) {
         return Qwen35BatchKernels.deltaWarpEligible(stateDim)
                 && TensorCoreSupport.isTensorCoreCapableBackend();
@@ -3304,7 +3537,13 @@ public class Qwen35BatchPrefillLayers
         // scan's is one lane per (head, column) in 128-lane groups. Same lane count, different
         // grouping, so the grid has to match the kernel that was dispatched.
         WorkerGrid deltaColumns =
-                warpScan(config.headValueDim())
+                warpScan(config.headValueDim()) && segmentedScan()
+                        ? WorkerGridFactory.genericWorker(
+                                config.numberOfValueHeads()
+                                        * config.headValueDim()
+                                        * Qwen35BatchKernels.DELTA_SEGMENT_LANES,
+                                128)
+                        : warpScan(config.headValueDim())
                         ? WorkerGridFactory.genericWorker(
                                 Qwen35BatchKernels.deltaWarpThreads(
                                         config.numberOfValueHeads(), config.headValueDim()),
@@ -3431,7 +3670,31 @@ public class Qwen35BatchPrefillLayers
                 scheduler.addWorkerGrid(prefix + "attn_qk_norm", qkNorm);
                 scheduler.addWorkerGrid(prefix + "attn_rope", rope);
                 scheduler.addWorkerGrid(prefix + "attn_kv_append", kvAppend);
-                scheduler.addWorkerGrid(prefix + "attention", attention);
+                if (fragmentAttention(config.numberOfHeadsKey())) {
+                    int qElems = batchSize * config.numberOfHeads() * 256;
+                    WorkerGrid1D flash =
+                            new WorkerGrid1D(
+                                    batchSize
+                                            / FragmentAttentionKernels.ROWS
+                                            * config.numberOfHeads()
+                                            * FRAGMENT_ATTENTION_SPLITS
+                                            * FragmentAttentionKernels.THREADS);
+                    flash.setLocalWork(FragmentAttentionKernels.THREADS, 1, 1);
+                    scheduler.addWorkerGrid(prefix + "attention", flash);
+                    scheduler.addWorkerGrid(
+                            prefix + "attn_vtail",
+                            WorkerGridFactory.genericWorker(
+                                    FragmentAttentionKernels.TAIL_ROWS * config.kvDim(),
+                                    ELEMENTWISE_LOCAL));
+                    scheduler.addWorkerGrid(
+                            prefix + "attn_q16",
+                            WorkerGridFactory.genericWorker(qElems, ELEMENTWISE_LOCAL));
+                    scheduler.addWorkerGrid(
+                            prefix + "attn_combine",
+                            WorkerGridFactory.genericWorker(qElems, ELEMENTWISE_LOCAL));
+                } else {
+                    scheduler.addWorkerGrid(prefix + "attention", attention);
+                }
                 scheduler.addWorkerGrid(prefix + "attn_output_gate", outputGate);
                 if (onTensorCores(prefix + "attn_output_proj")) {
                     if (!quantizeTasks.containsKey(prefix + "attn_output_q8")) {
@@ -3476,6 +3739,9 @@ public class Qwen35BatchPrefillLayers
         }
         for (var entry : frameProjections.entrySet()) {
             scheduler.addWorkerGrid(entry.getKey(), matVecWorker(entry.getKey(), entry.getValue()));
+        }
+        for (String task : residentMarks) {
+            scheduler.addWorkerGrid(task, WorkerGridFactory.genericWorker(1, 1));
         }
     }
 
