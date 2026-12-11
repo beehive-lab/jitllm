@@ -198,7 +198,8 @@ startup timings. `./jitllm COMMAND --help` lists every option.
 
 <p align="center"><img src="docs/inter-output.gif" alt="jitllm chat on an RTX 5090, with nvtop showing GPU use" width="800"></p>
 
-`jitllm serve` exposes `/v1/chat/completions`, `/v1/completions` and `/v1/models`, with streaming.
+`jitllm serve` exposes `/v1/chat/completions`, `/v1/completions` and `/v1/models`, with streaming,
+and Prometheus metrics on `GET /metrics` (vLLM's names under a `jitllm:` prefix; `--no-metrics` turns them off).
 `--continuous-batching N` (experimental) decodes up to N requests together.
 
 ### Java
