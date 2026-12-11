@@ -1059,11 +1059,19 @@ public class Qwen35BatchPrefillLayers
     }
 
     /** The streaming multiprocessors of the device this plan is built for; 0 when unknown. */
-    private static int smCount() {
+    static int smCount() {
         return TornadoDevices.target().computeUnits();
     }
 
     private static final int MAX_GEMM_SPLITS = 8;
+
+    /**
+     * What one FP32 128 x 128 tile pass of split partial sums costs, in 64-k rounds of a tile.
+     * Without it the 8192-wide projections of a 512-row chunk split eight ways on an A100 and spend
+     * more on their 128 MB of partial sums than the split saves; 1 to 4 all measure the same there,
+     * about 8% faster prefill.
+     */
+    private static final int SPLIT_TILE_PASS = 2;
 
     // @formatter:off
     /**
@@ -1075,8 +1083,8 @@ public class Qwen35BatchPrefillLayers
      * waves times the rounds each tile runs. On the A10's 72 multiprocessors the 5,120-wide
      * projections have 80 tiles at a 256-row chunk: two waves, the second eight tiles long. Split
      * in {@code s}, a GEMM has {@code s} times the tiles, each running {@code 1/s} of the rounds.
-     * The split chosen is the one with the fewest (waves x rounds), taken only where it saves at
-     * least a tenth, since every split adds a pass over its partial sums.
+     * The split chosen is the one with the fewest (waves x rounds) plus the passes over its partial
+     * sums ({@link #SPLIT_TILE_PASS}), taken only where it saves at least a tenth.
      */
     // @formatter:on
     private int gemmSplits(int outputs, int k) {
@@ -1086,11 +1094,15 @@ public class Qwen35BatchPrefillLayers
 
     /**
      * {@link #gemmSplits} for any int8 GEMM of {@code tiles} 128 x 128 output tiles and {@code
-     * rounds} 64-k rounds: the split with the fewest (waves x rounds) on this device, where it
-     * saves at least a tenth, else 1.
+     * rounds} 64-k rounds: the split with the fewest (waves x rounds) and partial-sum passes on
+     * this device, where it saves at least a tenth, else 1.
      */
     static int int8GemmSplits(int tiles, int rounds) {
-        int sms = smCount();
+        return int8GemmSplits(tiles, rounds, smCount());
+    }
+
+    /** {@link #int8GemmSplits(int, int)} on a device of {@code sms} multiprocessors. */
+    static int int8GemmSplits(int tiles, int rounds, int sms) {
         if (sms <= 0) {
             return 1;
         }
@@ -1099,7 +1111,10 @@ public class Qwen35BatchPrefillLayers
         long bestCost = unsplit;
         for (int splits = 2; splits <= MAX_GEMM_SPLITS && splits <= rounds; splits++) {
             long waves = ((long) tiles * splits + sms - 1) / sms;
-            long cost = waves * ((rounds + splits - 1) / splits);
+            // Each tile also writes its split partial sums and the reduce pass reads them back
+            // and writes the sum: 2 splits + 1 FP32 tile passes, spread over the device.
+            long partials = ((long) tiles * (2L * splits + 1) * SPLIT_TILE_PASS + sms - 1) / sms;
+            long cost = waves * ((rounds + splits - 1) / splits) + partials;
             if (cost < bestCost) {
                 best = splits;
                 bestCost = cost;

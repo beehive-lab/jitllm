@@ -272,10 +272,12 @@ public class TornadoVMMasterPlanBatchPrefillDecode implements BatchPrefillDecode
         this.batchPrefillDecodeForwardPlan =
                 ForwardPlanFactory.createBatchPrefillDecode(weightType, state, model);
         this.taskGraphLayout = batchPrefillDecodeForwardPlan.getTaskGraphLayout();
-        return new TornadoExecutionPlan(
-                batchPrefillDecodeForwardPlan
-                        .getImmutableTaskGraphs()
-                        .toArray(new ImmutableTaskGraph[0]));
+        return ForwardPlanFactory.withFamilyCompilerFlags(
+                new TornadoExecutionPlan(
+                        batchPrefillDecodeForwardPlan
+                                .getImmutableTaskGraphs()
+                                .toArray(new ImmutableTaskGraph[0])),
+                model);
     }
 
     // ── Initialisation ────────────────────────────────────────────────────────

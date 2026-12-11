@@ -49,6 +49,14 @@ public interface Qwen35FeedForward {
     void addWorkerGrids(GridScheduler scheduler, String prefix);
 
     /**
+     * Grids of layer {@code layerIndex}'s feed-forward tasks: for a family whose kernels, and so
+     * whose grids, follow each layer's tensor types.
+     */
+    default void addWorkerGrids(GridScheduler scheduler, String prefix, int layerIndex) {
+        addWorkerGrids(scheduler, prefix);
+    }
+
+    /**
      * What the family puts around each block in place of the {@code qwen35} norms and residual
      * adds, or {@code null} for those.
      */

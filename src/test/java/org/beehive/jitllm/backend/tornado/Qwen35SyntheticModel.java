@@ -62,9 +62,29 @@ final class Qwen35SyntheticModel {
 
     private final Random random = new Random(20260908L);
     private final Arena arena;
+    private final DataType gateProjections;
 
     Qwen35SyntheticModel(Arena arena) {
+        this(arena, DataType.F32);
+    }
+
+    /**
+     * A model whose {@code ssm_alpha} and {@code ssm_beta} projections are {@code gateProjections}:
+     * F32, as in the 27B, or Q5_K, as a Q5_K_M file can store them.
+     */
+    Qwen35SyntheticModel(Arena arena, DataType gateProjections) {
+        if (gateProjections != DataType.F32 && gateProjections != DataType.Q5_K) {
+            throw new IllegalArgumentException(gateProjections.toString());
+        }
         this.arena = arena;
+        this.gateProjections = gateProjections;
+    }
+
+    /** One {@code ssm_alpha} or {@code ssm_beta} projection, in {@link #gateProjections}. */
+    private Pair gateProjection() {
+        return gateProjections == DataType.Q5_K
+                ? quantized(DataType.Q5_K, DIM * VALUE_HEADS)
+                : floats(DIM * VALUE_HEADS, 0.05f);
     }
 
     static final int DIM = 5120;
@@ -276,10 +296,10 @@ final class Qwen35SyntheticModel {
                 Pair conv = floats(config.deltaNetConvDim() * CONV_KERNEL, 0.3f);
                 hConv[l] = conv.host();
                 dConv[l] = conv.device();
-                Pair alpha = floats(DIM * VALUE_HEADS, 0.05f);
+                Pair alpha = gateProjection();
                 hAlpha[l] = alpha.host();
                 dAlpha[l] = alpha.device();
-                Pair beta = floats(DIM * VALUE_HEADS, 0.05f);
+                Pair beta = gateProjection();
                 hBeta[l] = beta.host();
                 dBeta[l] = beta.device();
                 Pair dtBias = floats(VALUE_HEADS, 0.5f);
