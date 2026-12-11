@@ -17,11 +17,13 @@
  */
 package org.beehive.jitllm.runtime.kv;
 
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.IdentityHashMap;
 import java.util.Set;
 import org.beehive.jitllm.runtime.backend.CapacityQuery;
 import org.beehive.jitllm.runtime.backend.KvCapacity;
+import org.beehive.jitllm.runtime.diagnostics.DiagnosticCode;
 
 /**
  * Owns KV block storage and leases it to sessions.
@@ -136,10 +138,73 @@ public final class KvCacheManager implements CapacityQuery, AutoCloseable {
      * @throws IllegalStateException if the manager is closed, or the pool cannot satisfy it
      */
     public synchronized KvLease acquire(int tokens) {
-        if (closed) {
-            throw new IllegalStateException("this KV cache manager is closed");
-        }
+        ensureOpen();
         int blocksNeeded = ceilDiv(tokens, pool.blockSizeTokens());
+        return lease(PrefixCache.Match.NONE, blocksNeeded);
+    }
+
+    /**
+     * Leases blocks for {@code tokens} tokens, reusing the longest cached prefix of {@code
+     * knownTokens}, or answers {@code null} when the pool cannot supply the blocks the cache does
+     * not.
+     *
+     * <p>The lease's first {@link KvLease#prefilledTokens()} positions are shared cached blocks;
+     * the caller must not feed them again. Without prefix caching this is {@link #acquire} with the
+     * capacity check folded in.
+     *
+     * <p>A cached block nobody references counts as free, so a hit on one takes it out of the free
+     * count while saving a fresh block: the check counts both.
+     *
+     * @param tokens tokens the lease must cover now
+     * @param knownTokens the sequence's known tokens — the prompt, plus anything being replayed
+     *     after a preemption; looked up in the cache, all but the last
+     * @return the lease, or {@code null} if the pool has too few free blocks
+     * @throws IllegalStateException if the manager is closed, or no slot is free
+     */
+    public synchronized KvLease tryAcquire(int tokens, int[] knownTokens) {
+        ensureOpen();
+        int blocksNeeded = ceilDiv(tokens, pool.blockSizeTokens());
+        PrefixCache.Match match =
+                prefixCache == null
+                        ? PrefixCache.Match.NONE
+                        : prefixCache.lookup(
+                                knownTokens, Math.min(blocksNeeded, pool.blocksPerSlot()));
+        int freeHits = 0;
+        for (int block : match.blocks()) {
+            freeHits += pool.references(block) == 0 ? 1 : 0;
+        }
+        if (blocksNeeded - match.blocks().length + freeHits > pool.freeBlocks()) {
+            return null;
+        }
+        KvLease lease = lease(match, blocksNeeded);
+        if (prefixCache != null) {
+            prefixCache.recordQuery(knownTokens.length, lease.prefilledTokens());
+        }
+        return lease;
+    }
+
+    /**
+     * {@link #tryAcquire}, but refusing loudly when the pool cannot supply the blocks.
+     *
+     * @throws IllegalStateException if the manager is closed, or the pool cannot satisfy it
+     */
+    public synchronized KvLease acquireWithPrefix(int tokens, int[] knownTokens) {
+        KvLease lease = tryAcquire(tokens, knownTokens);
+        if (lease == null) {
+            throw new IllegalStateException(
+                    DiagnosticCode.KV_POOL_EXHAUSTED.message(
+                                    "KV pool exhausted: asked for "
+                                            + ceilDiv(tokens, pool.blockSizeTokens())
+                                            + " blocks, ")
+                            + pool.freeBlocks()
+                            + " free of "
+                            + pool.totalBlocks());
+        }
+        return lease;
+    }
+
+    /** Takes a slot, shares the matched blocks into it, and reserves fresh ones for the rest. */
+    private KvLease lease(PrefixCache.Match match, int blocksNeeded) {
         int slot = pool.reserveSlot();
         if (slot == BlockPool.NO_SLOT) {
             throw new IllegalStateException(
@@ -148,19 +213,34 @@ public final class KvCacheManager implements CapacityQuery, AutoCloseable {
                             + " are held. Slots are addresses in one persistent block table, so there are"
                             + " exactly as many as the table was built with");
         }
-        KvLease lease;
+        int[] shared = match.blocks();
+        int hits = Math.min(shared.length, blocksNeeded);
+        int[] blocks = new int[blocksNeeded];
         try {
-            lease =
-                    new KvLease(
-                            this,
-                            slot,
-                            ++generations,
-                            pool.reserve(slot, blocksNeeded),
-                            blocksNeeded * pool.blockSizeTokens(),
-                            storage);
+            // Share first: a cached block nobody references is in the eviction queue, and taking
+            // fresh blocks before claiming it could evict the very block about to be reused.
+            for (int logical = 0; logical < hits; logical++) {
+                pool.share(slot, logical, shared[logical]);
+                blocks[logical] = shared[logical];
+            }
+            int[] fresh = pool.reserveAt(slot, hits, blocksNeeded - hits);
+            System.arraycopy(fresh, 0, blocks, hits, fresh.length);
         } catch (RuntimeException e) {
-            pool.release(slot, new int[0]); // the slot must not leak when the blocks refuse
+            // Neither the slot nor the shared references may leak when the fresh blocks refuse.
+            pool.release(slot, Arrays.copyOf(blocks, hits));
             throw e;
+        }
+        KvLease lease =
+                new KvLease(
+                        this,
+                        slot,
+                        ++generations,
+                        blocks,
+                        blocksNeeded * pool.blockSizeTokens(),
+                        storage);
+        if (hits > 0) {
+            lease.prefilledTokens(hits * pool.blockSizeTokens());
+            lease.chain(hits, match.lastHash());
         }
         live.add(lease);
         publish();
@@ -184,9 +264,7 @@ public final class KvCacheManager implements CapacityQuery, AutoCloseable {
      *     slot can ever hold
      */
     public synchronized boolean tryGrow(KvLease lease, int tokens) {
-        if (closed) {
-            throw new IllegalStateException("this KV cache manager is closed");
-        }
+        ensureOpen();
         int needed = ceilDiv(tokens, pool.blockSizeTokens());
         int held = lease.blockCount();
         if (needed <= held) {
@@ -202,29 +280,12 @@ public final class KvCacheManager implements CapacityQuery, AutoCloseable {
                             + " scheduler defect, not a capacity event");
         }
         int extra = needed - held;
-        if (!reclaim(extra)) {
+        if (extra > pool.capacity().freeBlocks()) {
             return false;
         }
         lease.extend(pool.reserveAt(lease.slot(), held, extra), pool.blockSizeTokens());
         publish();
         return true;
-    }
-
-    /**
-     * Makes {@code blocks} blocks free if the pool has them or the prefix cache can give them up.
-     *
-     * <p>Free blocks are taken first; then prefix-cache entries holding blocks no live lease
-     * references are evicted, least recently used first. Blocks a live lease holds stay pinned.
-     * Without a prefix cache this is just the free-block check. Nothing is evicted when eviction
-     * alone could not make enough room.
-     *
-     * @return {@code true} if at least {@code blocks} blocks are now free
-     */
-    public synchronized boolean reclaim(int blocks) {
-        if (blocks <= pool.capacity().freeBlocks()) {
-            return true;
-        }
-        return prefixCache != null && prefixCache.evictUntilFree(blocks);
     }
 
     /** What the pool has and what is left of it (D5). */
@@ -245,61 +306,61 @@ public final class KvCacheManager implements CapacityQuery, AutoCloseable {
     }
 
     /**
-     * Turns on prefix sharing: sequences that begin with the same tokens read the same blocks
-     * instead of prefilling them again.
+     * Turns on automatic prefix caching: every full block a sequence writes is registered under its
+     * chain hash, and a sequence that begins with the same tokens reads those blocks instead of
+     * computing them again. See {@link PrefixCache}.
      *
-     * <p>Off unless enabled. It trades pool capacity for prefill: a remembered prefix keeps its
-     * blocks whether or not anyone is using them, which is a good trade for served traffic with
-     * repeated openings and a bad one for a pool that is already tight.
+     * <p>Off unless enabled, at this level; the server turns it on for continuous batching. It
+     * costs no pool capacity — a cached block nobody references is free, and evicted when the pool
+     * needs it — only a hash per full block written.
+     *
+     * @throws IllegalStateException if it is already on
      */
-    public synchronized void enablePrefixCache(int maxEntries) {
+    public synchronized void enablePrefixCaching() {
         if (prefixCache != null) {
-            throw new IllegalStateException("this manager already has a prefix cache");
+            throw new IllegalStateException("this manager already has prefix caching enabled");
         }
-        this.prefixCache = new PrefixCache(pool, maxEntries);
+        this.prefixCache = new PrefixCache(pool);
     }
 
-    /** The prefix cache, or {@code null} if sharing was never enabled. */
+    /**
+     * Turns on automatic prefix caching. The entry bound is ignored: cached blocks are now bounded
+     * by the pool itself and evicted least recently used when it needs them.
+     *
+     * @deprecated use {@link #enablePrefixCaching()}
+     */
+    @Deprecated
+    public synchronized void enablePrefixCache(int maxEntries) {
+        if (maxEntries <= 0) {
+            throw new IllegalArgumentException(
+                    "a prefix cache holds at least one entry, got " + maxEntries);
+        }
+        enablePrefixCaching();
+    }
+
+    /** Whether automatic prefix caching is on. */
+    public synchronized boolean prefixCachingEnabled() {
+        return prefixCache != null;
+    }
+
+    /** The prefix cache, or {@code null} if caching was never enabled. */
     public synchronized PrefixCache prefixCache() {
         return prefixCache;
     }
 
     /**
-     * Leases blocks for {@code tokens} tokens, reusing any cached prefix of {@code promptTokens}.
+     * Registers this lease's full blocks that are not registered yet, so a later sequence starting
+     * with the same tokens can share them. Called as a sequence's KV is written; cheap to call
+     * again, since it resumes where the previous call stopped. A no-op without prefix caching.
      *
-     * <p>Returns a lease whose first blocks may be shared with other sequences. The count of tokens
-     * already filled is on the lease as {@link KvLease#prefilledTokens()}, and the caller must skip
-     * exactly that many prompt positions — feeding them again would write the same KV over blocks
-     * another sequence is reading.
+     * @param sequenceTokens the tokens fed so far — prompt, then generated — at least {@code
+     *     filledTokens} of them
+     * @param filledTokens positions whose KV has been written
      */
-    public synchronized KvLease acquireWithPrefix(int tokens, int[] promptTokens) {
-        if (prefixCache == null) {
-            return acquire(tokens);
-        }
-        int[] cached = prefixCache.lookup(promptTokens);
-        KvLease lease = acquire(tokens);
-        if (cached != null) {
-            // Overwrite the freshly reserved mappings for the covered blocks with the shared ones.
-            // The blocks they replace go back: they were reserved for KV that already exists.
-            int[] reserved = lease.blocks();
-            for (int i = 0; i < cached.length && i < reserved.length; i++) {
-                pool.releaseOne(reserved[i]);
-                reserved[i] = cached[i];
-            }
-            prefixCache.attach(lease.slot(), cached);
-            lease.prefilledTokens(cached.length * pool.blockSizeTokens());
-            publish();
-        }
-        return lease;
-    }
-
-    /**
-     * Remembers this lease's prefix, so the next sequence starting with the same tokens can share
-     * it. Called once the prompt has actually been prefilled.
-     */
-    public synchronized void rememberPrefix(KvLease lease, int[] promptTokens, int coveredTokens) {
-        if (prefixCache != null) {
-            prefixCache.remember(promptTokens, coveredTokens, lease.blocks());
+    public synchronized void cacheFullBlocks(
+            KvLease lease, int[] sequenceTokens, int filledTokens) {
+        if (prefixCache != null && !lease.isClosed()) {
+            prefixCache.registerFullBlocks(lease, sequenceTokens, filledTokens);
         }
     }
 
@@ -323,9 +384,7 @@ public final class KvCacheManager implements CapacityQuery, AutoCloseable {
      *     closed
      */
     public synchronized void evict(int block) {
-        if (closed) {
-            throw new IllegalStateException("this KV cache manager is closed");
-        }
+        ensureOpen();
         pool.evict(block);
         publish();
     }
@@ -367,6 +426,12 @@ public final class KvCacheManager implements CapacityQuery, AutoCloseable {
         }
         if (storage != null) {
             storage.close();
+        }
+    }
+
+    private void ensureOpen() {
+        if (closed) {
+            throw new IllegalStateException("this KV cache manager is closed");
         }
     }
 

@@ -90,6 +90,25 @@ public class ServerOptionsTest {
     }
 
     @Test
+    public void prefixCachingIsOnByDefaultAndCanBeTurnedOff() {
+        String[] base = {"-m", "model.gguf", "--gpu", "--continuous-batching", "2"};
+        assertTrue(ServerOptions.parse(base).prefixCaching());
+        assertFalse(ServerOptions.parse(with(base, "--no-prefix-caching")).prefixCaching());
+        // The deprecated entry count maps to on (positive) or off (zero); the bound is the pool.
+        assertTrue(ServerOptions.parse(with(base, "--prefix-cache-entries", "8")).prefixCaching());
+        assertFalse(ServerOptions.parse(with(base, "--prefix-cache-entries", "0")).prefixCaching());
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> ServerOptions.parse(with(base, "--prefix-cache-entries", "-1")));
+    }
+
+    private static String[] with(String[] base, String... extra) {
+        String[] out = java.util.Arrays.copyOf(base, base.length + extra.length);
+        System.arraycopy(extra, 0, out, base.length, extra.length);
+        return out;
+    }
+
+    @Test
     public void continuousBatchingTakesEitherCache() {
         String fp32 = org.beehive.jitllm.runtime.policy.StorageOptions.FP32_PROPERTY;
         String previous = System.getProperty(fp32);

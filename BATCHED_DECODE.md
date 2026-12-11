@@ -246,6 +246,13 @@ requests via the block table + refcounting).
 
 ## Prefix caching (`prefixCache`, needs `paged`)
 
+> The numbers below come from the benchmark harness's hand-placed shared prefix. The serving
+> engine (`LLMEngine`, `serve --continuous-batching`) now does this automatically, vLLM-style:
+> every full block is found by a hash chain over the tokens up to it, cached blocks outlive their
+> requests and are evicted least recently used only when the pool needs them, and the last
+> prompt token's block is always recomputed. See
+> [memory-and-concurrency](docs/architecture/memory-and-concurrency.md#automatic-prefix-caching).
+
 When requests share a common prompt prefix (a system prompt, a few-shot preamble), its KV
 is identical across all of them. Prefix caching prefills the block-aligned shared prefix
 **once** into pinned blocks; every request points its block-table prefix rows at those
@@ -317,8 +324,10 @@ README). Then:
 ```
 
 `--continuous-batching SLOTS` (at least 2) decodes up to `SLOTS` requests together;
-`--max-queued-requests N` (default 64) bounds how many wait for a slot, and
-`--prefix-cache-entries N` (default 0, off) shares cached prompt prefixes between requests. It
+`--max-queued-requests N` (default 64) bounds how many wait for a slot, and automatic prefix
+caching shares full KV blocks between requests with the same opening (on by default;
+`--no-prefix-caching` turns it off, and the deprecated `--prefix-cache-entries N` means off for 0
+and on otherwise). It
 is experimental and narrower than the regular path: CUDA tensor-core devices, FP16 Llama/Qwen3
 weights and greedy requests (temperature 0) only, and it refuses `--with-prefill-decode`,
 `--batch-prefill-size`, `--cuda-graphs` and `--with-native-libraries`.

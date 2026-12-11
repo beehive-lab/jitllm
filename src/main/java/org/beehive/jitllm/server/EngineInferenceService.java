@@ -66,17 +66,18 @@ public final class EngineInferenceService implements AutoCloseable {
      * @param maxQueuedRequests the server's own bound. The engine library has no default and will
      *     not guess one
      * @param contextLength tokens a single conversation may occupy
-     * @param prefixCacheEntries how many prompt prefixes to remember, or 0 for none. Served traffic
-     *     repeats its openings — a system prompt, a tool schema — and every repetition is prefill
-     *     the device has already done. The trade is pool capacity: a remembered prefix holds its
-     *     blocks whether or not anyone is using them
+     * @param prefixCaching whether full KV blocks are shared by hash between requests that begin
+     *     with the same tokens. Served traffic repeats its openings — a system prompt, a tool
+     *     schema, a chat history — and every repetition is prefill the device has already done.
+     *     Cached blocks nobody references count as free and are evicted when the pool needs them,
+     *     so it costs no capacity
      */
     public EngineInferenceService(
             Model model,
             int batchSize,
             int maxQueuedRequests,
             int contextLength,
-            int prefixCacheEntries) {
+            boolean prefixCaching) {
         if (batchSize < 2) {
             throw new IllegalArgumentException(
                     "the batched executor needs B >= 2, got "
@@ -103,8 +104,8 @@ public final class EngineInferenceService implements AutoCloseable {
                                         model.kvCacheDim(),
                                         fp16KeyValue()));
         this.manager.attach(store);
-        if (prefixCacheEntries > 0) {
-            this.manager.enablePrefixCache(prefixCacheEntries);
+        if (prefixCaching) {
+            this.manager.enablePrefixCaching();
         }
 
         // One state builds the plan; the per-slot addressing comes from the block table, so the

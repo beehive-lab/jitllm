@@ -144,6 +144,16 @@ public final class ScheduledRequest {
     }
 
     /** Generated tokens to replay after the prompt on readmission; empty unless preempted. */
+    /** The known tokens themselves: the prompt, then the replay. What a prefix lookup hashes. */
+    public int[] knownTokens() {
+        if (resumeTokens.length == 0) {
+            return promptTokens;
+        }
+        int[] known = java.util.Arrays.copyOf(promptTokens, knownLength());
+        System.arraycopy(resumeTokens, 0, known, promptTokens.length, resumeTokens.length);
+        return known;
+    }
+
     public int[] resumeTokens() {
         return resumeTokens;
     }
