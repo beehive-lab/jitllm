@@ -58,6 +58,57 @@ public class Gemma4Kernels {
         }
     }
 
+    // @formatter:off
+    /**
+     * {@link TransformerComputeKernelsLayered#reductionOneBlockWithLayerSingleGroup} and then
+     * {@link #applyRmsNorm} (or, with {@code residual} 1, {@link #rmsNormApplyWithResidual}) in one
+     * workgroup: the same strided partial sums and the same tree, after which every lane forms the
+     * scale from the same reduced value and applies it to the elements it owns. Bit-identical to the
+     * two kernels; one launch instead of two. {@code temp[0]} still receives the scale. Worker: one
+     * workgroup of {@code localMemSize} lanes, a power of two.
+     */
+    // @formatter:on
+    public static void rmsNormFused(
+            KernelContext context,
+            FloatArray temp,
+            FloatArray input,
+            FloatArray target,
+            FloatArray weight,
+            int size,
+            float eps,
+            int localMemSize,
+            int residual) {
+        int lid = context.localIdx;
+        int groupSize = context.localGroupSizeX;
+        float[] localX = context.allocateFloatLocalArray(localMemSize);
+
+        float partial = 0.0f;
+        for (int j = lid; j < size; j += groupSize) {
+            float v = input.get(j);
+            partial += v * v;
+        }
+        localX[lid] = partial;
+        for (int stride = groupSize / 2; stride > 0; stride /= 2) {
+            context.localBarrier();
+            if (lid < stride) {
+                localX[lid] += localX[lid + stride];
+            }
+        }
+        context.localBarrier();
+        float scale = 1.0f / TornadoMath.sqrt(localX[0] / size + eps);
+        if (lid == 0) {
+            temp.set(0, scale);
+        }
+        for (int j = lid; j < size; j += groupSize) {
+            float normalized = weight.get(j) * (scale * input.get(j));
+            if (residual == 1) {
+                target.set(j, target.get(j) + normalized);
+            } else {
+                target.set(j, normalized);
+            }
+        }
+    }
+
     /**
      * {@code x[i] *= scaleTensor[0]} -- like {@link TransformerComputeKernels#scaleInPlace}, but
      * the (learned, per-layer) scale is read from a 1-element tensor at kernel time.
@@ -1018,6 +1069,87 @@ public class Gemma4Kernels {
         sum += context.simdShuffleDown(sum, 1);
         if (lane == 0) {
             out.set(row, sum);
+        }
+    }
+
+    // @formatter:off
+    /**
+     * {@link #matrixVectorQ8_0Warp} over FP32 weights: one warp per output row, {@value
+     * #WARP_ROWS_PER_GROUP} rows per workgroup, each lane taking every 32nd element of its row with
+     * four loads in flight, then a shuffle tree over the lanes. For the narrow per-layer-embedding
+     * projections, where a workgroup and a shared-memory tree per row leave most lanes idle.
+     * Worker: {@code ceil(rows / 8) * 256} lanes, local 256.
+     */
+    // @formatter:on
+    public static void matrixVectorF32Warp(
+            KernelContext context, FloatArray x, FloatArray out, FloatArray w, int n, int rows) {
+        int warp = context.localIdx >> 5;
+        int lane = context.localIdx & 31;
+        int row = context.groupIdx * WARP_ROWS_PER_GROUP + warp;
+        if (row < rows) {
+            int rowBase = row * n;
+            float s0 = 0.0f;
+            float s1 = 0.0f;
+            float s2 = 0.0f;
+            float s3 = 0.0f;
+            int j = lane;
+            for (; j + 96 < n; j += 128) {
+                s0 += w.get(rowBase + j) * x.get(j);
+                s1 += w.get(rowBase + j + 32) * x.get(j + 32);
+                s2 += w.get(rowBase + j + 64) * x.get(j + 64);
+                s3 += w.get(rowBase + j + 96) * x.get(j + 96);
+            }
+            for (; j < n; j += 32) {
+                s0 += w.get(rowBase + j) * x.get(j);
+            }
+            float sum = (s0 + s1) + (s2 + s3);
+            sum += context.simdShuffleDown(sum, 16);
+            sum += context.simdShuffleDown(sum, 8);
+            sum += context.simdShuffleDown(sum, 4);
+            sum += context.simdShuffleDown(sum, 2);
+            sum += context.simdShuffleDown(sum, 1);
+            if (lane == 0) {
+                out.set(row, sum);
+            }
+        }
+    }
+
+    /** {@link #matrixVectorF32Warp} over FP16 weights. */
+    public static void matrixVectorF16Warp(
+            KernelContext context,
+            FloatArray x,
+            FloatArray out,
+            HalfFloatArray w,
+            int n,
+            int rows) {
+        int warp = context.localIdx >> 5;
+        int lane = context.localIdx & 31;
+        int row = context.groupIdx * WARP_ROWS_PER_GROUP + warp;
+        if (row < rows) {
+            int rowBase = row * n;
+            float s0 = 0.0f;
+            float s1 = 0.0f;
+            float s2 = 0.0f;
+            float s3 = 0.0f;
+            int j = lane;
+            for (; j + 96 < n; j += 128) {
+                s0 += w.get(rowBase + j).getFloat32() * x.get(j);
+                s1 += w.get(rowBase + j + 32).getFloat32() * x.get(j + 32);
+                s2 += w.get(rowBase + j + 64).getFloat32() * x.get(j + 64);
+                s3 += w.get(rowBase + j + 96).getFloat32() * x.get(j + 96);
+            }
+            for (; j < n; j += 32) {
+                s0 += w.get(rowBase + j).getFloat32() * x.get(j);
+            }
+            float sum = (s0 + s1) + (s2 + s3);
+            sum += context.simdShuffleDown(sum, 16);
+            sum += context.simdShuffleDown(sum, 8);
+            sum += context.simdShuffleDown(sum, 4);
+            sum += context.simdShuffleDown(sum, 2);
+            sum += context.simdShuffleDown(sum, 1);
+            if (lane == 0) {
+                out.set(row, sum);
+            }
         }
     }
 

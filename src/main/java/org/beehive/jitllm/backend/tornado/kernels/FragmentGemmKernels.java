@@ -22,6 +22,7 @@ import uk.ac.manchester.tornado.api.math.TornadoMath;
 import uk.ac.manchester.tornado.api.types.HalfFloat;
 import uk.ac.manchester.tornado.api.types.arrays.FloatArray;
 import uk.ac.manchester.tornado.api.types.arrays.HalfFloatArray;
+import uk.ac.manchester.tornado.api.types.arrays.IntArray;
 import uk.ac.manchester.tornado.api.types.matrix.MatrixFragmentA;
 import uk.ac.manchester.tornado.api.types.matrix.MatrixFragmentAcc;
 import uk.ac.manchester.tornado.api.types.matrix.MatrixFragmentB;
@@ -171,6 +172,140 @@ public final class FragmentGemmKernels {
             }
             int row = ctx.groupIdz * M + blockRow + gr;
             int col = cOffset + blockCol + gc;
+            ctx.fragmentStore(c00, C, row, col, ldc);
+            ctx.fragmentStore(c01, C, row, col + F, ldc);
+            ctx.fragmentStore(c10, C, row + F, col, ldc);
+            ctx.fragmentStore(c11, C, row + F, col + F, ldc);
+            ctx.fragmentStore(c20, C, row + 2 * F, col, ldc);
+            ctx.fragmentStore(c21, C, row + 2 * F, col + F, ldc);
+            ctx.fragmentStore(c30, C, row + 3 * F, col, ldc);
+            ctx.fragmentStore(c31, C, row + 3 * F, col + F, ldc);
+        }
+    }
+
+    // @formatter:off
+    /**
+     * {@link BatchMmaKernels#gemmMMAStrided} on matrix fragments, with its arguments and its
+     * meaning: problem {@code z = groupIdz} computes {@code C[r][(z + zOffsetC) * cBatchCols + c] =
+     * A[r] . B[c]}, {@code A[r]} at {@code (z + zOffsetA) * aBatch + r * lda}, {@code B[c]} at
+     * {@code ((z + zOffsetB) / groupB) * bBatch + c * ldb}, N and K optionally bounded by the chunk's
+     * last position rounded up to 128. The tiling is {@link #gemm}'s. Requires {@code M % 128 ==
+     * 0}, {@code N % 128 == 0}, {@code K % 32 == 0}, and {@code lda}, {@code ldb} and the batch
+     * offsets multiples of four. Worker: {@code WorkerGrid3D((M/128)*256, N/128, batches)}, local
+     * (256,1,1).
+     */
+    // @formatter:on
+    public static void gemmStrided(
+            KernelContext ctx,
+            HalfFloatArray A,
+            HalfFloatArray B,
+            FloatArray C,
+            int M,
+            int N,
+            int K,
+            int lda,
+            int ldb,
+            int ldc,
+            int aBatch,
+            int bBatch,
+            int cBatchCols,
+            IntArray batchInfo,
+            int boundN,
+            int boundK,
+            int zOffsetA,
+            int zOffsetB,
+            int groupB,
+            int zOffsetC) {
+        // With a bound set, N or K stops at the chunk's last position rounded up to whole tiles.
+        int filled = ((batchInfo.get(0) + batchInfo.get(1) + 127) / 128) * 128;
+        int limitN = boundN * TornadoMath.min(N, filled) + (1 - boundN) * N;
+        int limitK = boundK * TornadoMath.min(K, filled) + (1 - boundK) * K;
+        int blockRow = TILE * ctx.groupIdx;
+        int blockCol = TILE * ctx.groupIdy;
+        if (blockRow < M && blockCol < limitN) {
+            int tid = ctx.localIdx;
+            HalfFloat[] aTile = ctx.allocateHalfFloatLocalArray(2 * STAGE);
+            HalfFloat[] bTile = ctx.allocateHalfFloatLocalArray(2 * STAGE);
+            // Each lane moves eight halves of each operand per step from rows r and r + 64.
+            int r0 = tid >> 2;
+            int r1 = r0 + 64;
+            int chunk = (tid & 3) << 3;
+            int z = ctx.groupIdz;
+            int aBase = (z + zOffsetA) * aBatch;
+            int bBase = ((z + zOffsetB) / groupB) * bBatch;
+            int gA0 = aBase + (blockRow + r0) * lda + chunk;
+            int gA1 = aBase + (blockRow + r1) * lda + chunk;
+            int gB0 = bBase + (blockCol + r0) * ldb + chunk;
+            int gB1 = bBase + (blockCol + r1) * ldb + chunk;
+            int s0 = r0 * ROW_HALVES + chunk;
+            int s1 = r1 * ROW_HALVES + chunk;
+            // The first step into stage 0.
+            copy8(aTile, s0, A, gA0);
+            copy8(aTile, s1, A, gA1);
+            copy8(bTile, s0, B, gB0);
+            copy8(bTile, s1, B, gB1);
+            ctx.localBarrier();
+
+            int g = ctx.fragmentGroupId();
+            int gr = (g >> 2) * 64;
+            int gc = (g & 3) * 32;
+            MatrixFragmentAcc c00 = ctx.fragmentZero();
+            MatrixFragmentAcc c01 = ctx.fragmentZero();
+            MatrixFragmentAcc c10 = ctx.fragmentZero();
+            MatrixFragmentAcc c11 = ctx.fragmentZero();
+            MatrixFragmentAcc c20 = ctx.fragmentZero();
+            MatrixFragmentAcc c21 = ctx.fragmentZero();
+            MatrixFragmentAcc c30 = ctx.fragmentZero();
+            MatrixFragmentAcc c31 = ctx.fragmentZero();
+            int steps = limitK / STEP;
+            for (int step = 0; step < steps; step++) {
+                int stage = step & 1;
+                // The next step's operands, in registers while this step multiplies. The last step
+                // loads its own again and stores them into a stage nothing reads afterwards.
+                int kOff = TornadoMath.min(step + 1, steps - 1) * STEP;
+                Half4 pa0 = A.getHalf4(gA0 + kOff);
+                Half4 pa1 = A.getHalf4(gA0 + kOff + 4);
+                Half4 pa2 = A.getHalf4(gA1 + kOff);
+                Half4 pa3 = A.getHalf4(gA1 + kOff + 4);
+                Half4 pb0 = B.getHalf4(gB0 + kOff);
+                Half4 pb1 = B.getHalf4(gB0 + kOff + 4);
+                Half4 pb2 = B.getHalf4(gB1 + kOff);
+                Half4 pb3 = B.getHalf4(gB1 + kOff + 4);
+                ctx.schedulingBarrier();
+                int base = stage * TILE;
+                for (int kk = 0; kk < STEP; kk += F) {
+                    MatrixFragmentA a0 = ctx.fragmentLoadA(aTile, base + gr, kk, ROW_HALVES);
+                    MatrixFragmentA a1 = ctx.fragmentLoadA(aTile, base + gr + F, kk, ROW_HALVES);
+                    MatrixFragmentA a2 =
+                            ctx.fragmentLoadA(aTile, base + gr + 2 * F, kk, ROW_HALVES);
+                    MatrixFragmentA a3 =
+                            ctx.fragmentLoadA(aTile, base + gr + 3 * F, kk, ROW_HALVES);
+                    MatrixFragmentB b0 = ctx.fragmentLoadBKMajor(bTile, base + gc, kk, ROW_HALVES);
+                    MatrixFragmentB b1 =
+                            ctx.fragmentLoadBKMajor(bTile, base + gc + F, kk, ROW_HALVES);
+                    c00 = ctx.fragmentMultiplyAccumulate(a0, b0, c00);
+                    c01 = ctx.fragmentMultiplyAccumulate(a0, b1, c01);
+                    c10 = ctx.fragmentMultiplyAccumulate(a1, b0, c10);
+                    c11 = ctx.fragmentMultiplyAccumulate(a1, b1, c11);
+                    c20 = ctx.fragmentMultiplyAccumulate(a2, b0, c20);
+                    c21 = ctx.fragmentMultiplyAccumulate(a2, b1, c21);
+                    c30 = ctx.fragmentMultiplyAccumulate(a3, b0, c30);
+                    c31 = ctx.fragmentMultiplyAccumulate(a3, b1, c31);
+                }
+                // The other stage was last read in the previous step, before its closing barrier.
+                int next = (1 - stage) * STAGE;
+                put4(aTile, next + s0, pa0);
+                put4(aTile, next + s0 + 4, pa1);
+                put4(aTile, next + s1, pa2);
+                put4(aTile, next + s1 + 4, pa3);
+                put4(bTile, next + s0, pb0);
+                put4(bTile, next + s0 + 4, pb1);
+                put4(bTile, next + s1, pb2);
+                put4(bTile, next + s1 + 4, pb3);
+                ctx.localBarrier();
+            }
+            int row = blockRow + gr;
+            int col = (z + zOffsetC) * cBatchCols + blockCol + gc;
             ctx.fragmentStore(c00, C, row, col, ldc);
             ctx.fragmentStore(c01, C, row, col + F, ldc);
             ctx.fragmentStore(c10, C, row + F, col, ldc);
