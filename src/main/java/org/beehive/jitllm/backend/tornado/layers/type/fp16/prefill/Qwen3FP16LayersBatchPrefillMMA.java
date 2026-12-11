@@ -22,6 +22,7 @@ import java.util.List;
 import java.util.stream.IntStream;
 import org.beehive.jitllm.backend.tornado.TensorCoreSupport;
 import org.beehive.jitllm.backend.tornado.kernels.CuDnnPrefillAttentionKernels;
+import org.beehive.jitllm.backend.tornado.kernels.FragmentGemmKernels;
 import org.beehive.jitllm.backend.tornado.kernels.Qwen3Kernels;
 import org.beehive.jitllm.backend.tornado.kernels.Qwen3PagedKvKernels;
 import org.beehive.jitllm.backend.tornado.kernels.TransformerBatchPrefillKernels;
@@ -30,6 +31,7 @@ import org.beehive.jitllm.backend.tornado.layers.BatchPrefillTransformerLayerTas
 import org.beehive.jitllm.backend.tornado.layers.FP16Projections;
 import org.beehive.jitllm.backend.tornado.layers.GraphNames;
 import org.beehive.jitllm.backend.tornado.layers.PrefillFamily;
+import org.beehive.jitllm.backend.tornado.layers.PrefillFragments;
 import org.beehive.jitllm.backend.tornado.layers.SplitKGemm;
 import org.beehive.jitllm.backend.tornado.layers.TensorCoreBatchAttention;
 import org.beehive.jitllm.backend.tornado.memory.BatchPrefillWorkspace;
@@ -67,6 +69,7 @@ import uk.ac.manchester.tornado.api.WorkerGrid1D;
 import uk.ac.manchester.tornado.api.WorkerGrid2D;
 import uk.ac.manchester.tornado.api.enums.DataTransferMode;
 import uk.ac.manchester.tornado.api.types.HalfFloat;
+import uk.ac.manchester.tornado.api.types.arrays.FloatArray;
 import uk.ac.manchester.tornado.api.types.arrays.HalfFloatArray;
 import uk.ac.manchester.tornado.cublas.CuBlas;
 import uk.ac.manchester.tornado.cudnn.CuDnn;
@@ -1130,13 +1133,29 @@ public class Qwen3FP16LayersBatchPrefillMMA
         }
         String p = graph + "." + taskPrefix(step.layer());
         switch (step.first(MatMul.class).weight().role()) {
-            case ATTENTION_QKV ->
-                    scheduler.addWorkerGrid(p + "qkvProj", mmaGrid(paddedBatch, qDim + 2 * kvDim));
+            case ATTENTION_QKV -> {
+                if (fragmentQkv()) {
+                    scheduler.addWorkerGrid(p + "qkvProj", mmaGrid(paddedBatch, qDim));
+                    scheduler.addWorkerGrid(p + "qkvProjK", mmaGrid(paddedBatch, kvDim));
+                    scheduler.addWorkerGrid(p + "qkvProjV", mmaGrid(paddedBatch, kvDim));
+                } else {
+                    scheduler.addWorkerGrid(
+                            p + "qkvProj", mmaGrid(paddedBatch, qDim + 2 * kvDim));
+                }
+            }
             case ATTENTION_OUTPUT ->
                     scheduler.addWorkerGrid(p + "woProj", mmaGrid(paddedBatch, config.dim()));
-            case FFN_GATE_UP ->
+            case FFN_GATE_UP -> {
+                if (fragmentGateUp()) {
+                    scheduler.addWorkerGrid(
+                            p + "gateUpProj", mmaGrid(paddedBatch, config.hiddenDim()));
+                    scheduler.addWorkerGrid(
+                            p + "gateUpProjUp", mmaGrid(paddedBatch, config.hiddenDim()));
+                } else {
                     scheduler.addWorkerGrid(
                             p + "gateUpProj", mmaGrid(paddedBatch, 2 * config.hiddenDim()));
+                }
+            }
             case FFN_DOWN ->
                     scheduler.addWorkerGrid(p + "w2Proj", mmaGrid(paddedBatch, config.dim()));
             default ->
@@ -1321,6 +1340,50 @@ public class Qwen3FP16LayersBatchPrefillMMA
                     0.0f,
                     state.workspace.qkvResultBatch,
                     qDim + 2 * kvDim);
+        } else if (fragmentQkv()) {
+            // Three fragment GEMMs into the packed [q | k | v] rows.
+            int stride = qDim + 2 * kvDim;
+            HalfFloatArray x = state.workspace.wrapXbFP16Batch;
+            FloatArray out = state.workspace.qkvResultBatch;
+            batchPrefillLayer.task(
+                    tp + "qkvProj",
+                    FragmentGemmKernels::gemm,
+                    context,
+                    x,
+                    weights.wqLayered[layerIndex].asHalfFloatArray(),
+                    out,
+                    paddedBatch,
+                    qDim,
+                    dim,
+                    1,
+                    stride,
+                    0);
+            batchPrefillLayer.task(
+                    tp + "qkvProjK",
+                    FragmentGemmKernels::gemm,
+                    context,
+                    x,
+                    weights.wkLayered[layerIndex].asHalfFloatArray(),
+                    out,
+                    paddedBatch,
+                    kvDim,
+                    dim,
+                    1,
+                    stride,
+                    qDim);
+            batchPrefillLayer.task(
+                    tp + "qkvProjV",
+                    FragmentGemmKernels::gemm,
+                    context,
+                    x,
+                    weights.wvLayered[layerIndex].asHalfFloatArray(),
+                    out,
+                    paddedBatch,
+                    kvDim,
+                    dim,
+                    1,
+                    stride,
+                    qDim + kvDim);
         } else {
             batchPrefillLayer.task(
                     tp + "qkvProj",
@@ -1408,6 +1471,34 @@ public class Qwen3FP16LayersBatchPrefillMMA
                     0.0f,
                     state.workspace.gateUpResultBatch,
                     2 * hidDim);
+        } else if (fragmentGateUp()) {
+            // Two fragment GEMMs into the packed [gate | up] rows.
+            batchPrefillLayer.task(
+                    tp + "gateUpProj",
+                    FragmentGemmKernels::gemm,
+                    context,
+                    state.workspace.normedXFFNFP16,
+                    weights.w1Layered[layerIndex].asHalfFloatArray(),
+                    state.workspace.gateUpResultBatch,
+                    paddedBatch,
+                    hidDim,
+                    dim,
+                    1,
+                    2 * hidDim,
+                    0);
+            batchPrefillLayer.task(
+                    tp + "gateUpProjUp",
+                    FragmentGemmKernels::gemm,
+                    context,
+                    state.workspace.normedXFFNFP16,
+                    weights.w3Layered[layerIndex].asHalfFloatArray(),
+                    state.workspace.gateUpResultBatch,
+                    paddedBatch,
+                    hidDim,
+                    dim,
+                    1,
+                    2 * hidDim,
+                    hidDim);
         } else {
             batchPrefillLayer.task(
                     tp + "gateUpProj",
@@ -1557,6 +1648,24 @@ public class Qwen3FP16LayersBatchPrefillMMA
                                 columns,
                                 tokens,
                                 DataType.F16)));
+    }
+
+    /**
+     * Whether q|k|v run as fragment GEMMs: each output whole 128-column tiles and the depth whole
+     * 32-wide steps, since a tile past the row's end would write into the next projection.
+     */
+    private boolean fragmentQkv() {
+        return PrefillFragments.enabled()
+                && qDim % 128 == 0
+                && kvDim % 128 == 0
+                && config.dim() % 32 == 0;
+    }
+
+    /** Whether gate|up run as fragment GEMMs, on the same tile terms as {@link #fragmentQkv}. */
+    private boolean fragmentGateUp() {
+        return PrefillFragments.enabled()
+                && config.hiddenDim() % 128 == 0
+                && config.dim() % 32 == 0;
     }
 
     // gemmMMA family: 256 threads/block (1D within block), grid over M- and N-blocks.

@@ -38,7 +38,8 @@ import org.beehive.jitllm.runtime.policy.ExecutionPolicy;
  * <p>On by default where they are implemented and installed ({@link #defaultFor}); everywhere else
  * the JIT kernels run. On CUDA the native path replaces batched-prefill projections with cuBLAS
  * GEMMs over contiguous weight copies (and the first chunk's attention with cuDNN where it is
- * usable), which costs device memory beside the weights. On Metal it runs the batched prefill's
+ * usable), which costs device memory beside the weights. On HIP the same projections run on
+ * hipBLAS, for Qwen3; the attention stays on the JIT kernels. On Metal it runs the batched prefill's
  * attention and projections on Apple MLX ({@link MlxPrefill}). {@code --no-native-libraries} keeps
  * the JIT kernels.
  *
@@ -71,6 +72,13 @@ public final class NativeLibrarySupport {
         Combination combination = Fp16KeyValueSupport.resolve(model, policy, true);
         if (unsupported(combination).isPresent() || losesPrepacking(combination, policy)) {
             return policy;
+        }
+        if (BackendId.HIP.equals(combination.backend())) {
+            if (!NativePrefillSupport.cublasAvailable()) {
+                noteInstall("hipBLAS", "falling back to the JIT kernels");
+                return policy;
+            }
+            return ExecutionPolicy.from(policy).nativeLibraries(true).build();
         }
         boolean metal = BackendId.METAL.equals(combination.backend());
         if (metal) {
@@ -140,8 +148,10 @@ public final class NativeLibrarySupport {
         if (BackendId.CPU.equals(c.backend())) {
             return Optional.of("the CPU path has no native-library implementation");
         }
-        if (!BackendId.CUDA.equals(c.backend()) && !BackendId.METAL.equals(c.backend())) {
-            return Optional.of("native libraries are implemented on CUDA and Metal only");
+        if (!BackendId.CUDA.equals(c.backend())
+                && !BackendId.METAL.equals(c.backend())
+                && !BackendId.HIP.equals(c.backend())) {
+            return Optional.of("native libraries are implemented on CUDA, HIP and Metal only");
         }
         boolean implemented =
                 TornadoPlanRegistry.provider(c.architecture())
@@ -193,6 +203,10 @@ public final class NativeLibrarySupport {
                     reason = Optional.of("MLX's mlx.metallib could not be loaded in this process");
                 } else {
                     reason = MlxPrefill.deviceTooOld();
+                }
+            } else if (BackendId.HIP.equals(combination.backend())) {
+                if (!NativePrefillSupport.cublasAvailable()) {
+                    reason = Optional.of("hipBLAS could not be loaded in this process");
                 }
             } else if (!NativePrefillSupport.cublasLtResolvable()) {
                 reason =

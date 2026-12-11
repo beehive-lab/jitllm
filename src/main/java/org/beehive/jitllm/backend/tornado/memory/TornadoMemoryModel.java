@@ -506,8 +506,10 @@ public final class TornadoMemoryModel {
 
     /**
      * Whether a batched prefill keeps every decoded projection resident: what the policy pins, or
-     * where the backend decides, its allowance ({@code FP16Projections.resident}) and — with a
-     * known budget — room for one resident copy per session beside everything else predicted.
+     * where the backend decides, room for one resident copy per session beside everything else
+     * predicted. Only without a known budget does the backend's fixed allowance ({@code
+     * FP16Projections.resident}) decide: a model whose copies pass it, such as a 4B Q8_0 one, would
+     * otherwise decode every weight again on every prefill chunk on a device with room to spare.
      *
      * @param others the bytes predicted for everything but the workspace
      */
@@ -520,11 +522,10 @@ public final class TornadoMemoryModel {
         if (!workspace.hasResidencyChoice()) {
             return false;
         }
-        boolean allowed = FP16Projections.resident(policy, workspace.residentContiguousSize());
-        if (!allowed || policy.decodedProjections() != ExecutionPolicy.DecodedProjections.BACKEND) {
-            return allowed;
+        if (policy.decodedProjections() != ExecutionPolicy.DecodedProjections.BACKEND
+                || configuredBudgetBytes <= 0) {
+            return FP16Projections.resident(policy, workspace.residentContiguousSize());
         }
-        return configuredBudgetBytes <= 0
-                || others + workspace.residentBytes() * sessions <= configuredBudgetBytes;
+        return others + workspace.residentBytes() * sessions <= configuredBudgetBytes;
     }
 }

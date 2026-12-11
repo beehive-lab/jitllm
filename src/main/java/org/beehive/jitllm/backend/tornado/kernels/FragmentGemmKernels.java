@@ -1,0 +1,198 @@
+/*
+ * Copyright (c) 2024-2026, APT Group, Department of Computer Science,
+ * The University of Manchester.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ */
+package org.beehive.jitllm.backend.tornado.kernels;
+
+import uk.ac.manchester.tornado.api.KernelContext;
+import uk.ac.manchester.tornado.api.math.TornadoMath;
+import uk.ac.manchester.tornado.api.types.HalfFloat;
+import uk.ac.manchester.tornado.api.types.arrays.FloatArray;
+import uk.ac.manchester.tornado.api.types.arrays.HalfFloatArray;
+import uk.ac.manchester.tornado.api.types.matrix.MatrixFragmentA;
+import uk.ac.manchester.tornado.api.types.matrix.MatrixFragmentAcc;
+import uk.ac.manchester.tornado.api.types.matrix.MatrixFragmentB;
+import uk.ac.manchester.tornado.api.types.vectors.Half4;
+
+// @formatter:off
+/**
+ * The batched-prefill GEMM on matrix fragments ({@link KernelContext#fragmentMultiplyAccumulate}):
+ * the device's own matrix instructions in their own register layout, where the {@code mma} kernels
+ * of {@link TransformerBatchPrefillKernels} rebuild the PTX {@code m16n8k16} layout around them. On
+ * RDNA 4 that rebuild costs dozens of lane shuffles per instruction.
+ *
+ * <p>A work-group of eight 32-lane fragment groups computes a 128 x 128 tile of the output, each
+ * group a 64 x 32 sub-tile, four by two accumulators, in 32-deep steps over two local-memory
+ * stages. Each step loads the next step's 128 x 32 tiles of A and B from global memory into
+ * registers first, multiplies the current stage, then stores the registers into the other stage:
+ * one barrier per step. HIP has no asynchronous copy into local memory, so a copy issued straight
+ * into the next stage waits out the load before the multiplies start; the registers carry it over
+ * them instead. A {@link KernelContext#schedulingBarrier} after the loads keeps the device compiler
+ * from sinking them back next to their stores. Local rows are 40 halves, so that the fragment loads
+ * of a group do not meet in the same banks.
+ */
+// @formatter:on
+public final class FragmentGemmKernels {
+
+    /** The output tile of a work-group, the depth of a step, and the local row in halves. */
+    private static final int TILE = 128;
+
+    private static final int STEP = 32;
+    private static final int ROW_HALVES = STEP + 8;
+
+    /** Halves of one stage of one operand: a 128-row tile. */
+    private static final int STAGE = TILE * ROW_HALVES;
+
+    /** The fragment edge. */
+    private static final int F = 16;
+
+    /** Lanes of a work-group: eight fragment groups of 32. */
+    public static final int LOCAL = 256;
+
+    private FragmentGemmKernels() {}
+
+    // @formatter:off
+    /**
+     * {@code C[z][row][cOffset + col] = A[row][kz] . B[col][kz]}: A {@code [M][K]} and B {@code
+     * [N][K]} row-major FP16, {@code C} FP32 with rows {@code ldc} apart, over the {@code z}-th of
+     * {@code slices} equal parts of the depth (partial products for {@link
+     * Gemma4BatchPrefillKernels#splitKReduce} when {@code slices > 1}, rows {@code M} apart per
+     * slice). Requires {@code M % 128 == 0}, {@code N % 128 == 0}, {@code (K / slices) % 32 == 0}
+     * and a fragment group of 32 lanes. Worker: {@code WorkerGrid3D((M/128)*256, N/128, slices)},
+     * local (256,1,1).
+     */
+    // @formatter:on
+    public static void gemm(
+            KernelContext ctx,
+            HalfFloatArray A,
+            HalfFloatArray B,
+            FloatArray C,
+            int M,
+            int N,
+            int K,
+            int slices,
+            int ldc,
+            int cOffset) {
+        int blockRow = TILE * ctx.groupIdx;
+        int blockCol = TILE * ctx.groupIdy;
+        if (blockRow < M && blockCol < N) {
+            int tid = ctx.localIdx;
+            HalfFloat[] aTile = ctx.allocateHalfFloatLocalArray(2 * STAGE);
+            HalfFloat[] bTile = ctx.allocateHalfFloatLocalArray(2 * STAGE);
+            // Each lane moves eight halves of each operand per step from rows r and r + 64.
+            int r0 = tid >> 2;
+            int r1 = r0 + 64;
+            int chunk = (tid & 3) << 3;
+            int kSlice = K / slices;
+            int kBase = ctx.groupIdz * kSlice;
+            int gA0 = (blockRow + r0) * K + kBase + chunk;
+            int gA1 = (blockRow + r1) * K + kBase + chunk;
+            int gB0 = (blockCol + r0) * K + kBase + chunk;
+            int gB1 = (blockCol + r1) * K + kBase + chunk;
+            int s0 = r0 * ROW_HALVES + chunk;
+            int s1 = r1 * ROW_HALVES + chunk;
+            // The first step into stage 0.
+            copy8(aTile, s0, A, gA0);
+            copy8(aTile, s1, A, gA1);
+            copy8(bTile, s0, B, gB0);
+            copy8(bTile, s1, B, gB1);
+            ctx.localBarrier();
+
+            int g = ctx.fragmentGroupId();
+            int gr = (g >> 2) * 64;
+            int gc = (g & 3) * 32;
+            MatrixFragmentAcc c00 = ctx.fragmentZero();
+            MatrixFragmentAcc c01 = ctx.fragmentZero();
+            MatrixFragmentAcc c10 = ctx.fragmentZero();
+            MatrixFragmentAcc c11 = ctx.fragmentZero();
+            MatrixFragmentAcc c20 = ctx.fragmentZero();
+            MatrixFragmentAcc c21 = ctx.fragmentZero();
+            MatrixFragmentAcc c30 = ctx.fragmentZero();
+            MatrixFragmentAcc c31 = ctx.fragmentZero();
+            int steps = kSlice / STEP;
+            for (int step = 0; step < steps; step++) {
+                int stage = step & 1;
+                // The next step's operands, in registers while this step multiplies. The last step
+                // loads its own again and stores them into a stage nothing reads afterwards.
+                int kOff = TornadoMath.min(step + 1, steps - 1) * STEP;
+                Half4 pa0 = A.getHalf4(gA0 + kOff);
+                Half4 pa1 = A.getHalf4(gA0 + kOff + 4);
+                Half4 pa2 = A.getHalf4(gA1 + kOff);
+                Half4 pa3 = A.getHalf4(gA1 + kOff + 4);
+                Half4 pb0 = B.getHalf4(gB0 + kOff);
+                Half4 pb1 = B.getHalf4(gB0 + kOff + 4);
+                Half4 pb2 = B.getHalf4(gB1 + kOff);
+                Half4 pb3 = B.getHalf4(gB1 + kOff + 4);
+                ctx.schedulingBarrier();
+                int base = stage * TILE;
+                for (int kk = 0; kk < STEP; kk += F) {
+                    MatrixFragmentA a0 = ctx.fragmentLoadA(aTile, base + gr, kk, ROW_HALVES);
+                    MatrixFragmentA a1 = ctx.fragmentLoadA(aTile, base + gr + F, kk, ROW_HALVES);
+                    MatrixFragmentA a2 =
+                            ctx.fragmentLoadA(aTile, base + gr + 2 * F, kk, ROW_HALVES);
+                    MatrixFragmentA a3 =
+                            ctx.fragmentLoadA(aTile, base + gr + 3 * F, kk, ROW_HALVES);
+                    MatrixFragmentB b0 = ctx.fragmentLoadBKMajor(bTile, base + gc, kk, ROW_HALVES);
+                    MatrixFragmentB b1 =
+                            ctx.fragmentLoadBKMajor(bTile, base + gc + F, kk, ROW_HALVES);
+                    c00 = ctx.fragmentMultiplyAccumulate(a0, b0, c00);
+                    c01 = ctx.fragmentMultiplyAccumulate(a0, b1, c01);
+                    c10 = ctx.fragmentMultiplyAccumulate(a1, b0, c10);
+                    c11 = ctx.fragmentMultiplyAccumulate(a1, b1, c11);
+                    c20 = ctx.fragmentMultiplyAccumulate(a2, b0, c20);
+                    c21 = ctx.fragmentMultiplyAccumulate(a2, b1, c21);
+                    c30 = ctx.fragmentMultiplyAccumulate(a3, b0, c30);
+                    c31 = ctx.fragmentMultiplyAccumulate(a3, b1, c31);
+                }
+                // The other stage was last read in the previous step, before its closing barrier.
+                int next = (1 - stage) * STAGE;
+                put4(aTile, next + s0, pa0);
+                put4(aTile, next + s0 + 4, pa1);
+                put4(aTile, next + s1, pa2);
+                put4(aTile, next + s1 + 4, pa3);
+                put4(bTile, next + s0, pb0);
+                put4(bTile, next + s0 + 4, pb1);
+                put4(bTile, next + s1, pb2);
+                put4(bTile, next + s1 + 4, pb3);
+                ctx.localBarrier();
+            }
+            int row = ctx.groupIdz * M + blockRow + gr;
+            int col = cOffset + blockCol + gc;
+            ctx.fragmentStore(c00, C, row, col, ldc);
+            ctx.fragmentStore(c01, C, row, col + F, ldc);
+            ctx.fragmentStore(c10, C, row + F, col, ldc);
+            ctx.fragmentStore(c11, C, row + F, col + F, ldc);
+            ctx.fragmentStore(c20, C, row + 2 * F, col, ldc);
+            ctx.fragmentStore(c21, C, row + 2 * F, col + F, ldc);
+            ctx.fragmentStore(c30, C, row + 3 * F, col, ldc);
+            ctx.fragmentStore(c31, C, row + 3 * F, col + F, ldc);
+        }
+    }
+
+    /** Eight halves of {@code src} from {@code srcIndex} into {@code tile} from {@code dst}. */
+    private static void copy8(HalfFloat[] tile, int dst, HalfFloatArray src, int srcIndex) {
+        put4(tile, dst, src.getHalf4(srcIndex));
+        put4(tile, dst + 4, src.getHalf4(srcIndex + 4));
+    }
+
+    /** Four halves into {@code tile} from {@code dst}. */
+    private static void put4(HalfFloat[] tile, int dst, Half4 h) {
+        tile[dst] = h.getX();
+        tile[dst + 1] = h.getY();
+        tile[dst + 2] = h.getZ();
+        tile[dst + 3] = h.getW();
+    }
+}

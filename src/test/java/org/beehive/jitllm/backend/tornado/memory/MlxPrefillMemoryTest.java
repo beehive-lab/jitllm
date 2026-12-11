@@ -200,11 +200,12 @@ public class MlxPrefillMemoryTest {
     public void mistral7bQ8MlxExceedsTheBudgetAtItsLowerBoundWhereTheJitKernelsFit() {
         BatchPrefillWorkspace mlx =
                 MlxPrefill.workspace(DataType.Q8_0, MISTRAL_7B, 2048, false, false);
-        // Its FP16 copies (13 GiB) exceed the backend's resident allowance, so the residency
-        // resolves to the affine repack — the form the failing run used.
+        // Its FP16 copies (13 GiB) do not fit beside the weights and cache in 14 GiB, so the
+        // residency resolves to the affine repack — the form the failing run used.
+        long others = predict(Optional.empty()).predictedBudgetBytes();
         assertFalse(
                 TornadoMemoryModel.residentDecodedProjections(
-                        mlxPolicy(), mlx, 0, BUDGET_14_GB, 1));
+                        mlxPolicy(), mlx, others, BUDGET_14_GB, 1));
 
         MemoryPlan withMlx = predict(Optional.of(mlx));
         MemoryPlan jit = predict(Optional.empty());
