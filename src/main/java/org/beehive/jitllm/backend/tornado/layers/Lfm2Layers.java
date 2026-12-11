@@ -811,6 +811,19 @@ public class Lfm2Layers
                     dim,
                     expertHidden,
                     used);
+        } else if (q8Experts(gate.dataType())) {
+            layer.task(
+                    tp + "moe_gate_up",
+                    Lfm2Kernels::expertGateUpSiLUQ8_0Simdgroup,
+                    context,
+                    ws.wrapXb,
+                    ws.wrapHb,
+                    gate.asByteArray(),
+                    up.asByteArray(),
+                    ws.wrapSelectedExperts,
+                    dim,
+                    expertHidden,
+                    used);
         } else {
             expertGateUpGeneric(layer, layerIndex, gate, up);
         }
@@ -838,6 +851,19 @@ public class Lfm2Layers
                     dim,
                     expertHidden,
                     used);
+        } else if (q8Experts(down.dataType()) && used <= Lfm2Kernels.Q8_MAX_SLOTS) {
+            layer.task(
+                    tp + "moe_down",
+                    Lfm2Kernels::expertDownResidualQ8_0WarpPerSlot,
+                    context,
+                    ws.wrapHb,
+                    ws.wrapX,
+                    down.asByteArray(),
+                    ws.wrapSelectedExperts,
+                    ws.wrapSelectedExpertWeights,
+                    dim,
+                    expertHidden,
+                    used);
         } else {
             expertDownGeneric(layer, layerIndex, down);
         }
@@ -848,6 +874,18 @@ public class Lfm2Layers
      * with a 32-lane shuffle, as {@code QuantizedProjections} decides for the dense ones: Q4_K and
      * Q5_K gate/up, Q4_K, Q5_K and Q6_K down.
      */
+    private static boolean q8Experts(DataType type) {
+        return type == DataType.Q8_0 && shuffle32() && Q8_SIMDGROUP_EXPERTS;
+    }
+
+    /**
+     * {@code -Djitllm.lfm2.q8SimdgroupExperts=false}: Q8_0 experts on the one-row-per-work-group
+     * kernels instead of {@link Lfm2Kernels#expertGateUpSiLUQ8_0Simdgroup} and {@link
+     * Lfm2Kernels#expertDownResidualQ8_0WarpPerSlot}.
+     */
+    private static final boolean Q8_SIMDGROUP_EXPERTS =
+            !"false".equalsIgnoreCase(System.getProperty("jitllm.lfm2.q8SimdgroupExperts"));
+
     private static boolean simdgroupExperts(DataType type, boolean gateUp) {
         boolean kernel =
                 type == DataType.Q4_K
@@ -1335,6 +1373,16 @@ public class Lfm2Layers
      * used} experts per token.
      */
     private static WorkerGrid expertWorker(DataType type, boolean gateUp, int rows, int used) {
+        if (q8Experts(type) && gateUp) {
+            int groupRows = Lfm2Kernels.Q8_EXPERT_ROWS * Lfm2Kernels.Q8_EXPERT_SIMDGROUPS;
+            int threads = 32 * Lfm2Kernels.Q8_EXPERT_SIMDGROUPS;
+            return WorkerGridFactory.genericWorker(
+                    ((rows + groupRows - 1) / groupRows) * threads, threads);
+        }
+        if (q8Experts(type) && used <= Lfm2Kernels.Q8_MAX_SLOTS) {
+            int groups = (rows + Lfm2Kernels.Q8_DOWN_ROWS - 1) / Lfm2Kernels.Q8_DOWN_ROWS;
+            return WorkerGridFactory.genericWorker(groups * 32 * used, 32 * used);
+        }
         if (!simdgroupExperts(type, gateUp)) {
             return matVecWorker(rows);
         }
