@@ -76,6 +76,33 @@ TornadoVM's default `recover.bailout=true` a broken kernel silently falls back t
 sequential Java, turning the break into wrong output rather than an error. That is why
 every accelerator gate runs with `-Dtornado.recover.bailout=False`.
 
+### Lazy allocation and preemption in the engine
+
+The engine takes KV blocks as sequences grow, not up front (`KvAllocation.LAZY`, the
+default — vLLM v1's `allocate_slots`). Admission takes the blocks the known tokens need:
+the prompt, plus any tokens being replayed after a preemption. At every step boundary, before
+admitting anyone, the scheduler grows each running lease, oldest admission first, to cover the
+position it writes next (`KvCacheManager.tryGrow`). Growth fills further entries of the
+slot's range in the one block table and republishes its contents, at most once per block a
+sequence crosses. Nothing is reallocated and no device buffer is re-pointed.
+
+When the pool has no free block, the **latest-admitted** running request is preempted in
+**recompute mode** (vLLM's `_preempt_request`). Its lease closes, which drops its references.
+A block it shares with the prefix cache keeps the cache's reference and stays put. The request
+goes back to the **front** of the queue as `QUEUED`, carrying the tokens it had already
+delivered. On readmission it re-feeds prompt and generated tokens through the same decode
+step, and their samples are discarded. The next sample is then taken from exactly the context
+an uninterrupted run would have had, so greedy output is bit-identical and no token is
+streamed twice. A step that preempted admits nothing. Victim choice is one method
+(`Scheduler.selectVictim`), so a priority policy replaces only that. If the only running
+request cannot grow, because the rest of the pool is held by the prefix cache, it fails with
+`GPUL-MEM-003` instead of waiting forever or being truncated. Preemptions are counted in
+`REQUESTS_PREEMPTED`.
+
+`KvAllocation.WHOLE_BUDGET` keeps the earlier behaviour: prompt plus `maxNewTokens` is reserved
+at admission and held to a terminal state, never preempted. There, exhaustion after admission is
+an invariant violation.
+
 ### Which topology gets a shared pool
 
 A manager exists on both paths; only one shares a pool, and the choice follows execution

@@ -8,6 +8,16 @@ Releases up to and including 1.0.0 of 2026-07-28 are GPULlama3.java releases (ar
 `llama-tornado` and `llamaTornado` launchers are now `jitllm` and `jitllm4j`, and `-Dllama.*`
 properties are now `-Djitllm.*`.
 
+## [Unreleased]
+
+### Engine
+
+- Lazy KV block allocation and recompute preemption in `LLMEngine`'s scheduler, after vLLM v1:
+  leases grow as sequences do, and a pool that runs dry preempts the latest-admitted request,
+  which re-feeds its prompt and generated tokens on readmission. Greedy output is unchanged
+  and no token is emitted twice. Counted in the new `REQUESTS_PREEMPTED` metric. The earlier
+  whole-budget reservation stays available as `KvAllocation.WHOLE_BUDGET`.
+
 ## [3.1.1] - 2026-12-10
 
 ### Other Changes
