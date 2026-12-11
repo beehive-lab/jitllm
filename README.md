@@ -199,6 +199,8 @@ startup timings. `./jitllm COMMAND --help` lists every option.
 <p align="center"><img src="docs/inter-output.gif" alt="jitllm chat on an RTX 5090, with nvtop showing GPU use" width="800"></p>
 
 `jitllm serve` exposes `/v1/chat/completions`, `/v1/completions` and `/v1/models`, with streaming.
+Models marked with tools above take OpenAI `tools` and return `tool_calls`, streamed or not; see
+[tool calling over HTTP](docs/architecture/api.md#tool-calling-over-http).
 `--continuous-batching N` (experimental) decodes up to N requests together.
 
 ### Java

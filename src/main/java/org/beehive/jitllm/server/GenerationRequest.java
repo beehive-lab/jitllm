@@ -26,9 +26,9 @@ import org.beehive.jitllm.api.ChatMessage;
  * parses out of its body: the conversation to continue and the sampling knobs.
  *
  * <p>Every implementation also keeps the {@link #raw() raw} JSON object. A field this interface
- * does not model yet ({@code stop}, {@code logprobs}, {@code n}, {@code tools}, {@code
- * response_format}, ...) is still in there, so support for one can be added by reading it in the
- * parser and growing a record, without changing how requests reach the handlers.
+ * does not model yet ({@code stop}, {@code logprobs}, {@code n}, {@code response_format}, ...) is
+ * still in there, so support for one can be added by reading it in the parser and growing a record,
+ * without changing how requests reach the handlers.
  */
 sealed interface GenerationRequest permits ChatCompletionRequest, CompletionRequest {
 

@@ -32,10 +32,10 @@ import java.util.Map;
  * None}). {@link #parse} reads that syntax back, and also double-quoted strings and JSON's {@code
  * true}, {@code false} and {@code null}, into a JSON arguments object.
  */
-final class Lfm2ToolCalls {
+public final class Lfm2ToolCalls {
 
-    static final String START = "<|tool_call_start|>";
-    static final String END = "<|tool_call_end|>";
+    public static final String START = "<|tool_call_start|>";
+    public static final String END = "<|tool_call_end|>";
 
     private final String s;
     private int i;
@@ -112,7 +112,7 @@ final class Lfm2ToolCalls {
      *
      * @throws IllegalArgumentException when a block does not parse
      */
-    static List<ToolCallExtract> parse(String text) {
+    public static List<ToolCallExtract> parse(String text) {
         List<ToolCallExtract> calls = new ArrayList<>();
         int from = 0;
         while (true) {
