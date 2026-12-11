@@ -1059,7 +1059,7 @@ public class Qwen35BatchPrefillLayers
     }
 
     /** The streaming multiprocessors of the device this plan is built for; 0 when unknown. */
-    private static int smCount() {
+    static int smCount() {
         return TornadoDevices.target().computeUnits();
     }
 
@@ -1067,9 +1067,9 @@ public class Qwen35BatchPrefillLayers
 
     /**
      * What one FP32 128 x 128 tile pass of split partial sums costs, in 64-k rounds of a tile.
-     * Without it the 8192-wide projections of a 512-row chunk split eight ways on an A100 and
-     * spend more on their 128 MB of partial sums than the split saves; 1 to 4 all measure the
-     * same there, about 8% faster prefill.
+     * Without it the 8192-wide projections of a 512-row chunk split eight ways on an A100 and spend
+     * more on their 128 MB of partial sums than the split saves; 1 to 4 all measure the same there,
+     * about 8% faster prefill.
      */
     private static final int SPLIT_TILE_PASS = 2;
 
@@ -1098,7 +1098,11 @@ public class Qwen35BatchPrefillLayers
      * this device, where it saves at least a tenth, else 1.
      */
     static int int8GemmSplits(int tiles, int rounds) {
-        int sms = smCount();
+        return int8GemmSplits(tiles, rounds, smCount());
+    }
+
+    /** {@link #int8GemmSplits(int, int)} on a device of {@code sms} multiprocessors. */
+    static int int8GemmSplits(int tiles, int rounds, int sms) {
         if (sms <= 0) {
             return 1;
         }

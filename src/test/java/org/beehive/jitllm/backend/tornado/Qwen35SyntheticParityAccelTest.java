@@ -26,6 +26,7 @@ import org.beehive.jitllm.inference.state.Qwen35State;
 import org.beehive.jitllm.model.qwen35.Qwen35;
 import org.beehive.jitllm.model.qwen35.Qwen35Configuration;
 import org.beehive.jitllm.runtime.metrics.MetricsSink;
+import org.beehive.jitllm.runtime.tensor.DataType;
 import org.beehive.jitllm.tensor.standard.FloatTensor;
 import org.junit.Test;
 
@@ -70,6 +71,25 @@ public class Qwen35SyntheticParityAccelTest {
     // @formatter:on
     @Test
     public void theWholeForwardPassAgreesWithTheHost() throws Exception {
+        assertDeviceAgreesWithHost(DataType.F32);
+    }
+
+    // @formatter:off
+    /**
+     * The same, with Q5_K {@code ssm_alpha} and {@code ssm_beta} projections, as a Q5_K_M file can
+     * store them.
+     *
+     * <p>On CUDA those run a warp per row, eight rows a workgroup, so their grid must be the warp
+     * kernel's. With the generic one-workgroup-per-row grid only four warps exist per group of
+     * eight rows, half the value heads keep stale gates, and the delta-rule state diverges.
+     */
+    // @formatter:on
+    @Test
+    public void q5_KGateProjectionsAgreeWithTheHost() throws Exception {
+        assertDeviceAgreesWithHost(DataType.Q5_K);
+    }
+
+    private static void assertDeviceAgreesWithHost(DataType gateProjections) throws Exception {
         String previous = System.getProperty("use.tornadovm");
         System.setProperty("use.tornadovm", "true");
         // These cases compare the device against the host exactly: their subject is addressing
@@ -80,7 +100,8 @@ public class Qwen35SyntheticParityAccelTest {
         System.setProperty("jitllm.qwen35.packedIntegerDot", "false");
         try (Arena owned = Arena.ofShared()) {
             Qwen35Configuration config = Qwen35SyntheticModel.config();
-            Qwen35SyntheticModel.Weights both = new Qwen35SyntheticModel(owned).weights(config);
+            Qwen35SyntheticModel.Weights both =
+                    new Qwen35SyntheticModel(owned, gateProjections).weights(config);
 
             Qwen35 hostModel = new Qwen35(config, null, both.host(), null);
             Qwen35 deviceModel = new Qwen35(config, null, both.device(), null);

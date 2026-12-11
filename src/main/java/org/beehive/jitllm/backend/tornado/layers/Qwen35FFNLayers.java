@@ -2315,9 +2315,11 @@ public class Qwen35FFNLayers
                             WorkerGridFactory.genericWorker(config.deltaNetValueDim(), 32));
                 }
                 scheduler.addWorkerGrid(
-                        prefix + "ssm_beta_proj", matVecWorker(config.numberOfValueHeads()));
+                        prefix + "ssm_beta_proj",
+                        projWorker(layer, "ssm_beta_proj", config.numberOfValueHeads()));
                 scheduler.addWorkerGrid(
-                        prefix + "ssm_alpha_proj", matVecWorker(config.numberOfValueHeads()));
+                        prefix + "ssm_alpha_proj",
+                        projWorker(layer, "ssm_alpha_proj", config.numberOfValueHeads()));
                 scheduler.addWorkerGrid(prefix + "ssm_decay_beta", valueHeads);
                 scheduler.addWorkerGrid(prefix + "ssm_conv", convDim);
                 scheduler.addWorkerGrid(prefix + "ssm_conv_silu", convDim);
