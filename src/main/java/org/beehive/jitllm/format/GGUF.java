@@ -42,9 +42,11 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import org.beehive.jitllm.auxiliary.Pair;
+import org.beehive.jitllm.runtime.memory.MappedWeightFiles;
 import org.beehive.jitllm.runtime.tensor.MappedFileRegions;
 
 public final class GGUF {
@@ -71,6 +73,7 @@ public final class GGUF {
         // Open file
         try {
             fileChannel = FileChannel.open(modelPath, READ, WRITE);
+            CHANNEL_PATHS.put(fileChannel, modelPath);
             // Ensure we start reading from the beginning of the file
             fileChannel.position(0);
         } catch (Exception e) {
@@ -196,6 +199,7 @@ public final class GGUF {
                 // MapMode.PRIVATE, which Java allows only on such a channel. Nothing is ever
                 // written: a host load maps READ_ONLY, and a PRIVATE mapping is copy-on-write.
                 FileChannel channel = FileChannel.open(path, READ, WRITE);
+                CHANNEL_PATHS.put(channel, path);
                 opened.add(channel);
                 GGUF other = parse(channel);
                 if (other.intKey("split.no", -1) != part
@@ -429,6 +433,11 @@ public final class GGUF {
                             mappingOffset,
                             sizeInBytes,
                             arena);
+
+            Path path = CHANNEL_PATHS.get(channel);
+            if (path != null) {
+                MappedWeightFiles.record(memorySegment.address(), path, mappingOffset);
+            }
             // a part of the values can be mapped again on its own (a tensor split's shards)
             MappedFileRegions.record(memorySegment, fileChannel, mappingOffset);
 
@@ -771,6 +780,9 @@ public final class GGUF {
 
     /** Another part of a split model: its file and where its tensor data starts. */
     public record Shard(Path path, FileChannel channel, long tensorDataOffset) {}
+
+    /** The file each opened model channel reads, for the weights' file ranges. */
+    private static final Map<FileChannel, Path> CHANNEL_PATHS = new ConcurrentHashMap<>();
 
     /** The metadata reader of the file being loaded. */
     private MetadataReader reader;
