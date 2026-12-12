@@ -380,6 +380,22 @@ aside a device default that would have run.
   correct and its acceptance rate is high, but an accepted draft only saves work where several
   positions are verified in one forward pass, and the host path verifies them one at a time.
   Measured cost of enabling it: 0.90 → 0.70 tok/s. Default off.
+- **Speculative decoding pays where the output repeats its input, and costs a little where it
+  does not.** Prompt lookup with three drafts per step (`--num-speculative-tokens 3`), RTX 4090,
+  300 generated tokens, greedy, median decode tok/s of three interleaved runs (plain →
+  speculative): Llama-3.2-1B F16 302 → 521 (1.73x) renaming a variable through a class and
+  304 → 572 (1.88x) quoting a passage, Q8_0 459 → 611 (1.33x) and 465 → 674 (1.45x); a
+  free-form story, where drafts are mostly wrong, 0.97x (F16) and 0.94x (Q8_0). Qwen3-1.7B and
+  Qwen3-4B Q8_0 spend these 300 tokens thinking, which paraphrases rather than copies: 0.96x to
+  1.13x. A verification pass over four rows costs 1.45x (Llama-1B F16) to 1.84-2.06x (Q8_0) a
+  decode step: the per-row projections over prepacked Q8_0 multiply FP16 activations where
+  decode's use quantized ones and integer dot products, and the four-row family still runs the
+  128-row tensor-core attention. Default off.
+- **Speculative greedy output can part from plain greedy output at near-ties.** The verifier
+  is the same model through other kernels; on Q8_0, decode quantizes its activations and the
+  verifier does not. `SpeculativeVerifyAccelTest` decodes 300 tokens both ways: Llama-1B F16
+  is identical on both prompts, and every place the others part, decode's own logits for the
+  two tokens are within 0.08 (0.005 to 0.074 measured); it fails a part wider than 0.25.
 - **Consecutive `qwen35` tool results become separate user turns.** The template puts them in
   one, `ConversationEncoder` encodes one turn per result. No difference for a single result;
   merging needs a batched entry point on the shared encoder, which would change every family.
