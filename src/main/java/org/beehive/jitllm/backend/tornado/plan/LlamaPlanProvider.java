@@ -92,6 +92,12 @@ public final class LlamaPlanProvider implements TornadoPlanProvider {
         return weights == DataType.F16 || NATIVE_QUANTIZED.contains(weights);
     }
 
+    /** F16 and Q8_0: the weights the speculative verifier's projections read. */
+    @Override
+    public boolean speculativeVerification(DataType weights) {
+        return weights == DataType.F16 || weights == DataType.Q8_0;
+    }
+
     /**
      * F16, Q8_0 and Q4_0 as before, and the types a kept file reports when it runs the Q8_0 layers
      * one weight at a time: Q4_1, Q4_K, Q5_K, Q6_K.

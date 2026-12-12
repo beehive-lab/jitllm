@@ -21,15 +21,20 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import org.beehive.jitllm.backend.tornado.TensorCoreSupport;
 import org.beehive.jitllm.backend.tornado.layers.AbstractLogitsTaskGraph;
 import org.beehive.jitllm.backend.tornado.layers.ActivationTaskGraph;
 import org.beehive.jitllm.backend.tornado.layers.BatchPrefillTransformerLayerTaskGraphs;
 import org.beehive.jitllm.backend.tornado.layers.PrefillFamily;
 import org.beehive.jitllm.backend.tornado.layers.TransformerLayerTaskGraphs;
+import org.beehive.jitllm.backend.tornado.layers.VerifyLogitsTaskGraph;
 import org.beehive.jitllm.backend.tornado.plan.components.BatchPrefillDecodeForwardPlanComponents;
 import org.beehive.jitllm.backend.tornado.plan.layout.BatchPrefillDecodeForwardTaskGraphLayout;
 import org.beehive.jitllm.backend.tornado.workspace.TornadoWorkspace;
+import org.beehive.jitllm.inference.speculative.SpeculativeConfig;
+import org.beehive.jitllm.inference.weights.tornado.TornadoWeights;
 import org.beehive.jitllm.model.Model;
+import org.beehive.jitllm.runtime.tensor.DataType;
 import uk.ac.manchester.tornado.api.GridScheduler;
 import uk.ac.manchester.tornado.api.ImmutableTaskGraph;
 
@@ -70,6 +75,18 @@ public class BatchPrefillDecodeForwardPlan extends ForwardPlan {
 
     /** The per-chunk arrays the narrow family reads, by the primary layer graph that holds them. */
     private final Map<Integer, Object[]> narrowRefreshes;
+
+    /** The verify family's rows, or 0 when the plan has none. */
+    private final int verifyRows;
+
+    /** What the verify family's build bound, or why there is none. */
+    private final String verifyDescription;
+
+    /** The per-chunk arrays the verify family reads, by the primary layer graph that holds them. */
+    private final Map<Integer, Object[]> verifyRefreshes;
+
+    /** The verifier's logits graph, or null when the plan has no verify family. */
+    private final VerifyLogitsTaskGraph verifyLogits;
 
     public BatchPrefillDecodeForwardPlan(
             Model model,
@@ -165,6 +182,49 @@ public class BatchPrefillDecodeForwardPlan extends ForwardPlan {
         inference.add(logits.getImmutableTaskGraph());
         logits.updateGridScheduler(scheduler);
 
+        // The speculative verifier, after the decode logits so every index above stays where it
+        // was: the same layers built again over the last token and the drafted ones, and a logits
+        // graph that projects and argmaxes each of those rows.
+        SpeculativeConfig speculative = SpeculativeConfig.fromSystemProperties();
+        List<ImmutableTaskGraph> verifyLayerGraphs = List.of();
+        Map<Integer, Object[]> verifyArrays = Map.of();
+        VerifyLogitsTaskGraph verifier = null;
+        String verifyWhy = verifyRefusal(model, speculative);
+        if (verifyWhy == null) {
+            long start = System.nanoTime();
+            int rows = speculative.verifyRows();
+            PrefillFamily family = primary.verify(rows, batchLayers);
+            BatchPrefillTransformerLayerTaskGraphs verify =
+                    family.build(workspace, () -> components.batchPrefillTransformerLayers(rows));
+            verify.updateGridScheduler(scheduler);
+            verifyLayerGraphs = verify.getLayerImmutableTaskGraphs();
+            inference.addAll(verifyLayerGraphs);
+            List<ImmutableTaskGraph> twins = new ArrayList<>(batchLayerGraphs);
+            twins.addAll(fallbackLayerGraphs);
+            verifyArrays = family.refreshes(twins);
+            verifier =
+                    new VerifyLogitsTaskGraph(
+                            workspace,
+                            (TornadoWeights) model.weights(),
+                            model.configuration(),
+                            family.batchPrefillLayer(N - 1),
+                            rows);
+            inference.add(verifier.getImmutableTaskGraph());
+            verifier.updateGridScheduler(scheduler);
+            verifyWhy =
+                    String.format(
+                            Locale.ROOT,
+                            "%d graphs, %d rows, %d arrays bound from the primary, built in %.2f s",
+                            verifyLayerGraphs.size(),
+                            rows,
+                            family.boundArrays(),
+                            (System.nanoTime() - start) / 1e9);
+        }
+        this.verifyRows = verifier != null ? speculative.verifyRows() : 0;
+        this.verifyDescription = verifyWhy;
+        this.verifyRefreshes = verifyArrays;
+        this.verifyLogits = verifier;
+
         // The prepacking graphs, when the plan uses weight prepacking, come first: built from the
         // weights the layer graphs above registered. The layout puts every inference index after.
         int prepackingGraphs = assembleGraphs(inference, scheduler);
@@ -178,7 +238,36 @@ public class BatchPrefillDecodeForwardPlan extends ForwardPlan {
                         fallbackLayerGraphs.size(),
                         decodeLayerGraphs.size(),
                         prepackingGraphs,
-                        narrowLayerGraphs.size());
+                        narrowLayerGraphs.size(),
+                        verifyLayerGraphs.size(),
+                        verifier != null ? 1 : 0);
+    }
+
+    /**
+     * Why this plan builds no verify family, or null when it does. The verifier's projections
+     * ({@code SkinnyMatMul}) read FP16 and Q8_0 weights on tensor-core devices, and its rollback is
+     * a position rewind, which only holds for a family whose whole sequence state is its key/value
+     * cache: Llama and Qwen3 here.
+     */
+    private static String verifyRefusal(Model model, SpeculativeConfig speculative) {
+        if (!speculative.enabled()) {
+            return "none, speculative decoding is off";
+        }
+        TornadoWeights tornadoWeights = (TornadoWeights) model.weights();
+        for (DataType weights :
+                List.of(tornadoWeights.dataType(), tornadoWeights.wclsByteArray.dataType())) {
+            if (!TornadoPlanRegistry.provider(model)
+                    .map(provider -> provider.speculativeVerification(weights))
+                    .orElse(false)) {
+                return "none, this family does not verify "
+                        + weights
+                        + " weights speculatively (Llama and Qwen3 verify F16 and Q8_0)";
+            }
+        }
+        if (!TensorCoreSupport.isTensorCoreCapableBackend()) {
+            return "none, the device has no tensor cores";
+        }
+        return null;
     }
 
     public BatchPrefillDecodeForwardTaskGraphLayout getTaskGraphLayout() {
@@ -201,6 +290,26 @@ public class BatchPrefillDecodeForwardPlan extends ForwardPlan {
      */
     public Map<Integer, Object[]> narrowRefreshes() {
         return narrowRefreshes;
+    }
+
+    /** The verify family's rows: the last token and the drafted ones; 0 without a verifier. */
+    public int verifyRows() {
+        return verifyRows;
+    }
+
+    /** The per-chunk arrays the verify family reads from the primary's buffers; see narrow's. */
+    public Map<Integer, Object[]> verifyRefreshes() {
+        return verifyRefreshes;
+    }
+
+    /** The verifier's logits graph, or null without a verifier. */
+    public VerifyLogitsTaskGraph verifyLogits() {
+        return verifyLogits;
+    }
+
+    /** What the verify family's build bound, or why there is none. */
+    public String describeVerify() {
+        return verifyDescription;
     }
 
     /**

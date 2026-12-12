@@ -33,6 +33,7 @@ import uk.ac.manchester.tornado.api.ImmutableTaskGraph;
 import uk.ac.manchester.tornado.api.TornadoExecutionPlan;
 import uk.ac.manchester.tornado.api.TornadoExecutionResult;
 import uk.ac.manchester.tornado.api.types.arrays.FloatArray;
+import uk.ac.manchester.tornado.api.types.arrays.IntArray;
 
 // @formatter:off
 /**
@@ -120,6 +121,10 @@ public class TornadoVMMasterPlanBatchPrefillDecode implements BatchPrefillDecode
                         System.Logger.Level.INFO,
                         "prefill narrow family: {0}",
                         batchPrefillDecodeForwardPlan.describeNarrowPrefill());
+                LOGGER.log(
+                        System.Logger.Level.INFO,
+                        "speculative verify family: {0}",
+                        batchPrefillDecodeForwardPlan.describeVerify());
                 var layers = batchPrefillDecodeForwardPlan.getBatchPrefillLayers();
                 if (layers instanceof Qwen35BatchPrefillLayers q) {
                     LOGGER.log(
@@ -413,6 +418,54 @@ public class TornadoVMMasterPlanBatchPrefillDecode implements BatchPrefillDecode
             }
             lastBatchPrefill = metrics.report(layer.execute());
         }
+    }
+
+    @Override
+    public int verifyRows() {
+        return batchPrefillDecodeForwardPlan.verifyRows();
+    }
+
+    /**
+     * The verify family over the staged rows, then the verifier's logits: as {@link
+     * #tornadoVMForwardBatchPrefillNarrow}, with the verify family's graphs, and the rows' argmax
+     * tokens read back.
+     */
+    @Override
+    public int[] tornadoVMForwardVerify() {
+        int rows = verifyRows();
+        if (rows == 0) {
+            throw new UnsupportedOperationException("this plan has no speculative verifier");
+        }
+        batchPrefillDecodeForwardPlan
+                .verifyRefreshes()
+                .forEach(
+                        (g, arrays) ->
+                                executionPlan
+                                        .withGraph(taskGraphLayout.batchLayerIdx(g))
+                                        .transferToDevice(arrays));
+        var batchAct = boundGraph(taskGraphLayout.batchActivationIdx());
+        if (CUDA_GRAPHS) {
+            batchAct.withCUDAGraph();
+        }
+        metrics.report(batchAct.execute());
+        for (int g = 0; g < taskGraphLayout.verifyLayerGraphs(); g++) {
+            var layer = boundGraph(taskGraphLayout.verifyLayerIdx(g));
+            if (CUDA_GRAPHS) {
+                layer.withCUDAGraph();
+            }
+            metrics.report(layer.execute());
+        }
+        var logits = boundGraph(taskGraphLayout.verifyLogitsIdx());
+        if (CUDA_GRAPHS) {
+            logits.withCUDAGraph();
+        }
+        metrics.report(logits.execute());
+        IntArray tokens = batchPrefillDecodeForwardPlan.verifyLogits().tokens();
+        int[] out = new int[rows];
+        for (int r = 0; r < rows; r++) {
+            out[r] = tokens.get(r);
+        }
+        return out;
     }
 
     /**
