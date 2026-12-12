@@ -467,12 +467,20 @@ final class DelegatingSession implements GenerationSession {
      */
     private GenerationTimings timings(int promptTokens, int generatedTokens, int reused) {
         MetricsReport report = org.beehive.jitllm.auxiliary.RunMetrics.report();
+        org.beehive.jitllm.inference.speculative.SpeculativeStats speculative =
+                org.beehive.jitllm.auxiliary.RunMetrics.speculativeStats();
+        if (speculative == null) {
+            speculative = org.beehive.jitllm.inference.speculative.SpeculativeStats.NONE;
+        }
         return new GenerationTimings(
                 Duration.ofNanos(report.valueOr(MetricKey.PREFILL_TIME, 0L)),
                 Duration.ofNanos(report.valueOr(MetricKey.DECODE_TIME, 0L)),
                 promptTokens,
                 generatedTokens,
-                reused);
+                reused,
+                speculative.proposed(),
+                speculative.accepted(),
+                speculative.passes());
     }
 
     /**

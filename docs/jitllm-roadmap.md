@@ -16,7 +16,7 @@
   - [ ] Automatic model conversion utilities
 - [ ] **Advanced inference capabilities**
   - [x] Batch inference support (batched decode, experimental `jitllm serve --continuous-batching`)
-  - [x] Speculative decoding (prompt lookup, single-session GPU, Llama and Qwen3: `--num-speculative-tokens`; continuous batching and draft models to come)
+  - [x] Speculative decoding (prompt lookup, single-session GPU, Llama/Mistral/Qwen2/Qwen3/Phi-3/Granite: `--num-speculative-tokens`, `ModelOptions.speculativeTokens`, Spring AI `speculative-tokens`; continuous batching and draft models to come)
 - [x] **Performance optimizations**
   - [x] Multi-GPU support (`--devices`, `--tensor-split`)
   - [X] Memory-efficient attention mechanisms

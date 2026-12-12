@@ -1131,7 +1131,6 @@ public final class TokenGenerationLoop {
                                         tornadoVMPlan,
                                 generatedTokens)
                         : null;
-        RunMetrics.setSpeculativeStats(speculative);
         while (speculative == null
                 && pos < actualMaxTokens
                 && generatedTokens.size() < generatedTokenBudget) {
@@ -1176,6 +1175,7 @@ public final class TokenGenerationLoop {
                 generatedTokens.size(),
                 endNanos - decodeStartNanos,
                 endNanos - startNanos);
+        RunMetrics.setSpeculativeStats(speculative);
         RunMetrics.setHasPrefillPhase(true);
         return generatedTokens;
     }
@@ -1226,7 +1226,8 @@ public final class TokenGenerationLoop {
             return null;
         }
         var config =
-                org.beehive.jitllm.inference.speculative.SpeculativeConfig.fromSystemProperties();
+                org.beehive.jitllm.inference.speculative.SpeculativeConfig.of(
+                        state.executionPolicy());
         int maxDrafts = Math.min(config.tokens(), rows - 1);
         int[] history = new int[promptTokens.size() + Math.max(0, actualMaxTokens - pos) + 1];
         int length = 0;

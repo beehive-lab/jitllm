@@ -93,6 +93,16 @@ public class BatchPrefillDecodeForwardPlan extends ForwardPlan {
             BatchPrefillDecodeForwardPlanComponents components,
             int batchSize,
             TornadoWorkspace workspace) {
+        this(model, components, batchSize, workspace, SpeculativeConfig.OFF);
+    }
+
+    /** With a verify family for {@code speculative}'s rows, where the model admits one. */
+    public BatchPrefillDecodeForwardPlan(
+            Model model,
+            BatchPrefillDecodeForwardPlanComponents components,
+            int batchSize,
+            TornadoWorkspace workspace,
+            SpeculativeConfig speculative) {
         super(workspace.prepacker);
         int N = model.configuration().numberOfLayers();
 
@@ -185,7 +195,6 @@ public class BatchPrefillDecodeForwardPlan extends ForwardPlan {
         // The speculative verifier, after the decode logits so every index above stays where it
         // was: the same layers built again over the last token and the drafted ones, and a logits
         // graph that projects and argmaxes each of those rows.
-        SpeculativeConfig speculative = SpeculativeConfig.fromSystemProperties();
         List<ImmutableTaskGraph> verifyLayerGraphs = List.of();
         Map<Integer, Object[]> verifyArrays = Map.of();
         VerifyLogitsTaskGraph verifier = null;
@@ -247,7 +256,8 @@ public class BatchPrefillDecodeForwardPlan extends ForwardPlan {
      * Why this plan builds no verify family, or null when it does. The verifier's projections
      * ({@code SkinnyMatMul}) read FP16 and Q8_0 weights on tensor-core devices, and its rollback is
      * a position rewind, which only holds for a family whose whole sequence state is its key/value
-     * cache: Llama and Qwen3 here.
+     * cache: the attention-only families whose provider says so ({@link
+     * org.beehive.jitllm.backend.tornado.plan.TornadoPlanProvider#speculativeVerification}).
      */
     private static String verifyRefusal(Model model, SpeculativeConfig speculative) {
         if (!speculative.enabled()) {
@@ -261,7 +271,8 @@ public class BatchPrefillDecodeForwardPlan extends ForwardPlan {
                     .orElse(false)) {
                 return "none, this family does not verify "
                         + weights
-                        + " weights speculatively (Llama and Qwen3 verify F16 and Q8_0)";
+                        + " weights speculatively ("
+                        + "Llama, Mistral, Qwen2, Qwen3, Phi-3 and Granite verify F16 and Q8_0)";
             }
         }
         if (!TensorCoreSupport.isTensorCoreCapableBackend()) {

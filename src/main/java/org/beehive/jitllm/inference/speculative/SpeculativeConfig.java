@@ -17,6 +17,8 @@
  */
 package org.beehive.jitllm.inference.speculative;
 
+import org.beehive.jitllm.runtime.policy.ExecutionPolicy;
+
 // @formatter:off
 /**
  * Speculative decoding's settings: how many tokens the drafter proposes per step, and the n-gram
@@ -34,19 +36,19 @@ package org.beehive.jitllm.inference.speculative;
 public record SpeculativeConfig(int tokens, int lookupMin, int lookupMax) {
 
     /** Proposed tokens per step; 0 turns speculative decoding off. */
-    public static final String TOKENS_PROPERTY = "jitllm.speculative.tokens";
+    public static final String TOKENS_PROPERTY = ExecutionPolicy.SPECULATIVE_TOKENS_PROPERTY;
 
     /** The shortest n-gram the drafter matches. */
-    public static final String LOOKUP_MIN_PROPERTY = "jitllm.speculative.promptLookupMin";
+    public static final String LOOKUP_MIN_PROPERTY = ExecutionPolicy.PROMPT_LOOKUP_MIN_PROPERTY;
 
     /** The longest n-gram the drafter matches, tried first. */
-    public static final String LOOKUP_MAX_PROPERTY = "jitllm.speculative.promptLookupMax";
+    public static final String LOOKUP_MAX_PROPERTY = ExecutionPolicy.PROMPT_LOOKUP_MAX_PROPERTY;
 
     /**
      * The most tokens a step may propose: with the last token, the verifier's rows, which {@link
      * org.beehive.jitllm.backend.tornado.kernels.TransformerSkinnyKernels#MAX_ROWS} bounds.
      */
-    public static final int MAX_TOKENS = 7;
+    public static final int MAX_TOKENS = ExecutionPolicy.MAX_SPECULATIVE_TOKENS;
 
     /** Speculative decoding off. */
     public static final SpeculativeConfig OFF = new SpeculativeConfig(0, 1, 1);
@@ -67,14 +69,16 @@ public record SpeculativeConfig(int tokens, int lookupMin, int lookupMax) {
 
     /** The settings the system properties give; {@link #OFF} when none is set. */
     public static SpeculativeConfig fromSystemProperties() {
-        int tokens = Integer.getInteger(TOKENS_PROPERTY, 0);
-        if (tokens == 0) {
+        return of(ExecutionPolicy.fromSystemProperties());
+    }
+
+    /** The settings a policy carries; {@link #OFF} when it does not speculate. */
+    public static SpeculativeConfig of(ExecutionPolicy policy) {
+        if (policy.speculativeTokens() == 0) {
             return OFF;
         }
         return new SpeculativeConfig(
-                tokens,
-                Integer.getInteger(LOOKUP_MIN_PROPERTY, 2),
-                Integer.getInteger(LOOKUP_MAX_PROPERTY, 4));
+                policy.speculativeTokens(), policy.promptLookupMin(), policy.promptLookupMax());
     }
 
     /** Whether speculative decoding is on. */

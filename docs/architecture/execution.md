@@ -268,13 +268,21 @@ emitted token is the target's choice, so the output is greedy decoding's.
 - **Rollback is a position.** The rows write their keys and values like a prefill chunk's.
   The next step feeds the target's token at the position after the last accepted one, and
   every rejected row lies at or past it, so it is written again before anything reads it.
-  That only holds where the key/value cache is the whole sequence state: Llama and Qwen3 here.
+  That only holds where the key/value cache is the whole sequence state: the attention-only
+  families, whose providers opt in through `TornadoPlanProvider.speculativeVerification`.
   A family with recurrent state (`qwen35`, `lfm2`, `qwen4exp`) would need a snapshot.
+- **Choosing it.** `--num-speculative-tokens K` on the launcher, the
+  `jitllm.speculative.*` properties, or `ModelOptions.builder().speculativeTokens(K)` in the
+  library (`ExecutionPolicy.speculativeTokens` underneath), which the Spring AI starter exposes
+  as `spring.ai.jitllm.chat.speculative-tokens`. The plan is built for `K + 1` rows when the
+  model loads. `GenerationTimings` reports what it did per request: `draftedTokens()`,
+  `acceptedDraftTokens()` and `targetPasses()`.
 - **Backoff.** A verification whose drafts are all rejected costs more than the decode step it
   replaces. After one, the drafter sits out the next step, then two, four, up to 16 after a
   run of them; an accepted draft resets it.
-- **Where it applies.** GPU, `BATCH_PREFILL_DECODE`, tensor cores, Llama and Qwen3 with F16
-  or Q8_0 weights, and greedy sampling. A temperature, a penalty or a logits processor keeps
+- **Where it applies.** GPU, `BATCH_PREFILL_DECODE`, tensor cores, Llama, Mistral (and
+  Devstral), Qwen2 (and the DeepSeek-R1 Qwen distills), Qwen3, Phi-3 and Granite with F16 or
+  Q8_0 weights, and greedy sampling. A temperature, a penalty or a logits processor keeps
   the plain loop and says so once; a plan for another family logs why it built no verify
   family (`speculative verify family: none, ...`). Continuous batching does not verify
   speculatively yet.

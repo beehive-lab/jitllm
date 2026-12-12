@@ -145,6 +145,8 @@ public final class RunMetrics {
         INSTANCE.evalCount = generatedCount;
         INSTANCE.evalDurationNs = decodeNs;
         INSTANCE.totalDurationNs = totalNs;
+        // A run that speculates records its stats after this; any other run did not speculate.
+        INSTANCE.speculative = null;
     }
 
     /**
@@ -162,6 +164,11 @@ public final class RunMetrics {
     public static void setSpeculativeStats(
             org.beehive.jitllm.inference.speculative.SpeculativeStats stats) {
         INSTANCE.speculative = stats;
+    }
+
+    /** What the last generation's speculative decoding did, or null where it did not speculate. */
+    public static org.beehive.jitllm.inference.speculative.SpeculativeStats speculativeStats() {
+        return INSTANCE.speculative;
     }
 
     // ── Snapshot ──────────────────────────────────────────────────────────────

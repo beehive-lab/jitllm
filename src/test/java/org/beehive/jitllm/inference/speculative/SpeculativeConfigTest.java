@@ -58,6 +58,21 @@ public class SpeculativeConfigTest {
     }
 
     @Test
+    public void aPolicyCarriesIt() {
+        assertSame(
+                SpeculativeConfig.OFF,
+                SpeculativeConfig.of(
+                        org.beehive.jitllm.runtime.policy.ExecutionPolicy.builder().build()));
+        SpeculativeConfig config =
+                SpeculativeConfig.of(
+                        org.beehive.jitllm.runtime.policy.ExecutionPolicy.builder()
+                                .speculativeTokens(5)
+                                .promptLookup(3, 3)
+                                .build());
+        assertEquals(new SpeculativeConfig(5, 3, 3), config);
+    }
+
+    @Test
     public void theVerifierBoundsTheTokens() {
         assertThrows(IllegalArgumentException.class, () -> new SpeculativeConfig(8, 2, 4));
         assertThrows(IllegalArgumentException.class, () -> new SpeculativeConfig(-1, 2, 4));

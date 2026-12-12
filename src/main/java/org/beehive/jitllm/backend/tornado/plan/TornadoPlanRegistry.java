@@ -143,7 +143,10 @@ public final class TornadoPlanRegistry {
                                                     (BatchPrefillDecodeForwardPlanComponents)
                                                             components,
                                                     state.executionPolicy().prefillBatchSize(),
-                                                    state.workspace);
+                                                    state.workspace,
+                                                    org.beehive.jitllm.inference.speculative
+                                                            .SpeculativeConfig.of(
+                                                            state.executionPolicy()));
                                 });
     }
 
