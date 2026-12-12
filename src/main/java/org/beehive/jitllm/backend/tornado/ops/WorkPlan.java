@@ -166,8 +166,9 @@ public final class WorkPlan {
                         (implementation, its) ->
                                 instances.put(
                                         implementation,
-                                        implementation.narrowed(
-                                                primary.instanceOf(implementation.getClass()),
+                                        narrowedOrCreated(
+                                                primary,
+                                                implementation,
                                                 its,
                                                 target,
                                                 context,
@@ -176,14 +177,25 @@ public final class WorkPlan {
     }
 
     /** The instance of the implementation of {@code type} this plan created. */
-    private Instance instanceOf(Class<?> type) {
-        for (var entry : instances.entrySet()) {
-            if (entry.getKey().getClass() == type) {
-                return entry.getValue();
+    /**
+     * {@link Implementation#narrowed} from the primary's instance of the same implementation, or,
+     * where the primary has none, a new instance: an implementation that only accepts narrow steps
+     * ({@link SkinnyMatMul}) is never in the primary.
+     */
+    private static Instance narrowedOrCreated(
+            WorkPlan primary,
+            Implementation implementation,
+            List<Step> steps,
+            Target target,
+            KernelContext context,
+            WeightPrepacking prepacking) {
+        for (var entry : primary.instances.entrySet()) {
+            if (entry.getKey().getClass() == implementation.getClass()) {
+                return implementation.narrowed(
+                        entry.getValue(), steps, target, context, prepacking);
             }
         }
-        throw new IllegalStateException(
-                "the primary plan has no " + type.getSimpleName() + " to narrow");
+        return implementation.create(steps, target, context, prepacking);
     }
 
     /** The device memory {@link #of} would allocate for {@code regions}, without allocating it. */

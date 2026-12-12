@@ -34,10 +34,10 @@ public final class Implementations {
     private Implementations() {}
 
     private static final List<Implementation> TENSOR_CORE_PREFILL =
-            List.of(new CublasMatMul(), new TensorCoreMatMul());
+            List.of(new SkinnyMatMul(), new CublasMatMul(), new TensorCoreMatMul());
 
     private static final List<Implementation> F16_TENSOR_CORE_PREFILL =
-            List.of(new CublasFp16MatMul(), new Fp16TensorCoreMatMul());
+            List.of(new SkinnyMatMul(), new CublasFp16MatMul(), new Fp16TensorCoreMatMul());
 
     private static final List<Implementation> DEQUANTIZING_TENSOR_CORE_PREFILL =
             List.of(new CublasDequantizingMatMul(), new DequantizingTensorCoreMatMul());

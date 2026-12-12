@@ -199,8 +199,19 @@ abstract class TensorCoreSteps implements Instance {
                     graph.getTaskGraphName());
         }
         producers.put(first.output().name(), first);
-        grid(graph, task, mmaGrid(first.batchSize(), step.outputWidth()));
+        WorkerGrid projection = projectionGrid(first, step);
+        if (projection != null) {
+            grid(graph, task, projection);
+        }
         return first;
+    }
+
+    /**
+     * The worker of the projection task {@link #project} emitted for {@code step}, or null where
+     * {@link #project} registers its own (through {@link #addProjectionGrids}).
+     */
+    protected WorkerGrid projectionGrid(MatMul first, Step step) {
+        return mmaGrid(first.batchSize(), step.outputWidth());
     }
 
     /** The weights of the step's projections, in order. */
