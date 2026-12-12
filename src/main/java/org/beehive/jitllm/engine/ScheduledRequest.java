@@ -17,6 +17,7 @@
  */
 package org.beehive.jitllm.engine;
 
+import org.beehive.jitllm.inference.sampler.SamplingParams;
 import org.beehive.jitllm.runtime.kv.KvLease;
 
 /**
@@ -54,6 +55,12 @@ public final class ScheduledRequest {
 
     private int maxNewTokens;
 
+    /**
+     * How the caller asked for tokens to be picked, carried whole so a sampling stage can read it
+     * per slot. Greedy unless the caller said otherwise.
+     */
+    private SamplingParams samplingParams = SamplingParams.GREEDY;
+
     private RequestState state = RequestState.QUEUED;
     private RejectionReason rejectionReason;
     private Throwable failure;
@@ -89,6 +96,15 @@ public final class ScheduledRequest {
 
     void maxNewTokens(int maxNewTokens) {
         this.maxNewTokens = maxNewTokens;
+    }
+
+    /** The request's sampling parameters, as submitted. */
+    public SamplingParams samplingParams() {
+        return samplingParams;
+    }
+
+    void samplingParams(SamplingParams samplingParams) {
+        this.samplingParams = samplingParams;
     }
 
     /** Tokens fed so far, which is also the position the next one occupies. */

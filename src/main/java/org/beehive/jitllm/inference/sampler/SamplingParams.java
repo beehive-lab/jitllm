@@ -17,13 +17,16 @@
  */
 package org.beehive.jitllm.inference.sampler;
 
+import java.util.List;
+
 /**
  * Everything that decides how one next token is picked from the scores.
  *
  * <p>The neutral values switch a processor off: {@code topK <= 0}, {@code minP <= 0}, {@code
- * repeatPenalty == 1}, and {@code presencePenalty == frequencyPenalty == 0}. When every processor
- * is off, {@link #isPlain()} holds and {@link Sampler#select} returns exactly the sampler {@link
- * Sampler#selectSampler} always built, so existing requests keep their arithmetic and their output.
+ * repeatPenalty == 1}, {@code presencePenalty == frequencyPenalty == 0}, and an empty {@link
+ * #logitsProcessors()} list. When every processor is off, {@link #isPlain()} holds and {@link
+ * Sampler#select} returns exactly the sampler {@link Sampler#selectSampler} always built, so
+ * existing requests keep their arithmetic and their output.
  *
  * @param temperature 0 for greedy; otherwise the divisor applied before the softmax
  * @param topP nucleus threshold; outside (0, 1) it is off
@@ -34,6 +37,9 @@ package org.beehive.jitllm.inference.sampler;
  * @param presencePenalty OpenAI-style: subtracted once from every token generated so far
  * @param frequencyPenalty OpenAI-style: subtracted once per occurrence of a generated token
  * @param seed seeds the random generator of the stochastic paths
+ * @param logitsProcessors applied in order to the scores after the penalties, before anything else;
+ *     empty is off. Processors may keep per-generation state, so a {@code SamplingParams} that
+ *     carries any belongs to one request
  */
 public record SamplingParams(
         float temperature,
@@ -43,7 +49,37 @@ public record SamplingParams(
         float repeatPenalty,
         float presencePenalty,
         float frequencyPenalty,
-        long seed) {
+        long seed,
+        List<LogitsProcessor> logitsProcessors) {
+
+    /** Greedy decoding and nothing else: what a request that asks for no sampling gets. */
+    public static final SamplingParams GREEDY = of(0f, 1f, 0L);
+
+    public SamplingParams {
+        logitsProcessors = logitsProcessors == null ? List.of() : List.copyOf(logitsProcessors);
+    }
+
+    /** Every processor but the logits processors, which are left empty. */
+    public SamplingParams(
+            float temperature,
+            float topP,
+            int topK,
+            float minP,
+            float repeatPenalty,
+            float presencePenalty,
+            float frequencyPenalty,
+            long seed) {
+        this(
+                temperature,
+                topP,
+                topK,
+                minP,
+                repeatPenalty,
+                presencePenalty,
+                frequencyPenalty,
+                seed,
+                List.of());
+    }
 
     /** How many of the most recent generated tokens {@link #repeatPenalty} looks at. */
     public static final int REPEAT_WINDOW = 64;
@@ -53,9 +89,28 @@ public record SamplingParams(
         return new SamplingParams(temperature, topP, 0, 0f, 1f, 0f, 0f, seed);
     }
 
+    /** The same parameters with {@code processors} in place of the current logits processors. */
+    public SamplingParams withLogitsProcessors(List<LogitsProcessor> processors) {
+        return new SamplingParams(
+                temperature,
+                topP,
+                topK,
+                minP,
+                repeatPenalty,
+                presencePenalty,
+                frequencyPenalty,
+                seed,
+                processors);
+    }
+
     /** No processor beyond temperature and top-p is active. */
     public boolean isPlain() {
-        return topK <= 0 && minP <= 0f && !hasPenalties();
+        return topK <= 0 && minP <= 0f && !hasPenalties() && logitsProcessors.isEmpty();
+    }
+
+    /** Greedy and plain: the token is the argmax of the raw scores, wherever they live. */
+    public boolean isGreedyArgmax() {
+        return temperature == 0f && isPlain();
     }
 
     /** Some penalty reads the generated history. */

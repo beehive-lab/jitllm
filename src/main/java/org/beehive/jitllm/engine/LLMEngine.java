@@ -22,6 +22,7 @@ import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.function.IntConsumer;
+import org.beehive.jitllm.inference.sampler.SamplingParams;
 import org.beehive.jitllm.model.Model;
 import org.beehive.jitllm.runtime.batch.BatchExecutor;
 import org.beehive.jitllm.runtime.batch.BatchSlots;
@@ -158,6 +159,34 @@ public final class LLMEngine implements AutoCloseable {
      * "full" from "broken" should not have to read an exception type to do it.
      */
     public RequestHandle addRequest(int[] promptTokens, int maxNewTokens, IntConsumer onToken) {
+        return addRequest(promptTokens, maxNewTokens, SamplingParams.GREEDY, onToken);
+    }
+
+    /**
+     * Submits a request with its sampling parameters, which travel with it on its {@link
+     * ScheduledRequest}.
+     *
+     * <p>The batched plan picks every slot's token by device-side argmax and never shows the host
+     * the scores, so only {@link SamplingParams#isGreedyArgmax() greedy argmax} parameters are
+     * accepted. Anything else is refused here rather than run greedily without a word.
+     *
+     * @throws IllegalArgumentException for parameters the batched plan cannot honour
+     */
+    public RequestHandle addRequest(
+            int[] promptTokens,
+            int maxNewTokens,
+            SamplingParams samplingParams,
+            IntConsumer onToken) {
+        if (samplingParams == null) {
+            throw new IllegalArgumentException("samplingParams must not be null");
+        }
+        if (!samplingParams.isGreedyArgmax()) {
+            throw new IllegalArgumentException(
+                    "the engine samples by device-side argmax, so it accepts only greedy sampling"
+                            + " (temperature 0, no top-k, min-p, penalties or logits processors);"
+                            + " got "
+                            + samplingParams);
+        }
         if (promptTokens == null || promptTokens.length == 0) {
             throw new IllegalArgumentException(
                     "a request needs prepared prompt tokens. The engine"
@@ -172,6 +201,7 @@ public final class LLMEngine implements AutoCloseable {
         synchronized (this) {
             if (closed) {
                 request = new ScheduledRequest(-1, declaredBudgetTokens);
+                request.samplingParams(samplingParams);
                 handle = new RequestHandle(request, onToken);
                 scheduler.cancel(request); // no-op; keeps the handle terminal and consistent
                 return handle;
@@ -179,6 +209,7 @@ public final class LLMEngine implements AutoCloseable {
             request = scheduler.submit(declaredBudgetTokens);
             request.promptTokens(promptTokens);
             request.maxNewTokens(maxNewTokens);
+            request.samplingParams(samplingParams);
             handle = new RequestHandle(request, onToken);
             handles.put(request, handle);
             if (metrics.isEnabled()) {

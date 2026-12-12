@@ -25,6 +25,7 @@ import org.beehive.jitllm.api.GenerationResult;
 import org.beehive.jitllm.api.GenerationSession;
 import org.beehive.jitllm.api.LocalModel;
 import org.beehive.jitllm.api.TextGenerationModel;
+import org.beehive.jitllm.inference.sampler.SamplingParams;
 
 /**
  * Reusable, thread-safe inference wrapper over one loaded model.
@@ -68,7 +69,16 @@ public final class InferenceService {
      * covers the completions endpoint.
      */
     public record Request(
-            List<ChatMessage> messages, int maxTokens, float temperature, float topP, long seed) {}
+            List<ChatMessage> messages, int maxTokens, float temperature, float topP, long seed) {
+
+        /**
+         * The request's sampling parameters as one value. Only temperature, top-p and the seed
+         * reach the server today, so every other processor is at its neutral value.
+         */
+        public SamplingParams samplingParams() {
+            return SamplingParams.of(temperature, topP, seed);
+        }
+    }
 
     /**
      * Result of a generation: the text and the token counts (for {@code usage}).

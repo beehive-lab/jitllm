@@ -154,6 +154,7 @@ public final class EngineInferenceService implements AutoCloseable {
                 engine.addRequest(
                         promptTokens,
                         maxNewTokens,
+                        request.samplingParams(),
                         token -> {
                             if (!display.test(token)) {
                                 return;
