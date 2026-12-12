@@ -112,6 +112,7 @@ The prefix is `spring.ai.jitllm.chat`.
 | `spring.ai.jitllm.chat.model-name` | The model name reported in response metadata. | the model file name |
 | `spring.ai.jitllm.chat.on-gpu` | Run on a GPU through TornadoVM. The JVM must be started through TornadoVM with `-Duse.tornadovm=true`; the backend is whichever one the SDK provides. | `false` |
 | `spring.ai.jitllm.chat.context-length` | The context length to allocate, in tokens. `0` uses the model's own. | `0` |
+| `spring.ai.jitllm.chat.speculative-tokens` | Speculative decoding: tokens drafted per step from text the prompt or answer already holds (prompt lookup), checked by the model in one pass; `1` to `7`, `0` for off. GPU only, and only for greedy requests (`temperature` `0`); see below. | `0` |
 | `spring.ai.jitllm.chat.max-tokens` | The maximum number of tokens to generate. | `512` |
 | `spring.ai.jitllm.chat.temperature` | The sampling temperature. | `0.1` |
 | `spring.ai.jitllm.chat.top-p` | The nucleus sampling probability mass. | `0.95` |
@@ -122,6 +123,25 @@ The prefix is `spring.ai.jitllm.chat`.
 because its sampler does not support them. You can override the sampling properties (`max-tokens`,
 `temperature`, `top-p`, `seed`, `stop-sequences`) per request with `JitLlmChatOptions`. The other
 properties are fixed when the model loads.
+
+### Speculative decoding
+
+With `speculative-tokens` set (3 is a good start), a greedy request drafts tokens by finding the
+last few generated tokens earlier in the prompt or the answer, and the model checks the drafts in
+one pass. The answer is the model's own greedy output either way; it arrives faster when it repeats
+its input, such as code edits, quoting or extraction (1.3x to 1.9x on an RTX 4090 with
+Llama-3.2-1B), and about 5% slower when it does not. It needs `on-gpu`, a Llama, Mistral, Qwen2,
+Qwen3, Phi-3 or Granite model with F16 or Q8_0 weights, and `temperature` `0`; a request that
+samples (the default `temperature` is `0.1`) decodes one token per pass. When it runs, the response
+metadata carries `speculative-drafted-tokens`, `speculative-accepted-tokens` and
+`speculative-target-passes`.
+
+```yaml
+spring.ai.jitllm.chat:
+  on-gpu: true
+  speculative-tokens: 3
+  temperature: 0
+```
 
 A downloaded model goes to `<cache-directory>/<owner>/<repository>/<file>`, or to
 `<cache-directory>/<host>/<path>` for an `https` URL. The download is written to a `.part` file

@@ -109,25 +109,17 @@ class JitLlmChatAutoConfigurationTests {
     @Test
     void propertiesBindAndBecomeTheDefaultOptions() {
         Map<String, String> source =
-                Map.of(
-                        "spring.ai.jitllm.chat.model-path",
-                        "/models/qwen3.gguf",
-                        "spring.ai.jitllm.chat.model-name",
-                        "qwen3",
-                        "spring.ai.jitllm.chat.on-gpu",
-                        "true",
-                        "spring.ai.jitllm.chat.context-length",
-                        "4096",
-                        "spring.ai.jitllm.chat.max-tokens",
-                        "256",
-                        "spring.ai.jitllm.chat.temperature",
-                        "0.3",
-                        "spring.ai.jitllm.chat.top-p",
-                        "0.9",
-                        "spring.ai.jitllm.chat.seed",
-                        "42",
-                        "spring.ai.jitllm.chat.stop-sequences[0]",
-                        "END");
+                Map.ofEntries(
+                        Map.entry("spring.ai.jitllm.chat.speculative-tokens", "3"),
+                        Map.entry("spring.ai.jitllm.chat.model-path", "/models/qwen3.gguf"),
+                        Map.entry("spring.ai.jitllm.chat.model-name", "qwen3"),
+                        Map.entry("spring.ai.jitllm.chat.on-gpu", "true"),
+                        Map.entry("spring.ai.jitllm.chat.context-length", "4096"),
+                        Map.entry("spring.ai.jitllm.chat.max-tokens", "256"),
+                        Map.entry("spring.ai.jitllm.chat.temperature", "0.3"),
+                        Map.entry("spring.ai.jitllm.chat.top-p", "0.9"),
+                        Map.entry("spring.ai.jitllm.chat.seed", "42"),
+                        Map.entry("spring.ai.jitllm.chat.stop-sequences[0]", "END"));
 
         JitLlmChatProperties properties =
                 new Binder(new MapConfigurationPropertySource(source))
@@ -137,6 +129,7 @@ class JitLlmChatAutoConfigurationTests {
         assertThat(properties.getModelPath()).isEqualTo(Path.of("/models/qwen3.gguf"));
         assertThat(properties.isOnGpu()).isTrue();
         assertThat(properties.getContextLength()).isEqualTo(4096);
+        assertThat(properties.getSpeculativeTokens()).isEqualTo(3);
         JitLlmChatOptions options = properties.toOptions();
         assertThat(options.getModel()).isEqualTo("qwen3");
         assertThat(options.getMaxTokens()).isEqualTo(256);
@@ -153,6 +146,7 @@ class JitLlmChatAutoConfigurationTests {
         assertThat(properties.isOnGpu()).isFalse();
         assertThat(properties.getThinking()).isEqualTo(ThinkingMode.DEFAULT);
         assertThat(properties.getContextLength()).isZero();
+        assertThat(properties.getSpeculativeTokens()).isZero();
         assertThat(properties.toOptions()).isEqualTo(JitLlmChatOptions.builder().build());
     }
 }

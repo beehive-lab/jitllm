@@ -72,6 +72,12 @@ public class JitLlmChatProperties {
     /** The context length to allocate, in tokens; 0 uses the model's own. */
     private int contextLength = 0;
 
+    /**
+     * Speculative decoding: tokens drafted per greedy step from text the prompt or answer already
+     * holds (prompt lookup), checked by the model in one pass; 1 to 7, or 0 for off. GPU only.
+     */
+    private int speculativeTokens = 0;
+
     /** The maximum number of tokens to generate. */
     private @Nullable Integer maxTokens;
 
@@ -149,6 +155,14 @@ public class JitLlmChatProperties {
 
     public void setContextLength(int contextLength) {
         this.contextLength = contextLength;
+    }
+
+    public int getSpeculativeTokens() {
+        return this.speculativeTokens;
+    }
+
+    public void setSpeculativeTokens(int speculativeTokens) {
+        this.speculativeTokens = speculativeTokens;
     }
 
     public @Nullable Integer getMaxTokens() {

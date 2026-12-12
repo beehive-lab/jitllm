@@ -65,6 +65,7 @@ public class JitLlmChatAutoConfiguration {
                         .modelName(properties.getModelName())
                         .onGpu(properties.isOnGpu())
                         .contextLength(properties.getContextLength())
+                        .speculativeTokens(properties.getSpeculativeTokens())
                         .defaultOptions(properties.toOptions())
                         .toolCallingManager(toolCallingManager)
                         .observationRegistry(
