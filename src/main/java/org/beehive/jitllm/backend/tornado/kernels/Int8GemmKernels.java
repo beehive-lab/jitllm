@@ -89,6 +89,19 @@ public final class Int8GemmKernels {
     /** Words of one 128 x 32 int8 tile. */
     private static final int TILE_WORDS = 1024;
 
+    /**
+     * The int bits of the float 1.5 * 2^23. An int8 MMA accumulating onto it returns, for any sum
+     * {@code d} with {@code |d| < 2^22}, the bits of the float {@code 1.5 * 2^23 + d}, so {@code
+     * Float.intBitsToFloat(result) - MMA_FLOAT_OFFSET} is exactly {@code (float) d}: an integer add
+     * the tensor core does for free and a float subtraction, in place of an int-to-float
+     * conversion, which sm_80 runs at a quarter of the float rate. Every MMA here sums one 32-wide
+     * block of int8 products, at most 32 * 128 * 128 in magnitude.
+     */
+    private static final int MMA_FLOAT_BIAS = 0x4B400000;
+
+    /** {@link #MMA_FLOAT_BIAS} as the float it encodes, 1.5 * 2^23. */
+    private static final float MMA_FLOAT_OFFSET = 12582912.0f;
+
     // @formatter:off
     /**
      * Per-32-block int8 quantization of the FP32 chunk, a lane per element: the 32 lanes of a block
@@ -352,18 +365,22 @@ public final class Int8GemmKernels {
                 int sCol = sBuf + b * I8_BN + warpN * I8_WN + colInWarp;
                 for (int j = 0; j < 8; j++) {
                     byte[] fb = ctx.mmaLoadBInt8(bTile, 32, bOff + j * 256);
-                    int[] d0 = ctx.mmaInt8(a0, fb, ctx.mmaFragmentInt(0), MMAShape.M16N8K32);
-                    int[] d1 = ctx.mmaInt8(a1, fb, ctx.mmaFragmentInt(0), MMAShape.M16N8K32);
+                    int[] d0 =
+                            ctx.mmaInt8(
+                                    a0, fb, ctx.mmaFragmentInt(MMA_FLOAT_BIAS), MMAShape.M16N8K32);
+                    int[] d1 =
+                            ctx.mmaInt8(
+                                    a1, fb, ctx.mmaFragmentInt(MMA_FLOAT_BIAS), MMAShape.M16N8K32);
                     float dW0 = sW[sCol + (j << 3)];
                     float dW1 = sW[sCol + (j << 3) + 1];
-                    acc[j * 8 + 0] += (float) d0[0] * dA0 * dW0;
-                    acc[j * 8 + 1] += (float) d0[1] * dA0 * dW1;
-                    acc[j * 8 + 2] += (float) d0[2] * dA1 * dW0;
-                    acc[j * 8 + 3] += (float) d0[3] * dA1 * dW1;
-                    acc[j * 8 + 4] += (float) d1[0] * dA2 * dW0;
-                    acc[j * 8 + 5] += (float) d1[1] * dA2 * dW1;
-                    acc[j * 8 + 6] += (float) d1[2] * dA3 * dW0;
-                    acc[j * 8 + 7] += (float) d1[3] * dA3 * dW1;
+                    acc[j * 8 + 0] += (Float.intBitsToFloat(d0[0]) - MMA_FLOAT_OFFSET) * dA0 * dW0;
+                    acc[j * 8 + 1] += (Float.intBitsToFloat(d0[1]) - MMA_FLOAT_OFFSET) * dA0 * dW1;
+                    acc[j * 8 + 2] += (Float.intBitsToFloat(d0[2]) - MMA_FLOAT_OFFSET) * dA1 * dW0;
+                    acc[j * 8 + 3] += (Float.intBitsToFloat(d0[3]) - MMA_FLOAT_OFFSET) * dA1 * dW1;
+                    acc[j * 8 + 4] += (Float.intBitsToFloat(d1[0]) - MMA_FLOAT_OFFSET) * dA2 * dW0;
+                    acc[j * 8 + 5] += (Float.intBitsToFloat(d1[1]) - MMA_FLOAT_OFFSET) * dA2 * dW1;
+                    acc[j * 8 + 6] += (Float.intBitsToFloat(d1[2]) - MMA_FLOAT_OFFSET) * dA3 * dW0;
+                    acc[j * 8 + 7] += (Float.intBitsToFloat(d1[3]) - MMA_FLOAT_OFFSET) * dA3 * dW1;
                 }
             }
             if (hasNext) {
@@ -454,18 +471,22 @@ public final class Int8GemmKernels {
                 int sCol = sBuf + b * I8_BN + warpN * I8_WN + colInWarp;
                 for (int j = 0; j < 8; j++) {
                     byte[] fb = ctx.mmaLoadBInt8(bTile, 32, bOff + j * 256);
-                    int[] d0 = ctx.mmaInt8(a0, fb, ctx.mmaFragmentInt(0), MMAShape.M16N8K32);
-                    int[] d1 = ctx.mmaInt8(a1, fb, ctx.mmaFragmentInt(0), MMAShape.M16N8K32);
+                    int[] d0 =
+                            ctx.mmaInt8(
+                                    a0, fb, ctx.mmaFragmentInt(MMA_FLOAT_BIAS), MMAShape.M16N8K32);
+                    int[] d1 =
+                            ctx.mmaInt8(
+                                    a1, fb, ctx.mmaFragmentInt(MMA_FLOAT_BIAS), MMAShape.M16N8K32);
                     float dW0 = sW[sCol + (j << 3)];
                     float dW1 = sW[sCol + (j << 3) + 1];
-                    acc[j * 8 + 0] += (float) d0[0] * dA0 * dW0;
-                    acc[j * 8 + 1] += (float) d0[1] * dA0 * dW1;
-                    acc[j * 8 + 2] += (float) d0[2] * dA1 * dW0;
-                    acc[j * 8 + 3] += (float) d0[3] * dA1 * dW1;
-                    acc[j * 8 + 4] += (float) d1[0] * dA2 * dW0;
-                    acc[j * 8 + 5] += (float) d1[1] * dA2 * dW1;
-                    acc[j * 8 + 6] += (float) d1[2] * dA3 * dW0;
-                    acc[j * 8 + 7] += (float) d1[3] * dA3 * dW1;
+                    acc[j * 8 + 0] += (Float.intBitsToFloat(d0[0]) - MMA_FLOAT_OFFSET) * dA0 * dW0;
+                    acc[j * 8 + 1] += (Float.intBitsToFloat(d0[1]) - MMA_FLOAT_OFFSET) * dA0 * dW1;
+                    acc[j * 8 + 2] += (Float.intBitsToFloat(d0[2]) - MMA_FLOAT_OFFSET) * dA1 * dW0;
+                    acc[j * 8 + 3] += (Float.intBitsToFloat(d0[3]) - MMA_FLOAT_OFFSET) * dA1 * dW1;
+                    acc[j * 8 + 4] += (Float.intBitsToFloat(d1[0]) - MMA_FLOAT_OFFSET) * dA2 * dW0;
+                    acc[j * 8 + 5] += (Float.intBitsToFloat(d1[1]) - MMA_FLOAT_OFFSET) * dA2 * dW1;
+                    acc[j * 8 + 6] += (Float.intBitsToFloat(d1[2]) - MMA_FLOAT_OFFSET) * dA3 * dW0;
+                    acc[j * 8 + 7] += (Float.intBitsToFloat(d1[3]) - MMA_FLOAT_OFFSET) * dA3 * dW1;
                 }
             }
             if (hasNext) {
@@ -561,18 +582,22 @@ public final class Int8GemmKernels {
                 int sCol = sBuf + b * I8_BN + warpN * I8_WN + colInWarp;
                 for (int j = 0; j < 8; j++) {
                     byte[] fb = ctx.mmaLoadBInt8(bTile, 32, bOff + j * 256);
-                    int[] d0 = ctx.mmaInt8(a0, fb, ctx.mmaFragmentInt(0), MMAShape.M16N8K32);
-                    int[] d1 = ctx.mmaInt8(a1, fb, ctx.mmaFragmentInt(0), MMAShape.M16N8K32);
+                    int[] d0 =
+                            ctx.mmaInt8(
+                                    a0, fb, ctx.mmaFragmentInt(MMA_FLOAT_BIAS), MMAShape.M16N8K32);
+                    int[] d1 =
+                            ctx.mmaInt8(
+                                    a1, fb, ctx.mmaFragmentInt(MMA_FLOAT_BIAS), MMAShape.M16N8K32);
                     float dW0 = sW[sCol + (j << 3)];
                     float dW1 = sW[sCol + (j << 3) + 1];
-                    acc[j * 8 + 0] += (float) d0[0] * dA0 * dW0;
-                    acc[j * 8 + 1] += (float) d0[1] * dA0 * dW1;
-                    acc[j * 8 + 2] += (float) d0[2] * dA1 * dW0;
-                    acc[j * 8 + 3] += (float) d0[3] * dA1 * dW1;
-                    acc[j * 8 + 4] += (float) d1[0] * dA2 * dW0;
-                    acc[j * 8 + 5] += (float) d1[1] * dA2 * dW1;
-                    acc[j * 8 + 6] += (float) d1[2] * dA3 * dW0;
-                    acc[j * 8 + 7] += (float) d1[3] * dA3 * dW1;
+                    acc[j * 8 + 0] += (Float.intBitsToFloat(d0[0]) - MMA_FLOAT_OFFSET) * dA0 * dW0;
+                    acc[j * 8 + 1] += (Float.intBitsToFloat(d0[1]) - MMA_FLOAT_OFFSET) * dA0 * dW1;
+                    acc[j * 8 + 2] += (Float.intBitsToFloat(d0[2]) - MMA_FLOAT_OFFSET) * dA1 * dW0;
+                    acc[j * 8 + 3] += (Float.intBitsToFloat(d0[3]) - MMA_FLOAT_OFFSET) * dA1 * dW1;
+                    acc[j * 8 + 4] += (Float.intBitsToFloat(d1[0]) - MMA_FLOAT_OFFSET) * dA2 * dW0;
+                    acc[j * 8 + 5] += (Float.intBitsToFloat(d1[1]) - MMA_FLOAT_OFFSET) * dA2 * dW1;
+                    acc[j * 8 + 6] += (Float.intBitsToFloat(d1[2]) - MMA_FLOAT_OFFSET) * dA3 * dW0;
+                    acc[j * 8 + 7] += (Float.intBitsToFloat(d1[3]) - MMA_FLOAT_OFFSET) * dA3 * dW1;
                 }
             }
             if (hasNext) {
@@ -803,30 +828,66 @@ public final class Int8GemmKernels {
                     for (int jj = 0; jj < 4; jj += 2) {
                         byte[] fb0 = ctx.mmaLoadBInt8(bTile, 32, bOff + jj * 256);
                         byte[] fb1 = ctx.mmaLoadBInt8(bTile, 32, bOff + jj * 256 + 256);
-                        int[] d0 = ctx.mmaInt8(a0, fb0, ctx.mmaFragmentInt(0), MMAShape.M16N8K32);
-                        int[] d1 = ctx.mmaInt8(a1, fb0, ctx.mmaFragmentInt(0), MMAShape.M16N8K32);
-                        int[] e0 = ctx.mmaInt8(a0, fb1, ctx.mmaFragmentInt(0), MMAShape.M16N8K32);
-                        int[] e1 = ctx.mmaInt8(a1, fb1, ctx.mmaFragmentInt(0), MMAShape.M16N8K32);
+                        int[] d0 =
+                                ctx.mmaInt8(
+                                        a0,
+                                        fb0,
+                                        ctx.mmaFragmentInt(MMA_FLOAT_BIAS),
+                                        MMAShape.M16N8K32);
+                        int[] d1 =
+                                ctx.mmaInt8(
+                                        a1,
+                                        fb0,
+                                        ctx.mmaFragmentInt(MMA_FLOAT_BIAS),
+                                        MMAShape.M16N8K32);
+                        int[] e0 =
+                                ctx.mmaInt8(
+                                        a0,
+                                        fb1,
+                                        ctx.mmaFragmentInt(MMA_FLOAT_BIAS),
+                                        MMAShape.M16N8K32);
+                        int[] e1 =
+                                ctx.mmaInt8(
+                                        a1,
+                                        fb1,
+                                        ctx.mmaFragmentInt(MMA_FLOAT_BIAS),
+                                        MMAShape.M16N8K32);
                         float dW0 = sW[sCol + (jj << 3)];
                         float dW1 = sW[sCol + (jj << 3) + 1];
                         float eW0 = sW[sCol + (jj << 3) + 8];
                         float eW1 = sW[sCol + (jj << 3) + 9];
-                        acc[jj * 8 + 0] += (float) d0[0] * dA0 * dW0;
-                        acc[jj * 8 + 1] += (float) d0[1] * dA0 * dW1;
-                        acc[jj * 8 + 2] += (float) d0[2] * dA1 * dW0;
-                        acc[jj * 8 + 3] += (float) d0[3] * dA1 * dW1;
-                        acc[jj * 8 + 4] += (float) d1[0] * dA2 * dW0;
-                        acc[jj * 8 + 5] += (float) d1[1] * dA2 * dW1;
-                        acc[jj * 8 + 6] += (float) d1[2] * dA3 * dW0;
-                        acc[jj * 8 + 7] += (float) d1[3] * dA3 * dW1;
-                        acc[jj * 8 + 8] += (float) e0[0] * dA0 * eW0;
-                        acc[jj * 8 + 9] += (float) e0[1] * dA0 * eW1;
-                        acc[jj * 8 + 10] += (float) e0[2] * dA1 * eW0;
-                        acc[jj * 8 + 11] += (float) e0[3] * dA1 * eW1;
-                        acc[jj * 8 + 12] += (float) e1[0] * dA2 * eW0;
-                        acc[jj * 8 + 13] += (float) e1[1] * dA2 * eW1;
-                        acc[jj * 8 + 14] += (float) e1[2] * dA3 * eW0;
-                        acc[jj * 8 + 15] += (float) e1[3] * dA3 * eW1;
+                        acc[jj * 8 + 0] +=
+                                (Float.intBitsToFloat(d0[0]) - MMA_FLOAT_OFFSET) * dA0 * dW0;
+                        acc[jj * 8 + 1] +=
+                                (Float.intBitsToFloat(d0[1]) - MMA_FLOAT_OFFSET) * dA0 * dW1;
+                        acc[jj * 8 + 2] +=
+                                (Float.intBitsToFloat(d0[2]) - MMA_FLOAT_OFFSET) * dA1 * dW0;
+                        acc[jj * 8 + 3] +=
+                                (Float.intBitsToFloat(d0[3]) - MMA_FLOAT_OFFSET) * dA1 * dW1;
+                        acc[jj * 8 + 4] +=
+                                (Float.intBitsToFloat(d1[0]) - MMA_FLOAT_OFFSET) * dA2 * dW0;
+                        acc[jj * 8 + 5] +=
+                                (Float.intBitsToFloat(d1[1]) - MMA_FLOAT_OFFSET) * dA2 * dW1;
+                        acc[jj * 8 + 6] +=
+                                (Float.intBitsToFloat(d1[2]) - MMA_FLOAT_OFFSET) * dA3 * dW0;
+                        acc[jj * 8 + 7] +=
+                                (Float.intBitsToFloat(d1[3]) - MMA_FLOAT_OFFSET) * dA3 * dW1;
+                        acc[jj * 8 + 8] +=
+                                (Float.intBitsToFloat(e0[0]) - MMA_FLOAT_OFFSET) * dA0 * eW0;
+                        acc[jj * 8 + 9] +=
+                                (Float.intBitsToFloat(e0[1]) - MMA_FLOAT_OFFSET) * dA0 * eW1;
+                        acc[jj * 8 + 10] +=
+                                (Float.intBitsToFloat(e0[2]) - MMA_FLOAT_OFFSET) * dA1 * eW0;
+                        acc[jj * 8 + 11] +=
+                                (Float.intBitsToFloat(e0[3]) - MMA_FLOAT_OFFSET) * dA1 * eW1;
+                        acc[jj * 8 + 12] +=
+                                (Float.intBitsToFloat(e1[0]) - MMA_FLOAT_OFFSET) * dA2 * eW0;
+                        acc[jj * 8 + 13] +=
+                                (Float.intBitsToFloat(e1[1]) - MMA_FLOAT_OFFSET) * dA2 * eW1;
+                        acc[jj * 8 + 14] +=
+                                (Float.intBitsToFloat(e1[2]) - MMA_FLOAT_OFFSET) * dA3 * eW0;
+                        acc[jj * 8 + 15] +=
+                                (Float.intBitsToFloat(e1[3]) - MMA_FLOAT_OFFSET) * dA3 * eW1;
                     }
                 }
                 if (hasNext) {
@@ -1107,30 +1168,66 @@ public final class Int8GemmKernels {
                     for (int jj = 0; jj < 4; jj += 2) {
                         byte[] fb0 = ctx.mmaLoadBInt8(bTile, 32, bOff + jj * 256);
                         byte[] fb1 = ctx.mmaLoadBInt8(bTile, 32, bOff + jj * 256 + 256);
-                        int[] d0 = ctx.mmaInt8(a0, fb0, ctx.mmaFragmentInt(0), MMAShape.M16N8K32);
-                        int[] d1 = ctx.mmaInt8(a1, fb0, ctx.mmaFragmentInt(0), MMAShape.M16N8K32);
-                        int[] e0 = ctx.mmaInt8(a0, fb1, ctx.mmaFragmentInt(0), MMAShape.M16N8K32);
-                        int[] e1 = ctx.mmaInt8(a1, fb1, ctx.mmaFragmentInt(0), MMAShape.M16N8K32);
+                        int[] d0 =
+                                ctx.mmaInt8(
+                                        a0,
+                                        fb0,
+                                        ctx.mmaFragmentInt(MMA_FLOAT_BIAS),
+                                        MMAShape.M16N8K32);
+                        int[] d1 =
+                                ctx.mmaInt8(
+                                        a1,
+                                        fb0,
+                                        ctx.mmaFragmentInt(MMA_FLOAT_BIAS),
+                                        MMAShape.M16N8K32);
+                        int[] e0 =
+                                ctx.mmaInt8(
+                                        a0,
+                                        fb1,
+                                        ctx.mmaFragmentInt(MMA_FLOAT_BIAS),
+                                        MMAShape.M16N8K32);
+                        int[] e1 =
+                                ctx.mmaInt8(
+                                        a1,
+                                        fb1,
+                                        ctx.mmaFragmentInt(MMA_FLOAT_BIAS),
+                                        MMAShape.M16N8K32);
                         float dW0 = sW[sCol + (jj << 3)];
                         float dW1 = sW[sCol + (jj << 3) + 1];
                         float eW0 = sW[sCol + (jj << 3) + 8];
                         float eW1 = sW[sCol + (jj << 3) + 9];
-                        acc[jj * 8 + 0] += (float) d0[0] * dA0 * dW0;
-                        acc[jj * 8 + 1] += (float) d0[1] * dA0 * dW1;
-                        acc[jj * 8 + 2] += (float) d0[2] * dA1 * dW0;
-                        acc[jj * 8 + 3] += (float) d0[3] * dA1 * dW1;
-                        acc[jj * 8 + 4] += (float) d1[0] * dA2 * dW0;
-                        acc[jj * 8 + 5] += (float) d1[1] * dA2 * dW1;
-                        acc[jj * 8 + 6] += (float) d1[2] * dA3 * dW0;
-                        acc[jj * 8 + 7] += (float) d1[3] * dA3 * dW1;
-                        acc[jj * 8 + 8] += (float) e0[0] * dA0 * eW0;
-                        acc[jj * 8 + 9] += (float) e0[1] * dA0 * eW1;
-                        acc[jj * 8 + 10] += (float) e0[2] * dA1 * eW0;
-                        acc[jj * 8 + 11] += (float) e0[3] * dA1 * eW1;
-                        acc[jj * 8 + 12] += (float) e1[0] * dA2 * eW0;
-                        acc[jj * 8 + 13] += (float) e1[1] * dA2 * eW1;
-                        acc[jj * 8 + 14] += (float) e1[2] * dA3 * eW0;
-                        acc[jj * 8 + 15] += (float) e1[3] * dA3 * eW1;
+                        acc[jj * 8 + 0] +=
+                                (Float.intBitsToFloat(d0[0]) - MMA_FLOAT_OFFSET) * dA0 * dW0;
+                        acc[jj * 8 + 1] +=
+                                (Float.intBitsToFloat(d0[1]) - MMA_FLOAT_OFFSET) * dA0 * dW1;
+                        acc[jj * 8 + 2] +=
+                                (Float.intBitsToFloat(d0[2]) - MMA_FLOAT_OFFSET) * dA1 * dW0;
+                        acc[jj * 8 + 3] +=
+                                (Float.intBitsToFloat(d0[3]) - MMA_FLOAT_OFFSET) * dA1 * dW1;
+                        acc[jj * 8 + 4] +=
+                                (Float.intBitsToFloat(d1[0]) - MMA_FLOAT_OFFSET) * dA2 * dW0;
+                        acc[jj * 8 + 5] +=
+                                (Float.intBitsToFloat(d1[1]) - MMA_FLOAT_OFFSET) * dA2 * dW1;
+                        acc[jj * 8 + 6] +=
+                                (Float.intBitsToFloat(d1[2]) - MMA_FLOAT_OFFSET) * dA3 * dW0;
+                        acc[jj * 8 + 7] +=
+                                (Float.intBitsToFloat(d1[3]) - MMA_FLOAT_OFFSET) * dA3 * dW1;
+                        acc[jj * 8 + 8] +=
+                                (Float.intBitsToFloat(e0[0]) - MMA_FLOAT_OFFSET) * dA0 * eW0;
+                        acc[jj * 8 + 9] +=
+                                (Float.intBitsToFloat(e0[1]) - MMA_FLOAT_OFFSET) * dA0 * eW1;
+                        acc[jj * 8 + 10] +=
+                                (Float.intBitsToFloat(e0[2]) - MMA_FLOAT_OFFSET) * dA1 * eW0;
+                        acc[jj * 8 + 11] +=
+                                (Float.intBitsToFloat(e0[3]) - MMA_FLOAT_OFFSET) * dA1 * eW1;
+                        acc[jj * 8 + 12] +=
+                                (Float.intBitsToFloat(e1[0]) - MMA_FLOAT_OFFSET) * dA2 * eW0;
+                        acc[jj * 8 + 13] +=
+                                (Float.intBitsToFloat(e1[1]) - MMA_FLOAT_OFFSET) * dA2 * eW1;
+                        acc[jj * 8 + 14] +=
+                                (Float.intBitsToFloat(e1[2]) - MMA_FLOAT_OFFSET) * dA3 * eW0;
+                        acc[jj * 8 + 15] +=
+                                (Float.intBitsToFloat(e1[3]) - MMA_FLOAT_OFFSET) * dA3 * eW1;
                     }
                 }
                 cur = 1 - cur;
@@ -1393,30 +1490,66 @@ public final class Int8GemmKernels {
                     for (int jj = 0; jj < 4; jj += 2) {
                         byte[] fb0 = ctx.mmaLoadBInt8(bTile, 32, bOff + jj * 256);
                         byte[] fb1 = ctx.mmaLoadBInt8(bTile, 32, bOff + jj * 256 + 256);
-                        int[] d0 = ctx.mmaInt8(a0, fb0, ctx.mmaFragmentInt(0), MMAShape.M16N8K32);
-                        int[] d1 = ctx.mmaInt8(a1, fb0, ctx.mmaFragmentInt(0), MMAShape.M16N8K32);
-                        int[] e0 = ctx.mmaInt8(a0, fb1, ctx.mmaFragmentInt(0), MMAShape.M16N8K32);
-                        int[] e1 = ctx.mmaInt8(a1, fb1, ctx.mmaFragmentInt(0), MMAShape.M16N8K32);
+                        int[] d0 =
+                                ctx.mmaInt8(
+                                        a0,
+                                        fb0,
+                                        ctx.mmaFragmentInt(MMA_FLOAT_BIAS),
+                                        MMAShape.M16N8K32);
+                        int[] d1 =
+                                ctx.mmaInt8(
+                                        a1,
+                                        fb0,
+                                        ctx.mmaFragmentInt(MMA_FLOAT_BIAS),
+                                        MMAShape.M16N8K32);
+                        int[] e0 =
+                                ctx.mmaInt8(
+                                        a0,
+                                        fb1,
+                                        ctx.mmaFragmentInt(MMA_FLOAT_BIAS),
+                                        MMAShape.M16N8K32);
+                        int[] e1 =
+                                ctx.mmaInt8(
+                                        a1,
+                                        fb1,
+                                        ctx.mmaFragmentInt(MMA_FLOAT_BIAS),
+                                        MMAShape.M16N8K32);
                         float dW0 = sW[sCol + (jj << 3)];
                         float dW1 = sW[sCol + (jj << 3) + 1];
                         float eW0 = sW[sCol + (jj << 3) + 8];
                         float eW1 = sW[sCol + (jj << 3) + 9];
-                        acc[jj * 8 + 0] += (float) d0[0] * dA0 * dW0;
-                        acc[jj * 8 + 1] += (float) d0[1] * dA0 * dW1;
-                        acc[jj * 8 + 2] += (float) d0[2] * dA1 * dW0;
-                        acc[jj * 8 + 3] += (float) d0[3] * dA1 * dW1;
-                        acc[jj * 8 + 4] += (float) d1[0] * dA2 * dW0;
-                        acc[jj * 8 + 5] += (float) d1[1] * dA2 * dW1;
-                        acc[jj * 8 + 6] += (float) d1[2] * dA3 * dW0;
-                        acc[jj * 8 + 7] += (float) d1[3] * dA3 * dW1;
-                        acc[jj * 8 + 8] += (float) e0[0] * dA0 * eW0;
-                        acc[jj * 8 + 9] += (float) e0[1] * dA0 * eW1;
-                        acc[jj * 8 + 10] += (float) e0[2] * dA1 * eW0;
-                        acc[jj * 8 + 11] += (float) e0[3] * dA1 * eW1;
-                        acc[jj * 8 + 12] += (float) e1[0] * dA2 * eW0;
-                        acc[jj * 8 + 13] += (float) e1[1] * dA2 * eW1;
-                        acc[jj * 8 + 14] += (float) e1[2] * dA3 * eW0;
-                        acc[jj * 8 + 15] += (float) e1[3] * dA3 * eW1;
+                        acc[jj * 8 + 0] +=
+                                (Float.intBitsToFloat(d0[0]) - MMA_FLOAT_OFFSET) * dA0 * dW0;
+                        acc[jj * 8 + 1] +=
+                                (Float.intBitsToFloat(d0[1]) - MMA_FLOAT_OFFSET) * dA0 * dW1;
+                        acc[jj * 8 + 2] +=
+                                (Float.intBitsToFloat(d0[2]) - MMA_FLOAT_OFFSET) * dA1 * dW0;
+                        acc[jj * 8 + 3] +=
+                                (Float.intBitsToFloat(d0[3]) - MMA_FLOAT_OFFSET) * dA1 * dW1;
+                        acc[jj * 8 + 4] +=
+                                (Float.intBitsToFloat(d1[0]) - MMA_FLOAT_OFFSET) * dA2 * dW0;
+                        acc[jj * 8 + 5] +=
+                                (Float.intBitsToFloat(d1[1]) - MMA_FLOAT_OFFSET) * dA2 * dW1;
+                        acc[jj * 8 + 6] +=
+                                (Float.intBitsToFloat(d1[2]) - MMA_FLOAT_OFFSET) * dA3 * dW0;
+                        acc[jj * 8 + 7] +=
+                                (Float.intBitsToFloat(d1[3]) - MMA_FLOAT_OFFSET) * dA3 * dW1;
+                        acc[jj * 8 + 8] +=
+                                (Float.intBitsToFloat(e0[0]) - MMA_FLOAT_OFFSET) * dA0 * eW0;
+                        acc[jj * 8 + 9] +=
+                                (Float.intBitsToFloat(e0[1]) - MMA_FLOAT_OFFSET) * dA0 * eW1;
+                        acc[jj * 8 + 10] +=
+                                (Float.intBitsToFloat(e0[2]) - MMA_FLOAT_OFFSET) * dA1 * eW0;
+                        acc[jj * 8 + 11] +=
+                                (Float.intBitsToFloat(e0[3]) - MMA_FLOAT_OFFSET) * dA1 * eW1;
+                        acc[jj * 8 + 12] +=
+                                (Float.intBitsToFloat(e1[0]) - MMA_FLOAT_OFFSET) * dA2 * eW0;
+                        acc[jj * 8 + 13] +=
+                                (Float.intBitsToFloat(e1[1]) - MMA_FLOAT_OFFSET) * dA2 * eW1;
+                        acc[jj * 8 + 14] +=
+                                (Float.intBitsToFloat(e1[2]) - MMA_FLOAT_OFFSET) * dA3 * eW0;
+                        acc[jj * 8 + 15] +=
+                                (Float.intBitsToFloat(e1[3]) - MMA_FLOAT_OFFSET) * dA3 * eW1;
                     }
                 }
                 if (hasNext) {
@@ -1723,30 +1856,66 @@ public final class Int8GemmKernels {
                     for (int jj = 0; jj < 4; jj += 2) {
                         byte[] fb0 = ctx.mmaLoadBInt8(bTile, 32, bOff + jj * 256);
                         byte[] fb1 = ctx.mmaLoadBInt8(bTile, 32, bOff + jj * 256 + 256);
-                        int[] d0 = ctx.mmaInt8(a0, fb0, ctx.mmaFragmentInt(0), MMAShape.M16N8K32);
-                        int[] d1 = ctx.mmaInt8(a1, fb0, ctx.mmaFragmentInt(0), MMAShape.M16N8K32);
-                        int[] e0 = ctx.mmaInt8(a0, fb1, ctx.mmaFragmentInt(0), MMAShape.M16N8K32);
-                        int[] e1 = ctx.mmaInt8(a1, fb1, ctx.mmaFragmentInt(0), MMAShape.M16N8K32);
+                        int[] d0 =
+                                ctx.mmaInt8(
+                                        a0,
+                                        fb0,
+                                        ctx.mmaFragmentInt(MMA_FLOAT_BIAS),
+                                        MMAShape.M16N8K32);
+                        int[] d1 =
+                                ctx.mmaInt8(
+                                        a1,
+                                        fb0,
+                                        ctx.mmaFragmentInt(MMA_FLOAT_BIAS),
+                                        MMAShape.M16N8K32);
+                        int[] e0 =
+                                ctx.mmaInt8(
+                                        a0,
+                                        fb1,
+                                        ctx.mmaFragmentInt(MMA_FLOAT_BIAS),
+                                        MMAShape.M16N8K32);
+                        int[] e1 =
+                                ctx.mmaInt8(
+                                        a1,
+                                        fb1,
+                                        ctx.mmaFragmentInt(MMA_FLOAT_BIAS),
+                                        MMAShape.M16N8K32);
                         float dW0 = sW[sCol + (jj << 3)];
                         float dW1 = sW[sCol + (jj << 3) + 1];
                         float eW0 = sW[sCol + (jj << 3) + 8];
                         float eW1 = sW[sCol + (jj << 3) + 9];
-                        acc[jj * 8 + 0] += (float) d0[0] * dA0 * dW0;
-                        acc[jj * 8 + 1] += (float) d0[1] * dA0 * dW1;
-                        acc[jj * 8 + 2] += (float) d0[2] * dA1 * dW0;
-                        acc[jj * 8 + 3] += (float) d0[3] * dA1 * dW1;
-                        acc[jj * 8 + 4] += (float) d1[0] * dA2 * dW0;
-                        acc[jj * 8 + 5] += (float) d1[1] * dA2 * dW1;
-                        acc[jj * 8 + 6] += (float) d1[2] * dA3 * dW0;
-                        acc[jj * 8 + 7] += (float) d1[3] * dA3 * dW1;
-                        acc[jj * 8 + 8] += (float) e0[0] * dA0 * eW0;
-                        acc[jj * 8 + 9] += (float) e0[1] * dA0 * eW1;
-                        acc[jj * 8 + 10] += (float) e0[2] * dA1 * eW0;
-                        acc[jj * 8 + 11] += (float) e0[3] * dA1 * eW1;
-                        acc[jj * 8 + 12] += (float) e1[0] * dA2 * eW0;
-                        acc[jj * 8 + 13] += (float) e1[1] * dA2 * eW1;
-                        acc[jj * 8 + 14] += (float) e1[2] * dA3 * eW0;
-                        acc[jj * 8 + 15] += (float) e1[3] * dA3 * eW1;
+                        acc[jj * 8 + 0] +=
+                                (Float.intBitsToFloat(d0[0]) - MMA_FLOAT_OFFSET) * dA0 * dW0;
+                        acc[jj * 8 + 1] +=
+                                (Float.intBitsToFloat(d0[1]) - MMA_FLOAT_OFFSET) * dA0 * dW1;
+                        acc[jj * 8 + 2] +=
+                                (Float.intBitsToFloat(d0[2]) - MMA_FLOAT_OFFSET) * dA1 * dW0;
+                        acc[jj * 8 + 3] +=
+                                (Float.intBitsToFloat(d0[3]) - MMA_FLOAT_OFFSET) * dA1 * dW1;
+                        acc[jj * 8 + 4] +=
+                                (Float.intBitsToFloat(d1[0]) - MMA_FLOAT_OFFSET) * dA2 * dW0;
+                        acc[jj * 8 + 5] +=
+                                (Float.intBitsToFloat(d1[1]) - MMA_FLOAT_OFFSET) * dA2 * dW1;
+                        acc[jj * 8 + 6] +=
+                                (Float.intBitsToFloat(d1[2]) - MMA_FLOAT_OFFSET) * dA3 * dW0;
+                        acc[jj * 8 + 7] +=
+                                (Float.intBitsToFloat(d1[3]) - MMA_FLOAT_OFFSET) * dA3 * dW1;
+                        acc[jj * 8 + 8] +=
+                                (Float.intBitsToFloat(e0[0]) - MMA_FLOAT_OFFSET) * dA0 * eW0;
+                        acc[jj * 8 + 9] +=
+                                (Float.intBitsToFloat(e0[1]) - MMA_FLOAT_OFFSET) * dA0 * eW1;
+                        acc[jj * 8 + 10] +=
+                                (Float.intBitsToFloat(e0[2]) - MMA_FLOAT_OFFSET) * dA1 * eW0;
+                        acc[jj * 8 + 11] +=
+                                (Float.intBitsToFloat(e0[3]) - MMA_FLOAT_OFFSET) * dA1 * eW1;
+                        acc[jj * 8 + 12] +=
+                                (Float.intBitsToFloat(e1[0]) - MMA_FLOAT_OFFSET) * dA2 * eW0;
+                        acc[jj * 8 + 13] +=
+                                (Float.intBitsToFloat(e1[1]) - MMA_FLOAT_OFFSET) * dA2 * eW1;
+                        acc[jj * 8 + 14] +=
+                                (Float.intBitsToFloat(e1[2]) - MMA_FLOAT_OFFSET) * dA3 * eW0;
+                        acc[jj * 8 + 15] +=
+                                (Float.intBitsToFloat(e1[3]) - MMA_FLOAT_OFFSET) * dA3 * eW1;
                     }
                 }
                 if (hasNext) {
