@@ -1111,7 +1111,30 @@ public final class TokenGenerationLoop {
                 state.executionPolicy().samplingResidency()
                         == org.beehive.jitllm.runtime.policy.ExecutionPolicy.SamplingResidency
                                 .DEVICE;
-        while (pos < actualMaxTokens && generatedTokens.size() < generatedTokenBudget) {
+        org.beehive.jitllm.inference.speculative.SpeculativeStats speculative =
+                batched && generatedTokens.size() < generatedTokenBudget
+                        ? decodeSpeculatively(
+                                model,
+                                state,
+                                cursor,
+                                promptTokens,
+                                currentToken,
+                                pos,
+                                actualMaxTokens,
+                                generatedTokenBudget,
+                                stopTokens,
+                                sampler,
+                                deviceSample,
+                                echo,
+                                onTokenGenerated,
+                                (org.beehive.jitllm.backend.tornado.BatchPrefillDecodePlan)
+                                        tornadoVMPlan,
+                                generatedTokens)
+                        : null;
+        RunMetrics.setSpeculativeStats(speculative);
+        while (speculative == null
+                && pos < actualMaxTokens
+                && generatedTokens.size() < generatedTokenBudget) {
             Logits logits =
                     batched
                             ? org.beehive.jitllm.backend.tornado.TornadoBatchPrefillPass.decode(
@@ -1156,6 +1179,111 @@ public final class TokenGenerationLoop {
         RunMetrics.setHasPrefillPhase(true);
         return generatedTokens;
     }
+
+    // @formatter:off
+    /**
+     * The decode phase as speculative decoding ({@link
+     * org.beehive.jitllm.inference.speculative.SpeculativeDecodeLoop}), or null where it does not
+     * apply and the plain loop runs instead.
+     *
+     * <p>It applies when the plan built a verifier ({@code --num-speculative-tokens}) and the
+     * sampling is greedy: a verifier checks drafts against the target's argmax, so a temperature, a
+     * penalty or a logits processor keeps the plain loop. The drafter looks up n-grams in this
+     * turn's prompt and what has been generated since.
+     *
+     * <p>Each emitted token goes through the same steps the plain loop takes: echo, callback, stop
+     * token, cancellation, budget.
+     */
+    // @formatter:on
+    private static org.beehive.jitllm.inference.speculative.SpeculativeStats decodeSpeculatively(
+            Model model,
+            State state,
+            GenerationCursor cursor,
+            List<Integer> promptTokens,
+            int currentToken,
+            int pos,
+            int actualMaxTokens,
+            int generatedTokenBudget,
+            Set<Integer> stopTokens,
+            Sampler sampler,
+            boolean deviceSample,
+            boolean echo,
+            IntConsumer onTokenGenerated,
+            org.beehive.jitllm.backend.tornado.BatchPrefillDecodePlan plan,
+            List<Integer> generatedTokens) {
+        int rows = plan.verifyRows();
+        if (rows < 2) {
+            return null;
+        }
+        if (!deviceSample && sampler != Sampler.TENSOR_ARGMAX) {
+            if (SPECULATIVE_SKIP_LOGGED.compareAndSet(false, true)) {
+                System.getLogger(TokenGenerationLoop.class.getName())
+                        .log(
+                                System.Logger.Level.INFO,
+                                "speculative decoding skipped: the sampling is not greedy"
+                                        + " (temperature, penalty or logits processor)");
+            }
+            return null;
+        }
+        var config =
+                org.beehive.jitllm.inference.speculative.SpeculativeConfig.fromSystemProperties();
+        int maxDrafts = Math.min(config.tokens(), rows - 1);
+        int[] history = new int[promptTokens.size() + Math.max(0, actualMaxTokens - pos) + 1];
+        int length = 0;
+        for (int t : promptTokens) {
+            history[length++] = t;
+        }
+        if (length == 0 || history[length - 1] != currentToken) {
+            history[length++] = currentToken;
+        }
+        org.beehive.jitllm.inference.speculative.SpeculativeDecodeLoop.Target target =
+                new org.beehive.jitllm.inference.speculative.SpeculativeDecodeLoop.Target() {
+                    @Override
+                    public int decode(int token, int position) {
+                        Logits logits =
+                                org.beehive.jitllm.backend.tornado.TornadoBatchPrefillPass.decode(
+                                        model, state, token, position, plan);
+                        return sampleTokenGpu(state, sampler, logits, null, deviceSample);
+                    }
+
+                    @Override
+                    public int[] verify(int[] rowTokens, int position, int count) {
+                        return org.beehive.jitllm.backend.tornado.TornadoBatchPrefillPass.verify(
+                                model, state, rowTokens, position, count, plan);
+                    }
+                };
+        return org.beehive.jitllm.inference.speculative.SpeculativeDecodeLoop.generate(
+                target,
+                new org.beehive.jitllm.inference.speculative.NgramDrafter(
+                        config.lookupMin(), config.lookupMax()),
+                maxDrafts,
+                history,
+                length,
+                pos,
+                actualMaxTokens,
+                next -> {
+                    if (echo) {
+                        System.err.print(
+                                Tokenizer.replaceControlCharacters(
+                                        model.tokenizer().decode(List.of(next))));
+                    }
+                    generatedTokens.add(next);
+                    if (onTokenGenerated != null) {
+                        onTokenGenerated.accept(next);
+                    }
+                    if (!IGNORE_EOS && stopTokens.contains(next)) {
+                        return false;
+                    }
+                    cursor.advance(next);
+                    if (cancellationRequested(onTokenGenerated)) {
+                        return false;
+                    }
+                    return generatedTokens.size() < generatedTokenBudget;
+                });
+    }
+
+    private static final java.util.concurrent.atomic.AtomicBoolean SPECULATIVE_SKIP_LOGGED =
+            new java.util.concurrent.atomic.AtomicBoolean();
 
     /** The single-token shape: prompt and generation in one loop. */
     private static List<Integer> generateInterleaved(

@@ -232,6 +232,42 @@ class VerbosityOptions(unittest.TestCase):
         self.assertFalse([a for a in self.base_command() if "nativeLibraries" in a])
         self.assertIn("-Djitllm.nativeLibraries=true", self.base_command("--with-native-libraries"))
 
+    def test_speculative_decoding_forwards_its_properties_only_when_asked(self):
+        self.assertFalse([a for a in self.base_command("--gpu") if "speculative" in a])
+        cmd = self.base_command("--gpu", "--num-speculative-tokens", "3")
+        self.assertIn("-Djitllm.speculative.tokens=3", cmd)
+        self.assertFalse([a for a in cmd if "promptLookup" in a], "the Java defaults apply")
+        cmd = self.base_command(
+            "--gpu", "--num-speculative-tokens", "4", "--prompt-lookup-min", "1", "--prompt-lookup-max", "3")
+        self.assertIn("-Djitllm.speculative.promptLookupMin=1", cmd)
+        self.assertIn("-Djitllm.speculative.promptLookupMax=3", cmd)
+
+    def _rejected(self, *argv):
+        err = io.StringIO()
+        with self.assertRaises(SystemExit), redirect_stderr(err):
+            launcher.parse_cli_args(list(argv))
+        return err.getvalue()
+
+    def test_speculative_decoding_is_validated_before_launch(self):
+        self.assertIn("1 to 7", self._rejected("run", "-m", "m.gguf", "--prompt", "hi", "--gpu", "--num-speculative-tokens", "8"))
+        self.assertIn("--gpu", self._rejected("run", "-m", "m.gguf", "--prompt", "hi", "--num-speculative-tokens", "3"))
+        self.assertIn(
+            "--no-batch-prefill",
+            self._rejected("run", "-m", "m.gguf", "--prompt", "hi", "--gpu", "--num-speculative-tokens", "3", "--no-batch-prefill"))
+        self.assertIn(
+            "continuous batching",
+            self._rejected("serve", "-m", "m.gguf", "--gpu", "--continuous-batching", "4",
+                           "--num-speculative-tokens", "3"))
+        self.assertIn(
+            "configure --num-speculative-tokens",
+            self._rejected("run", "-m", "m.gguf", "--prompt", "hi", "--gpu", "--prompt-lookup-max", "3"))
+        self.assertIn(
+            "--prompt-lookup-min <= --prompt-lookup-max",
+            self._rejected("run", "-m", "m.gguf", "--prompt", "hi", "--gpu", "--num-speculative-tokens", "3",
+                           "--prompt-lookup-min", "5"))
+        args = launcher.parse_cli_args(["serve", "-m", "m.gguf", "--gpu", "--num-speculative-tokens", "3"])
+        self.assertEqual(3, args.num_speculative_tokens)
+
     def test_help_exposes_only_the_new_verbosity_interface(self):
         text = launcher.create_parser().format_help()
         self.assertIn("--verbose", text)

@@ -68,8 +68,23 @@ public final class JsonMetricsRenderer implements MetricsRenderer {
         if (s.executionOverride() != null) {
             fields.add(field("  ", "execution_override", s.executionOverride()));
         }
+        if (s.speculative() != null) {
+            fields.add(speculativeObject(s.speculative()));
+        }
         fields.add(tornadoObject(s));
         return "{\n" + String.join(",\n", fields) + "\n}";
+    }
+
+    private static String speculativeObject(
+            org.beehive.jitllm.inference.speculative.SpeculativeStats spec) {
+        List<String> inner = new ArrayList<>();
+        inner.add(field("    ", "proposed", spec.proposed()));
+        inner.add(field("    ", "accepted", spec.accepted()));
+        inner.add(field("    ", "verifications", spec.verifications()));
+        inner.add(field("    ", "decodes", spec.decodes()));
+        inner.add(field("    ", "acceptance_rate", spec.acceptanceRate()));
+        inner.add(field("    ", "tokens_per_pass", spec.tokensPerPass()));
+        return "  \"speculative\": {\n" + String.join(",\n", inner) + "\n  }";
     }
 
     private static String tornadoObject(RunMetricsSnapshot s) {

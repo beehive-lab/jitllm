@@ -58,6 +58,19 @@ public final class HumanMetricsRenderer implements MetricsRenderer {
                             s.totalRate(), s.totalCount(), s.totalDuration() / 1e9));
         }
 
+        if (s.speculative() != null) {
+            var spec = s.speculative();
+            sb.append(
+                    String.format(
+                            "¬Speculative: %d of %d drafted tokens accepted (%.0f%%), %.2f tokens"
+                                    + " per target pass (%d verify, %d decode)%n",
+                            spec.accepted(),
+                            spec.proposed(),
+                            100 * spec.acceptanceRate(),
+                            spec.tokensPerPass(),
+                            spec.verifications(),
+                            spec.decodes()));
+        }
         return sb.toString();
     }
 }

@@ -62,6 +62,7 @@ public final class RunMetrics {
     private long promptEvalDurationNs;
     private int evalCount;
     private long evalDurationNs;
+    private org.beehive.jitllm.inference.speculative.SpeculativeStats speculative;
     private boolean hasPrefillPhase;
 
     // ── TornadoVM-specific metrics (nanoseconds) ──────────────────────────────
@@ -154,6 +155,15 @@ public final class RunMetrics {
         INSTANCE.hasPrefillPhase = value;
     }
 
+    /**
+     * Records what speculative decoding did in the run's decode phase, or null where the run
+     * decoded without it. Called by {@code TokenGenerationLoop} once per generation.
+     */
+    public static void setSpeculativeStats(
+            org.beehive.jitllm.inference.speculative.SpeculativeStats stats) {
+        INSTANCE.speculative = stats;
+    }
+
     // ── Snapshot ──────────────────────────────────────────────────────────────
 
     /** Returns an immutable snapshot of all currently collected metrics. */
@@ -192,7 +202,8 @@ public final class RunMetrics {
                 m.executionPath,
                 m.executionCombination,
                 m.executionQualified,
-                m.executionOverride);
+                m.executionOverride,
+                m.speculative);
     }
 
     /**
