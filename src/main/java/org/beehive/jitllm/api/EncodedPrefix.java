@@ -95,24 +95,29 @@ final class EncodedPrefix {
      *       without a stop token (maxNewTokens, a stop sequence, a cancellation) ends with a
      *       sampled token the model never consumed, so it is not in the key/value cache.
      *   <li>Otherwise a session that can rewind keeps the longest common prefix, less that
-     *       unconsumed token, and always leaves at least one token of {@code full} to feed.
+     *       unconsumed token.
      *   <li>One that cannot rewind keeps nothing, and starts over.
      * </ul>
      *
+     * <p>At least {@code minimumFed} tokens of {@code full} are always left to feed, since a turn
+     * needs a prompt to generate from; keeping fewer than that needs a rewind too.
+     *
      * @param lastTurnComplete whether the last turn ended on a stop token
      * @param canRewind whether the session can return its cache to an earlier position
+     * @param minimumFed the fewest tokens the next turn may be given
      * @return the tokens to keep; {@code 0} means start over (or, with nothing retained, start)
      */
-    int keepFor(List<Integer> full, boolean lastTurnComplete, boolean canRewind) {
+    int keepFor(List<Integer> full, boolean lastTurnComplete, boolean canRewind, int minimumFed) {
         int retained = tokens.size();
         int common = commonPrefixLength(full);
-        if (retained > 0 && common == retained && lastTurnComplete) {
+        int fedLimit = full.size() - minimumFed;
+        if (retained > 0 && common == retained && lastTurnComplete && retained <= fedLimit) {
             return retained;
         }
         if (!canRewind) {
             return 0;
         }
         int keep = lastTurnComplete ? common : Math.min(common, retained - 1);
-        return Math.max(0, Math.min(keep, full.size() - 1));
+        return Math.max(0, Math.min(keep, fedLimit));
     }
 }

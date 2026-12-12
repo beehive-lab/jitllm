@@ -128,6 +128,24 @@ public interface Model {
         stageBatchDeviceInputs(state, tokens, chunkSize);
     }
 
+    /**
+     * Whether the generation loop this family runs feeds the seed token at a continuation's start
+     * position, ahead of the prompt.
+     *
+     * <p>The loops disagree, and a session continuing a sequence has to know which kind it drives:
+     * one that feeds the seed writes it into the start position and the prompt after it, one that
+     * does not writes the prompt there. Most loops feed it; a family whose loops do not overrides
+     * this.
+     *
+     * @param gpu whether the session generates on the device
+     * @param policy the policy its state executes with
+     */
+    default boolean continuationFeedsSeed(
+            boolean gpu, org.beehive.jitllm.runtime.policy.ExecutionPolicy policy) {
+        return !gpu
+                || org.beehive.jitllm.inference.TokenGenerationLoop.gpuLoopFeedsSeed(this, policy);
+    }
+
     default boolean shouldAddBeginOfText() {
         return true;
     }

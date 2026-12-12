@@ -118,6 +118,21 @@ final class LoweredSessionRuntime implements SessionRuntime {
     }
 
     @Override
+    public int seedToken() {
+        return logical.seed();
+    }
+
+    /** Always the shared device loop, whatever the family's own dispatch would pick. */
+    @Override
+    public boolean continuationFeedsSeed(
+            org.beehive.jitllm.model.Model model,
+            boolean gpu,
+            org.beehive.jitllm.runtime.policy.ExecutionPolicy sessionPolicy) {
+        return org.beehive.jitllm.inference.TokenGenerationLoop.gpuLoopFeedsSeed(
+                model, workspace.executionPolicy());
+    }
+
+    @Override
     public void beginTurn() {}
 
     @Override

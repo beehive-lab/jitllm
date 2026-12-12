@@ -167,4 +167,14 @@ public final class GptOss extends AbstractModel {
                 onTokenGenerated,
                 tornadoVMPlan);
     }
+
+    /**
+     * Its own loops feed the prompt from the start position; only the shared prefill loop feeds a
+     * seed.
+     */
+    @Override
+    public boolean continuationFeedsSeed(
+            boolean gpu, org.beehive.jitllm.runtime.policy.ExecutionPolicy policy) {
+        return TokenGenerationLoop.qwen3StyleLoopFeedsSeed(this, gpu, policy);
+    }
 }

@@ -103,6 +103,15 @@ final class DelegatingSession implements GenerationSession {
     private boolean lastTurnComplete = true;
 
     /**
+     * Where the retained tokens sit in the key/value cache: token {@code i} is at position {@code i
+     * + seedSlot}. One when the first turn fed the state's initial seed ahead of a prompt that does
+     * not open with it — a loop that feeds seeds, on a family whose seed is a start-header token
+     * its prompts do not repeat — and zero otherwise. Fixed by the first turn, because every later
+     * turn continues from the next free position.
+     */
+    private int seedSlot;
+
+    /**
      * How this session executes, resolved once at construction.
      *
      * <p>A value, not a lookup: the choices it carries were {@code static final} fields read from
@@ -300,9 +309,39 @@ final class DelegatingSession implements GenerationSession {
         }
 
         boolean promptForm = request.messages() == null;
+        boolean feedsSeed = runtime.continuationFeedsSeed(model, gpu, executionPolicy);
         List<Integer> promptTokens =
-                promptForm ? encodePrompt(request) : encodeConversation(request);
-        if (position + promptTokens.size() >= contextLength) {
+                promptForm ? encodePrompt(request) : encodeConversation(request, feedsSeed);
+        // Where this turn starts writing, and what the loop is handed. The first turn starts at
+        // zero with the whole prompt, and the loop decides whether the state's seed leads it. A
+        // continuation starts at the next free position. A loop that feeds the seed there is given
+        // the turn's first token as its seed and the rest as its prompt; one that does not is given
+        // the whole prompt. Either way the turn's tokens land in consecutive positions right after
+        // the retained ones, exactly once each, which a family with recurrent state depends on:
+        // feeding the last token of the previous turn again would add it to that state twice.
+        int start;
+        List<Integer> loopPrompt;
+        if (position == 0) {
+            start = 0;
+            loopPrompt = promptTokens;
+            seedSlot =
+                    feedsSeed
+                                    && org.beehive.jitllm.inference.PromptIngestion.of(
+                                                            runtime.seedToken(), promptTokens, 0)
+                                                    .firstIndex()
+                                            == 0
+                            ? 1
+                            : 0;
+        } else {
+            start = position + seedSlot;
+            if (feedsSeed) {
+                runtime.reseed(promptTokens.get(0));
+                loopPrompt = promptTokens.subList(1, promptTokens.size());
+            } else {
+                loopPrompt = promptTokens;
+            }
+        }
+        if (start + promptTokens.size() >= contextLength) {
             return new GenerationResult(
                     "",
                     promptTokens.size(),
@@ -373,24 +412,26 @@ final class DelegatingSession implements GenerationSession {
         // once), so it is counted by what is ingested, not by its length; otherwise that position
         // would become one more generated token than the request asked for.
         int ingested =
-                promptTokens.size()
-                        - org.beehive.jitllm.inference.PromptIngestion.of(
-                                        runtime.executionState(), promptTokens, position)
-                                .firstIndex();
-        int budget = Math.min(position + ingested + request.maxNewTokens(), contextLength);
+                start == 0
+                        ? promptTokens.size()
+                                - org.beehive.jitllm.inference.PromptIngestion.of(
+                                                runtime.seedToken(), promptTokens, 0)
+                                        .firstIndex()
+                        : promptTokens.size();
+        int budget = Math.min(start + ingested + request.maxNewTokens(), contextLength);
         List<Integer> responseTokens;
         if (gpu) {
             // The runtime already decided what this session executes with — its own state and plan,
             // or a binding domain's workspace and shared program. No mode check here.
             responseTokens =
                     runtime.generateOnGpu(
-                            model, position, promptTokens, stopTokens, budget, sampler, onToken);
+                            model, start, loopPrompt, stopTokens, budget, sampler, onToken);
         } else {
             responseTokens =
                     model.generateTokens(
                             runtime.executionState(),
-                            position,
-                            promptTokens,
+                            start,
+                            loopPrompt,
                             stopTokens,
                             budget,
                             sampler,
@@ -426,7 +467,7 @@ final class DelegatingSession implements GenerationSession {
         FinishReason reason =
                 hitStopToken
                         ? FinishReason.STOP_TOKEN
-                        : position >= contextLength
+                        : position + seedSlot >= contextLength
                                 ? FinishReason.CONTEXT_FULL
                                 : FinishReason.MAX_TOKENS;
         // A stop token still wins: the model had finished. A stop sequence wins too, since the
@@ -604,7 +645,7 @@ final class DelegatingSession implements GenerationSession {
      * <p>A family that carries recurrent state cannot rewind, because that state has already
      * consumed the tokens past the divergence; it starts over instead.
      */
-    private List<Integer> encodeConversation(GenerationRequest request) {
+    private List<Integer> encodeConversation(GenerationRequest request, boolean feedsSeed) {
         List<Integer> full = encoder.encode(request.messages(), request.tools());
         reusedPromptTokens = 0;
         if (encodedContext.isEmpty()) {
@@ -612,7 +653,8 @@ final class DelegatingSession implements GenerationSession {
             // from and nothing to undo, so the sequence is left exactly as the model set it up.
             return full;
         }
-        int keep = encodedContext.keepFor(full, lastTurnComplete, canRewind());
+        // A loop that feeds a seed takes the turn's first token as one, so it needs two.
+        int keep = encodedContext.keepFor(full, lastTurnComplete, canRewind(), feedsSeed ? 2 : 1);
         if (keep == 0) {
             resetForDivergence();
             return full;
@@ -632,22 +674,15 @@ final class DelegatingSession implements GenerationSession {
     /**
      * Rewinds the sequence so that the first {@code keep} retained tokens are its whole history.
      *
-     * <p>The generation loops differ in how they place the seed token they start from — some feed
-     * it again at the start position, one family ingests the prompt there instead, and the first
-     * turn feeds it only when the prompt does not open with it — so the rewind does not reason
-     * about which key/value slot holds which token. It restores the state an <i>extension</i> would
-     * have started from had the session's history ended after {@code keep} tokens: position {@code
-     * keep} and the seed {@code tokens[keep - 1]}, which is the state a turn leaves behind when its
-     * last token is that one. Extension is what every loop already continues correctly, and
-     * attention is causal, so every slot below the new position holds exactly what that shorter
-     * history would have written, and every slot from it on is written again before it is read (see
-     * {@link #reset()}).
+     * <p>Attention reads the cache only up to the current position, and every slot from the new
+     * position on is written again before it is read (see {@link #reset()}), so moving the position
+     * back is the whole rewind for a family whose only per-sequence memory is the key/value cache.
+     * The next turn then continues from there exactly as it would continue a history that had
+     * always ended after {@code keep} tokens.
      */
     private void rewindTo(int keep) {
-        List<Integer> retained = encodedContext.tokens();
-        position -= retained.size() - keep;
+        position -= encodedContext.size() - keep;
         encodedContext.truncate(keep);
-        runtime.reseed(retained.get(keep - 1));
         lastTurnComplete = true;
     }
 
@@ -662,7 +697,6 @@ final class DelegatingSession implements GenerationSession {
         position = 0;
         started = false;
         encodedContext.clear();
-        carriedHistory = List.of();
         runtime.reset();
     }
 
