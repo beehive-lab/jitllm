@@ -18,10 +18,12 @@
 package org.beehive.jitllm.backend.tornado.kernels;
 
 import uk.ac.manchester.tornado.api.KernelContext;
+import uk.ac.manchester.tornado.api.math.TornadoMath;
 import uk.ac.manchester.tornado.api.types.arrays.ByteArray;
 import uk.ac.manchester.tornado.api.types.arrays.FloatArray;
 import uk.ac.manchester.tornado.api.types.arrays.HalfFloatArray;
 import uk.ac.manchester.tornado.api.types.arrays.IntArray;
+import uk.ac.manchester.tornado.api.utils.QuantizationUtils;
 
 // @formatter:off
 /**
@@ -217,6 +219,194 @@ public final class TransformerSkinnyKernels {
             }
             if (rows > 7) {
                 a7 += wv * a.get(7 * n + j).getFloat32();
+            }
+        }
+        a0 = warpSum(context, a0);
+        a1 = warpSum(context, a1);
+        a2 = warpSum(context, a2);
+        a3 = warpSum(context, a3);
+        a4 = warpSum(context, a4);
+        a5 = warpSum(context, a5);
+        a6 = warpSum(context, a6);
+        a7 = warpSum(context, a7);
+        if (lane == 0) {
+            int at = outOffset + row;
+            out.set(at, a0);
+            if (rows > 1) {
+                out.set(at + 1 * outStride, a1);
+            }
+            if (rows > 2) {
+                out.set(at + 2 * outStride, a2);
+            }
+            if (rows > 3) {
+                out.set(at + 3 * outStride, a3);
+            }
+            if (rows > 4) {
+                out.set(at + 4 * outStride, a4);
+            }
+            if (rows > 5) {
+                out.set(at + 5 * outStride, a5);
+            }
+            if (rows > 6) {
+                out.set(at + 6 * outStride, a6);
+            }
+            if (rows > 7) {
+                out.set(at + 7 * outStride, a7);
+            }
+        }
+    }
+
+    /**
+     * Each row's FP16 activation as decode quantizes its own ({@code
+     * TransformerComputeKernelsQ4_0.quantizeActivationQ8Blocks}): blocks of 32 signed bytes, four
+     * to an int in {@code quants}, with an FP32 scale per block in {@code scales}. Row {@code r}'s
+     * block {@code b} is at {@code quants[r * n / 4 + b * 8]} and {@code scales[r * n / 32 + b]}.
+     *
+     * <p>Worker: {@code rows * n} lanes, local 32: one workgroup per block of one row.
+     */
+    public static void skinnyQuantizeQ8Blocks(
+            KernelContext context, HalfFloatArray a, IntArray quants, FloatArray scales, int n) {
+        int block = context.groupIdx;
+        int lane = context.localIdx;
+        float[] shared = context.allocateFloatLocalArray(32);
+        int[] sharedQuants = context.allocateIntLocalArray(32);
+
+        float value = a.get(block * 32 + lane).getFloat32();
+        shared[lane] = TornadoMath.abs(value);
+        context.localBarrier();
+        for (int stride = 16; stride > 0; stride >>= 1) {
+            if (lane < stride) {
+                shared[lane] = TornadoMath.max(shared[lane], shared[lane + stride]);
+            }
+            context.localBarrier();
+        }
+        float maxAbs = shared[0];
+        float inverse = maxAbs > 0.0f ? 127.0f / maxAbs : 0.0f;
+        float scaled = value * inverse;
+        int q = (int) (scaled + (scaled >= 0.0f ? 0.5f : -0.5f));
+        q = TornadoMath.min(127, TornadoMath.max(-127, q));
+        sharedQuants[lane] = q;
+        context.localBarrier();
+        if (lane < 8) {
+            int packed =
+                    (sharedQuants[lane * 4] & 0xFF)
+                            | ((sharedQuants[lane * 4 + 1] & 0xFF) << 8)
+                            | ((sharedQuants[lane * 4 + 2] & 0xFF) << 16)
+                            | ((sharedQuants[lane * 4 + 3] & 0xFF) << 24);
+            quants.set(block * 8 + lane, packed);
+        }
+        if (lane == 0) {
+            scales.set(block, maxAbs / 127.0f);
+        }
+    }
+
+    /** Four weight bytes of a Q8_0 block, as one int, read two aligned bytes at a time. */
+    private static int weightWord(ByteArray w, int offset) {
+        return (w.getHalfFloat(offset).getHalfFloatValue() & 0xFFFF)
+                | ((w.getHalfFloat(offset + 2).getHalfFloatValue() & 0xFFFF) << 16);
+    }
+
+    /** One quantized row's block dot product against the eight weight words. */
+    private static int blockDot(
+            IntArray q, int base, int w0, int w1, int w2, int w3, int w4, int w5, int w6, int w7) {
+        int dot = QuantizationUtils.dp4a_packed(w0, q.get(base), 0);
+        dot = QuantizationUtils.dp4a_packed(w1, q.get(base + 1), dot);
+        dot = QuantizationUtils.dp4a_packed(w2, q.get(base + 2), dot);
+        dot = QuantizationUtils.dp4a_packed(w3, q.get(base + 3), dot);
+        dot = QuantizationUtils.dp4a_packed(w4, q.get(base + 4), dot);
+        dot = QuantizationUtils.dp4a_packed(w5, q.get(base + 5), dot);
+        dot = QuantizationUtils.dp4a_packed(w6, q.get(base + 6), dot);
+        return QuantizationUtils.dp4a_packed(w7, q.get(base + 7), dot);
+    }
+
+    /**
+     * {@link #skinnyMatMulQ8_0} over activations {@link #skinnyQuantizeQ8Blocks} quantized, with
+     * decode's arithmetic ({@code TransformerComputeKernelsQ8_0DP4A}): per block, eight {@code
+     * dp4a} on the raw bytes times the two scales. A lane loads a weight block once and takes it
+     * through every row.
+     *
+     * <p>Worker: {@code d * 32} lanes, local 32: one warp per output row.
+     */
+    public static void skinnyMatMulQ8_0DP4A(
+            KernelContext context,
+            IntArray quants,
+            FloatArray scales,
+            ByteArray w,
+            FloatArray out,
+            int n,
+            int d,
+            int rows,
+            int outStride,
+            int outOffset) {
+        int row = context.groupIdx;
+        int lane = context.localIdx;
+        if (row >= d) {
+            return;
+        }
+        float a0 = 0.0f,
+                a1 = 0.0f,
+                a2 = 0.0f,
+                a3 = 0.0f,
+                a4 = 0.0f,
+                a5 = 0.0f,
+                a6 = 0.0f,
+                a7 = 0.0f;
+        int blocks = n >> 5;
+        int words = n >> 2;
+        for (int b = lane; b < blocks; b += 32) {
+            int at = (row * blocks + b) * Q8_0_BLOCK_BYTES;
+            float ws = w.getHalfFloat(at).getFloat32();
+            int w0 = weightWord(w, at + 2);
+            int w1 = weightWord(w, at + 6);
+            int w2 = weightWord(w, at + 10);
+            int w3 = weightWord(w, at + 14);
+            int w4 = weightWord(w, at + 18);
+            int w5 = weightWord(w, at + 22);
+            int w6 = weightWord(w, at + 26);
+            int w7 = weightWord(w, at + 30);
+            int q = b << 3;
+            a0 += ws * scales.get(b) * blockDot(quants, q, w0, w1, w2, w3, w4, w5, w6, w7);
+            if (rows > 1) {
+                a1 +=
+                        ws
+                                * scales.get(blocks + b)
+                                * blockDot(quants, words + q, w0, w1, w2, w3, w4, w5, w6, w7);
+            }
+            if (rows > 2) {
+                a2 +=
+                        ws
+                                * scales.get(2 * blocks + b)
+                                * blockDot(quants, 2 * words + q, w0, w1, w2, w3, w4, w5, w6, w7);
+            }
+            if (rows > 3) {
+                a3 +=
+                        ws
+                                * scales.get(3 * blocks + b)
+                                * blockDot(quants, 3 * words + q, w0, w1, w2, w3, w4, w5, w6, w7);
+            }
+            if (rows > 4) {
+                a4 +=
+                        ws
+                                * scales.get(4 * blocks + b)
+                                * blockDot(quants, 4 * words + q, w0, w1, w2, w3, w4, w5, w6, w7);
+            }
+            if (rows > 5) {
+                a5 +=
+                        ws
+                                * scales.get(5 * blocks + b)
+                                * blockDot(quants, 5 * words + q, w0, w1, w2, w3, w4, w5, w6, w7);
+            }
+            if (rows > 6) {
+                a6 +=
+                        ws
+                                * scales.get(6 * blocks + b)
+                                * blockDot(quants, 6 * words + q, w0, w1, w2, w3, w4, w5, w6, w7);
+            }
+            if (rows > 7) {
+                a7 +=
+                        ws
+                                * scales.get(7 * blocks + b)
+                                * blockDot(quants, 7 * words + q, w0, w1, w2, w3, w4, w5, w6, w7);
             }
         }
         a0 = warpSum(context, a0);

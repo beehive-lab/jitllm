@@ -20,6 +20,8 @@ package org.beehive.jitllm.backend.tornado.ops;
 import java.util.List;
 import org.beehive.jitllm.backend.tornado.kernels.TransformerComputeKernelsQ8_0Packed;
 import org.beehive.jitllm.backend.tornado.kernels.TransformerSkinnyKernels;
+import org.beehive.jitllm.backend.tornado.layers.PackedActivationTasks;
+import org.beehive.jitllm.backend.tornado.layers.PrefillFamily;
 import org.beehive.jitllm.backend.tornado.plan.WeightBindings;
 import org.beehive.jitllm.backend.tornado.plan.prepacking.WeightPrepacking;
 import org.beehive.jitllm.backend.tornado.tensor.TornadoTensor;
@@ -31,8 +33,10 @@ import uk.ac.manchester.tornado.api.KernelContext;
 import uk.ac.manchester.tornado.api.TaskGraph;
 import uk.ac.manchester.tornado.api.WorkerGrid;
 import uk.ac.manchester.tornado.api.WorkerGrid1D;
+import uk.ac.manchester.tornado.api.enums.DataTransferMode;
 import uk.ac.manchester.tornado.api.types.arrays.FloatArray;
 import uk.ac.manchester.tornado.api.types.arrays.HalfFloatArray;
+import uk.ac.manchester.tornado.api.types.arrays.IntArray;
 
 // @formatter:off
 /**
@@ -50,6 +54,12 @@ import uk.ac.manchester.tornado.api.types.arrays.HalfFloatArray;
  */
 // @formatter:on
 public final class SkinnyMatMul implements Implementation {
+
+    /**
+     * {@code false} runs Q8_0 projections in floating point over the FP16 activation rather than as
+     * decode does, quantized and in {@code dp4a}. For comparison; not a user option.
+     */
+    public static final String INTEGER_DOT_PROPERTY = "jitllm.speculative.integerDot";
 
     @Override
     public String library() {
@@ -107,6 +117,28 @@ public final class SkinnyMatMul implements Implementation {
             int rows = step.tokens();
             int stride = step.outputWidth();
             int offset = 0;
+            // Q8_0 in the file's layout reads the activation quantized as decode's does, once for
+            // the step's projections.
+            IntArray quants = null;
+            FloatArray scales = null;
+            if (integerDot(matMuls, w)) {
+                int n = first.columns();
+                quants = PrefillFamily.own(graph, new IntArray(rows * n / 4));
+                scales = PrefillFamily.own(graph, new FloatArray(rows * n / 32));
+                graph.transferToDevice(DataTransferMode.FIRST_EXECUTION, quants, scales);
+                String quantize = task + "_quantize";
+                graph.task(
+                        quantize,
+                        TransformerSkinnyKernels::skinnyQuantizeQ8Blocks,
+                        context,
+                        a,
+                        quants,
+                        scales,
+                        n);
+                WorkerGrid1D grid = new WorkerGrid1D(rows * n);
+                grid.setLocalWork(32, 1, 1);
+                projectionGrids.put(graph.getTaskGraphName() + "." + quantize, grid);
+            }
             for (int i = 0; i < matMuls.size(); i++) {
                 MatMul m = matMuls.get(i);
                 String name = i == 0 ? task : task + "_" + i;
@@ -150,6 +182,21 @@ public final class SkinnyMatMul implements Implementation {
                                             * tokenGroups
                                             * TransformerComputeKernelsQ8_0Packed.LOCAL);
                     grid.setLocalWork(TransformerComputeKernelsQ8_0Packed.LOCAL, 1, 1);
+                } else if (quants != null) {
+                    graph.task(
+                            name,
+                            TransformerSkinnyKernels::skinnyMatMulQ8_0DP4A,
+                            context,
+                            quants,
+                            scales,
+                            w[i].asByteArray(),
+                            out,
+                            n,
+                            d,
+                            rows,
+                            stride,
+                            offset);
+                    grid = warpPerRow(d);
                 } else {
                     graph.task(
                             name,
@@ -169,6 +216,26 @@ public final class SkinnyMatMul implements Implementation {
                 offset += d;
             }
             return first;
+        }
+
+        /**
+         * Whether every projection of the step is Q8_0 in the file's layout and the device lowers
+         * {@code dp4a}: decode's integer dot product. {@link #INTEGER_DOT_PROPERTY} {@code false}
+         * keeps the floating-point kernel.
+         */
+        private boolean integerDot(List<MatMul> matMuls, TornadoTensor[] w) {
+            if ("false".equalsIgnoreCase(System.getProperty(INTEGER_DOT_PROPERTY))
+                    || !PackedActivationTasks.supported()) {
+                return false;
+            }
+            for (int i = 0; i < matMuls.size(); i++) {
+                if (matMuls.get(i).dataType() != DataType.Q8_0
+                        || (prepacking != null && prepacking.prepacked(w[i]))
+                        || matMuls.get(i).columns() % 32 != 0) {
+                    return false;
+                }
+            }
+            return true;
         }
 
         private static WorkerGrid1D warpPerRow(int d) {

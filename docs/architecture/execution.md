@@ -265,6 +265,10 @@ emitted token is the target's choice, so the output is greedy decoding's.
   eight rows wide reads each weight once for all rows (`TransformerSkinnyKernels`) instead of
   padding to a 128-row tensor-core tile, which made a pass over five rows cost 3.5x (Q8_0) to
   4.5x (FP16) a decode step on Llama-3.2-1B.
+  Q8_0 in the file's layout runs as decode does: each row's activation quantized to 32-byte
+  blocks, then `dp4a` over the raw weight bytes (`skinnyMatMulQ8_0DP4A`); end to end that is
+  0% to 7% faster than the floating-point kernel on Llama-1B, Qwen3-1.7B, Phi-3.1 and Granite
+  Q8_0.
 - **Rollback is a position.** The rows write their keys and values like a prefill chunk's.
   The next step feeds the target's token at the position after the last accepted one, and
   every rejected row lies at or past it, so it is written again before anything reads it.

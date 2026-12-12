@@ -249,6 +249,19 @@ public final class PrefillFamily {
     }
 
     /**
+     * {@link #own}, for code that has the graph rather than the family: {@code array} is the
+     * family's own where {@code graph} is a narrow or verify graph, and passes through otherwise.
+     * Example: the verifier's projections quantize each row's activation into scratch sized to its
+     * rows, which the primary family has no use for.
+     */
+    public static <T> T own(TaskGraph graph, T array) {
+        if (graph instanceof NarrowGraph narrow) {
+            narrow.family.own.add(array);
+        }
+        return array;
+    }
+
+    /**
      * Ends a narrow build where a layer cannot run fewer rows with the precision it has at the
      * plan's width: the plan then has no narrow family. Throw the result.
      *
