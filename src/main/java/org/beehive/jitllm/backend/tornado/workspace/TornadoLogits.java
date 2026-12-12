@@ -94,6 +94,11 @@ public final class TornadoLogits {
             FloatArrayUtils.softmaxInPlace(scores, from, to);
         }
 
+        @Override
+        public int temperatureSoftmax(float temperature, int[] nonZero) {
+            return FloatArrayUtils.temperatureSoftmax(scores, temperature, nonZero);
+        }
+
         /**
          * Over the array itself: through size() and get() a native image keeps two calls per score.
          */

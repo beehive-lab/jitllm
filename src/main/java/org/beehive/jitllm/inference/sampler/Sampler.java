@@ -107,15 +107,19 @@ public interface Sampler {
             // 1. Applies temperature scaling to the logits
             // 2. Converts logits to probabilities using softmax
             // 3. Delegates the actual sampling to the appropriate inner sampler
+            int[] nonZero = new int[vocabularySize];
             sampler =
                     logits -> {
                         // Temperature scaling, then softmax. Which implementation runs is the
                         // view's business: the host and device paths keep the code they had, so the
                         // arithmetic and its ordering are unchanged. On the host view, because the
-                        // samplers below read every score one by one.
+                        // samplers below read every score one by one. A view that lists the
+                        // non-zero probabilities lets top-p skip the rest of the vocabulary.
                         Logits scores = logits.toHost();
-                        scores.divideInPlace(0, scores.size(), temperature);
-                        scores.softmaxInPlace(0, scores.size());
+                        int count = scores.temperatureSoftmax(temperature, nonZero);
+                        if (count >= 0 && innerSampler instanceof ToppSampler topP) {
+                            return topP.sampleToken(scores, nonZero, count);
+                        }
                         return innerSampler.sampleToken(scores);
                     };
         }
