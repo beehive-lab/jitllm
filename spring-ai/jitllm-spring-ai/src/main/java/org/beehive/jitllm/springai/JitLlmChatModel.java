@@ -448,7 +448,7 @@ public final class JitLlmChatModel implements ChatModel, AutoCloseable {
                 ChatGenerationMetadata.builder()
                         .finishReason(JitLlmConversions.toSpringFinishReason(result.finishReason()))
                         .build();
-        ChatResponseMetadata metadata =
+        ChatResponseMetadata.Builder metadata =
                 ChatResponseMetadata.builder()
                         .model(this.modelName)
                         .usage(new DefaultUsage(result.promptTokens(), result.generatedTokens()))
@@ -458,10 +458,14 @@ public final class JitLlmChatModel implements ChatModel, AutoCloseable {
                                 result.timings().promptTokensPerSecond())
                         .keyValue(
                                 "generated-tokens-per-second",
-                                result.timings().generatedTokensPerSecond())
-                        .build();
+                                result.timings().generatedTokensPerSecond());
+        if (result.timings().speculative()) {
+            metadata.keyValue("speculative-drafted-tokens", result.timings().draftedTokens())
+                    .keyValue("speculative-accepted-tokens", result.timings().acceptedDraftTokens())
+                    .keyValue("speculative-target-passes", result.timings().targetPasses());
+        }
         return new ChatResponse(
-                List.of(new Generation(message.build(), generationMetadata)), metadata);
+                List.of(new Generation(message.build(), generationMetadata)), metadata.build());
     }
 
     /** The request's options: the prompt's merged over this model's defaults. */
@@ -709,6 +713,8 @@ public final class JitLlmChatModel implements ChatModel, AutoCloseable {
 
         private int contextLength;
 
+        private int speculativeTokens;
+
         private @Nullable String modelName;
 
         private JitLlmChatOptions defaultOptions = JitLlmChatOptions.builder().build();
@@ -802,6 +808,22 @@ public final class JitLlmChatModel implements ChatModel, AutoCloseable {
         }
 
         /**
+         * Speculative decoding: each greedy step drafts up to this many tokens from text the prompt
+         * or answer already holds, and the model checks them in one pass. Pays where the answer
+         * repeats its input (code edits, quoting, extraction); the output is the model's own greedy
+         * choice either way. GPU only, on the families and weight types that verify speculatively;
+         * elsewhere, and for a request with a temperature above 0, each token takes its own pass.
+         * Defaults to {@code 0}, off.
+         *
+         * @param speculativeTokens 1 to 7, or {@code 0} for off
+         * @return this builder
+         */
+        public Builder speculativeTokens(int speculativeTokens) {
+            this.speculativeTokens = speculativeTokens;
+            return this;
+        }
+
+        /**
          * The model name reported in response metadata. Defaults to the model file name.
          *
          * @param modelName the model name
@@ -837,6 +859,9 @@ public final class JitLlmChatModel implements ChatModel, AutoCloseable {
                     this.modelPath != null ^ this.modelUrl != null,
                     "exactly one of modelPath and modelUrl must be set");
             Assert.isTrue(this.contextLength >= 0, "contextLength must not be negative");
+            Assert.isTrue(
+                    this.speculativeTokens >= 0 && this.speculativeTokens <= 7,
+                    "speculativeTokens must be between 0 and 7");
             Path modelFile =
                     this.modelPath != null
                             ? this.modelPath
@@ -846,6 +871,9 @@ public final class JitLlmChatModel implements ChatModel, AutoCloseable {
                     ModelOptions.builder()
                             .contextLength(this.contextLength)
                             .thinkingMode(this.thinking);
+            if (this.speculativeTokens > 0) {
+                options.speculativeTokens(this.speculativeTokens);
+            }
             if (this.onGpu) {
                 // Naming a backend (CUDA, say) makes the engine reject an SDK built for
                 // another; leaving it unset runs on the one the SDK provides.

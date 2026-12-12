@@ -50,6 +50,16 @@ public final class GitHubMetricsRenderer implements MetricsRenderer {
         sb.append(String.format("| eval tokens | %d |%n", s.evalCount()));
         sb.append(String.format("| prompt tokens | %d |%n", s.promptEvalCount()));
         sb.append(String.format("| total tokens | %d |%n", s.totalCount()));
+        if (s.speculative() != null) {
+            sb.append(
+                    String.format(
+                            "| speculative acceptance | %.2f |%n",
+                            s.speculative().acceptanceRate()));
+            sb.append(
+                    String.format(
+                            "| speculative tokens per pass | %.2f |%n",
+                            s.speculative().tokensPerPass()));
+        }
         if (s.tornadoPlanCreationDuration() > 0) {
             sb.append(
                     String.format(

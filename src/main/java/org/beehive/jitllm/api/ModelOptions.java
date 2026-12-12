@@ -76,10 +76,20 @@ public final class ModelOptions {
         this.reasoningEffort = builder.reasoningEffort;
         // Resolved here, not left null and resolved at use: a null that means "read the system
         // properties later" is the same deferred, order-dependent read this task removes.
-        this.executionPolicy =
+        ExecutionPolicy policy =
                 builder.executionPolicy != null
                         ? builder.executionPolicy
                         : ExecutionPolicy.fromSystemProperties();
+        // Speculation is applied on top rather than through executionPolicy(...), so a caller
+        // that only wants it keeps the device's default batching and native libraries.
+        if (builder.speculativeTokens != null) {
+            policy =
+                    ExecutionPolicy.from(policy)
+                            .speculativeTokens(builder.speculativeTokens)
+                            .promptLookup(builder.promptLookupMin, builder.promptLookupMax)
+                            .build();
+        }
+        this.executionPolicy = policy;
         this.defaultExecutionPolicy =
                 builder.executionPolicy == null
                         && System.getProperty("jitllm.withPrefillDecode") == null
@@ -258,8 +268,54 @@ public final class ModelOptions {
         private ThinkingMode thinkingMode = ThinkingMode.DEFAULT;
         private ReasoningEffort reasoningEffort = ReasoningEffort.DEFAULT;
         private int maxConcurrentSessions = 1;
+        private Integer speculativeTokens;
+        private int promptLookupMin = ExecutionPolicy.DEFAULT_PROMPT_LOOKUP_MIN;
+        private int promptLookupMax = ExecutionPolicy.DEFAULT_PROMPT_LOOKUP_MAX;
 
         private Builder() {}
+
+        /**
+         * Speculative decoding: each greedy step proposes up to {@code tokens} tokens by finding
+         * the last few generated tokens earlier in the prompt or output (prompt lookup), and the
+         * model checks them all in one pass. Accepted tokens are the ones greedy decoding picks
+         * anyway, so it pays where the answer repeats its input: code edits, quoting, extraction.
+         *
+         * <p>Applied on top of {@link #executionPolicy}, or of the default one, so setting it
+         * leaves the device's other defaults alone. GPU only, on the families and weight types that
+         * verify speculatively (Llama, Mistral, Qwen2, Qwen3, Phi-3 and Granite; F16 and Q8_0);
+         * elsewhere the model loads and decodes one token per pass. A request that samples
+         * (temperature above 0) decodes one token per pass too.
+         *
+         * @param tokens 1 to {@value ExecutionPolicy#MAX_SPECULATIVE_TOKENS}, or 0 for off (the
+         *     default unless {@code -Djitllm.speculative.tokens} is set)
+         */
+        @Experimental
+        public Builder speculativeTokens(int tokens) {
+            if (tokens < 0 || tokens > ExecutionPolicy.MAX_SPECULATIVE_TOKENS) {
+                throw new IllegalArgumentException(
+                        "speculativeTokens must be between 0 and "
+                                + ExecutionPolicy.MAX_SPECULATIVE_TOKENS
+                                + ": "
+                                + tokens);
+            }
+            this.speculativeTokens = tokens;
+            return this;
+        }
+
+        /**
+         * The n-gram lengths prompt lookup matches, longest first; 2 to 4 unless set. Only read
+         * with {@link #speculativeTokens}.
+         */
+        @Experimental
+        public Builder promptLookup(int min, int max) {
+            if (min < 1 || max < min) {
+                throw new IllegalArgumentException(
+                        "prompt lookup needs 1 <= min <= max, got min " + min + " and max " + max);
+            }
+            this.promptLookupMin = min;
+            this.promptLookupMax = max;
+            return this;
+        }
 
         public Builder contextLength(int contextLength) {
             if (contextLength < 0) {

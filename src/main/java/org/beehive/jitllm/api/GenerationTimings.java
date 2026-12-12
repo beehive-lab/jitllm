@@ -39,6 +39,9 @@ public final class GenerationTimings {
     private final int promptTokens;
     private final int generatedTokens;
     private final int reusedPromptTokens;
+    private final long draftedTokens;
+    private final long acceptedDraftTokens;
+    private final long targetPasses;
 
     public GenerationTimings(
             Duration prefill, Duration decode, int promptTokens, int generatedTokens) {
@@ -55,6 +58,27 @@ public final class GenerationTimings {
             int promptTokens,
             int generatedTokens,
             int reusedPromptTokens) {
+        this(prefill, decode, promptTokens, generatedTokens, reusedPromptTokens, 0, 0, 0);
+    }
+
+    /**
+     * @param draftedTokens tokens speculative decoding proposed; 0 where it did not run
+     * @param acceptedDraftTokens of those, the ones the model accepted
+     * @param targetPasses the model's decode-phase forward passes, verifications included; 0 where
+     *     speculative decoding did not run
+     */
+    public GenerationTimings(
+            Duration prefill,
+            Duration decode,
+            int promptTokens,
+            int generatedTokens,
+            int reusedPromptTokens,
+            long draftedTokens,
+            long acceptedDraftTokens,
+            long targetPasses) {
+        this.draftedTokens = draftedTokens;
+        this.acceptedDraftTokens = acceptedDraftTokens;
+        this.targetPasses = targetPasses;
         this.prefill = prefill == null ? Duration.ZERO : prefill;
         this.decode = decode == null ? Duration.ZERO : decode;
         this.promptTokens = promptTokens;
@@ -69,6 +93,37 @@ public final class GenerationTimings {
      */
     public int reusedPromptTokens() {
         return reusedPromptTokens;
+    }
+
+    /**
+     * Whether this generation decoded speculatively ({@code ModelOptions.Builder#speculativeTokens}
+     * on a plan that verifies, and greedy sampling).
+     */
+    public boolean speculative() {
+        return targetPasses > 0;
+    }
+
+    /** Tokens speculative decoding proposed; 0 where it did not run. */
+    public long draftedTokens() {
+        return draftedTokens;
+    }
+
+    /** Proposed tokens the model accepted: each one a token decoded without its own pass. */
+    public long acceptedDraftTokens() {
+        return acceptedDraftTokens;
+    }
+
+    /** Accepted over proposed, or 0 with nothing proposed. */
+    public double draftAcceptanceRate() {
+        return draftedTokens == 0 ? 0.0 : (double) acceptedDraftTokens / draftedTokens;
+    }
+
+    /**
+     * The model's decode-phase forward passes, verifications included, where speculative decoding
+     * ran; 0 otherwise, where it is one per generated token.
+     */
+    public long targetPasses() {
+        return targetPasses;
     }
 
     /** Time spent consuming the prompt. */
@@ -102,12 +157,17 @@ public final class GenerationTimings {
     @Override
     public String toString() {
         return String.format(
-                "prefill %d tok in %s (%.2f tok/s), decode %d tok in %s (%.2f tok/s)",
-                promptTokens,
-                prefill,
-                promptTokensPerSecond(),
-                generatedTokens,
-                decode,
-                generatedTokensPerSecond());
+                        "prefill %d tok in %s (%.2f tok/s), decode %d tok in %s (%.2f tok/s)",
+                        promptTokens,
+                        prefill,
+                        promptTokensPerSecond(),
+                        generatedTokens,
+                        decode,
+                        generatedTokensPerSecond())
+                + (speculative()
+                        ? String.format(
+                                ", speculative %d of %d drafts accepted in %d passes",
+                                acceptedDraftTokens, draftedTokens, targetPasses)
+                        : "");
     }
 }

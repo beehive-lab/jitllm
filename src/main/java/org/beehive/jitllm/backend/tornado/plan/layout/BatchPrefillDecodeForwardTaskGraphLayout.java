@@ -48,7 +48,28 @@ public record BatchPrefillDecodeForwardTaskGraphLayout(
         int fallbackLayerGraphs,
         int decodeLayerGraphs,
         int prepackingGraphs,
-        int narrowLayerGraphs) {
+        int narrowLayerGraphs,
+        int verifyLayerGraphs,
+        int verifyLogitsGraphs) {
+
+    /** Without a speculative verifier: no verify family and no verify logits graph. */
+    public BatchPrefillDecodeForwardTaskGraphLayout(
+            int N,
+            int batchLayerGraphs,
+            int fallbackLayerGraphs,
+            int decodeLayerGraphs,
+            int prepackingGraphs,
+            int narrowLayerGraphs) {
+        this(
+                N,
+                batchLayerGraphs,
+                fallbackLayerGraphs,
+                decodeLayerGraphs,
+                prepackingGraphs,
+                narrowLayerGraphs,
+                0,
+                0);
+    }
 
     /** The layout as given, with no narrow family. */
     public BatchPrefillDecodeForwardTaskGraphLayout(
@@ -101,6 +122,22 @@ public record BatchPrefillDecodeForwardTaskGraphLayout(
                             + N
                             + ", got "
                             + narrowLayerGraphs);
+        }
+        if (verifyLayerGraphs < 0 || verifyLayerGraphs > N) {
+            throw new IllegalArgumentException(
+                    "verify layer graphs must be between 0 and "
+                            + N
+                            + ", got "
+                            + verifyLayerGraphs);
+        }
+        if (verifyLogitsGraphs != (verifyLayerGraphs > 0 ? 1 : 0)) {
+            throw new IllegalArgumentException(
+                    "a verify family has exactly one verify logits graph, and only a verify family"
+                            + " does: "
+                            + verifyLayerGraphs
+                            + " layer graphs, "
+                            + verifyLogitsGraphs
+                            + " logits graphs");
         }
         if (decodeLayerGraphs < 1 || decodeLayerGraphs > N) {
             throw new IllegalArgumentException(
@@ -176,6 +213,20 @@ public record BatchPrefillDecodeForwardTaskGraphLayout(
      * which is what {@code Configuration.weightBindingFamilies} decides.
      */
     // @formatter:on
+    /**
+     * The verify family's graphs come after the decode logits graph, so a plan without one keeps
+     * every other index, and the verify logits graph can take the vocabulary weights the decode
+     * logits graph uploads.
+     */
+    public int verifyLayerIdx(int g) {
+        return logitsIdx() + 1 + g;
+    }
+
+    /** The verify logits graph, after the verify family's layers. */
+    public int verifyLogitsIdx() {
+        return logitsIdx() + 1 + verifyLayerGraphs;
+    }
+
     public int layerGraphFamilies() {
         return layerFamilyGraphCounts().length;
     }
@@ -188,19 +239,26 @@ public record BatchPrefillDecodeForwardTaskGraphLayout(
      */
     public int[] layerFamilyGraphCounts() {
         return java.util.stream.IntStream.of(
-                        batchLayerGraphs, fallbackLayerGraphs, narrowLayerGraphs, decodeLayerGraphs)
+                        batchLayerGraphs,
+                        fallbackLayerGraphs,
+                        narrowLayerGraphs,
+                        decodeLayerGraphs,
+                        verifyLayerGraphs)
                 .filter(graphs -> graphs > 0)
                 .toArray();
     }
 
-    /** Graphs that are not per-layer: batch activation, decode activation and logits. */
+    /**
+     * Graphs that are not per-layer: batch activation, decode activation and logits, and the verify
+     * logits graph where the plan has a verify family.
+     */
     public int nonLayerGraphs() {
-        return 3;
+        return 3 + verifyLogitsGraphs;
     }
 
     /** The inference graphs, without the prepacking graphs. */
     public int inferenceGraphCount() {
-        return prefillLayerGraphs() + decodeLayerGraphs + nonLayerGraphs();
+        return prefillLayerGraphs() + decodeLayerGraphs + verifyLayerGraphs + nonLayerGraphs();
     }
 
     /** Every graph of the plan: the prepacking graphs and the inference graphs. */

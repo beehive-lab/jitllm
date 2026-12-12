@@ -117,6 +117,34 @@ public final class TornadoBatchPrefillPass {
     }
 
     /**
+     * Speculative verification: stages {@code count} rows, the last accepted token then the drafted
+     * ones, at positions {@code startPos} on, runs them through the plan's verify graphs, and
+     * returns each row's argmax ({@link BatchPrefillDecodePlan#tornadoVMForwardVerify}).
+     *
+     * <p>Row {@code r}'s token is the target's choice for position {@code startPos + r + 1}. The
+     * rows' keys and values are written at their positions whether or not the caller accepts them;
+     * a rejected position lies past the one the caller continues from, so nothing reads it before
+     * it is written again.
+     *
+     * @param count the rows to verify, at most {@link BatchPrefillDecodePlan#verifyRows}; the plan
+     *     launches that many, the rest as padding that writes no key or value
+     */
+    public static int[] verify(
+            Model model,
+            State state,
+            int[] tokens,
+            int startPos,
+            int count,
+            BatchPrefillDecodePlan plan) {
+        if (count < 1 || count > plan.verifyRows()) {
+            throw new IllegalArgumentException(
+                    "verify takes 1 to " + plan.verifyRows() + " rows, got " + count);
+        }
+        stage(model, state, tokens, startPos, count);
+        return plan.tornadoVMForwardVerify();
+    }
+
+    /**
      * Prefills {@code count} tokens from position {@code startPos} in chunks of {@code batch}. A
      * plan that overlaps chunks ({@link BatchPrefillDecodePlan#overlapsPrefillChunks}) is handed
      * them all at once and stages each through {@link #stage} as it gets to it; any other plan

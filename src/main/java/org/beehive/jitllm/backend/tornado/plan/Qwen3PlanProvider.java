@@ -84,6 +84,12 @@ public final class Qwen3PlanProvider implements TornadoPlanProvider {
         return weights == DataType.F16 || NATIVE_QUANTIZED.contains(weights);
     }
 
+    /** F16 and Q8_0: the weights the speculative verifier's projections read. */
+    @Override
+    public boolean speculativeVerification(DataType weights) {
+        return weights == DataType.F16 || weights == DataType.Q8_0;
+    }
+
     /** F16, and every quantized representation a load keeps. */
     @Override
     public Set<DataType> supportedDataTypes() {

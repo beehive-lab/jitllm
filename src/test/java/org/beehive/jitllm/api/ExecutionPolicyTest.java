@@ -242,4 +242,69 @@ public class ExecutionPolicyTest {
         assertTrue(!Overrides.none().withHiddenStateToHost(true).isEmpty());
         assertTrue(!Overrides.none().applyTo(base).hiddenStateToHost());
     }
+
+    /**
+     * Speculation is a policy field the builder, {@code from} and the properties all carry, and
+     * {@code ModelOptions.speculativeTokens} sets it on top of whatever policy the options resolve,
+     * so a caller that only asks for speculation keeps the unchosen default (the device may still
+     * replace it with batched prefill).
+     */
+    @Test
+    public void speculationIsAFieldAndModelOptionsSetItOnTopOfTheDefault() {
+        ExecutionPolicy base = ExecutionPolicy.builder().build();
+        assertEquals(0, base.speculativeTokens());
+        ExecutionPolicy speculative =
+                ExecutionPolicy.builder().speculativeTokens(3).promptLookup(1, 5).build();
+        assertNotEquals(base, speculative);
+        assertEquals(speculative, ExecutionPolicy.from(speculative).build());
+        assertEquals(3, speculative.speculativeTokens());
+        assertEquals(1, speculative.promptLookupMin());
+        assertEquals(5, speculative.promptLookupMax());
+        assertThrows(() -> ExecutionPolicy.builder().speculativeTokens(8).build());
+        assertThrows(() -> ExecutionPolicy.builder().promptLookup(3, 2).build());
+
+        String saved = System.getProperty(ExecutionPolicy.SPECULATIVE_TOKENS_PROPERTY);
+        System.setProperty(ExecutionPolicy.SPECULATIVE_TOKENS_PROPERTY, "4");
+        try {
+            assertEquals(4, ExecutionPolicy.fromSystemProperties().speculativeTokens());
+        } finally {
+            if (saved == null) {
+                System.clearProperty(ExecutionPolicy.SPECULATIVE_TOKENS_PROPERTY);
+            } else {
+                System.setProperty(ExecutionPolicy.SPECULATIVE_TOKENS_PROPERTY, saved);
+            }
+        }
+
+        ModelOptions options = ModelOptions.builder().speculativeTokens(2).build();
+        assertEquals(2, options.executionPolicy().speculativeTokens());
+        assertEquals(
+                "every other field is the properties-derived default",
+                ExecutionPolicy.from(ExecutionPolicy.fromSystemProperties())
+                        .speculativeTokens(2)
+                        .build(),
+                options.executionPolicy());
+        assertTrue(
+                "asking for speculation alone leaves the device free to choose batching",
+                options.usesDefaultExecutionPolicy());
+        ExecutionPolicy chosen =
+                ExecutionPolicy.builder().samplingResidency(SamplingResidency.DEVICE).build();
+        assertEquals(
+                ExecutionPolicy.from(chosen).speculativeTokens(5).build(),
+                ModelOptions.builder()
+                        .executionPolicy(chosen)
+                        .speculativeTokens(5)
+                        .build()
+                        .executionPolicy());
+        assertThrows(() -> ModelOptions.builder().speculativeTokens(8));
+        assertThrows(() -> ModelOptions.builder().promptLookup(0, 4));
+    }
+
+    private static void assertThrows(Runnable runnable) {
+        try {
+            runnable.run();
+            fail("expected an IllegalArgumentException");
+        } catch (IllegalArgumentException expected) {
+            // what the bound says
+        }
+    }
 }

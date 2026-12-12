@@ -39,6 +39,12 @@ import org.beehive.jitllm.runtime.tensor.DataType;
 /** Phi3's plan components. */
 public final class Phi3PlanProvider implements TornadoPlanProvider {
 
+    /** F16 and Q8_0: the weights the speculative verifier's projections read. */
+    @Override
+    public boolean speculativeVerification(DataType weights) {
+        return weights == DataType.F16 || weights == DataType.Q8_0;
+    }
+
     private static final ArchitectureId ID = ArchitectureId.of("phi3");
 
     @Override

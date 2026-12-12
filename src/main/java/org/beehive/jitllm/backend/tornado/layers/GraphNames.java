@@ -38,6 +38,9 @@ public final class GraphNames {
     /** The vocabulary projection graph. */
     public static final String LOGITS = "logits";
 
+    /** The speculative verifier's per-row logits and argmax ({@link VerifyLogitsTaskGraph}). */
+    public static final String VERIFY_LOGITS = "verifyLogits";
+
     /** A single-token or decode layer graph. */
     public static String layer(int index) {
         return "layer_" + index;

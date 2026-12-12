@@ -102,6 +102,29 @@ public final class ExecutionPolicy {
     private final boolean nativeLibraries;
     private final DecodedProjections decodedProjections;
     private final boolean hiddenStateToHost;
+    private final int speculativeTokens;
+    private final int promptLookupMin;
+    private final int promptLookupMax;
+
+    /** Proposed tokens per decode step; 0 turns speculative decoding off. */
+    public static final String SPECULATIVE_TOKENS_PROPERTY = "jitllm.speculative.tokens";
+
+    /** The shortest n-gram the prompt-lookup drafter matches. */
+    public static final String PROMPT_LOOKUP_MIN_PROPERTY = "jitllm.speculative.promptLookupMin";
+
+    /** The longest n-gram the prompt-lookup drafter matches, tried first. */
+    public static final String PROMPT_LOOKUP_MAX_PROPERTY = "jitllm.speculative.promptLookupMax";
+
+    /**
+     * The most tokens a speculative step may propose: with the last token, the rows one
+     * verification covers, which the verifier's per-row projections bound at eight.
+     */
+    public static final int MAX_SPECULATIVE_TOKENS = 7;
+
+    /** The prompt-lookup n-gram lengths when none is chosen: vLLM's. */
+    public static final int DEFAULT_PROMPT_LOOKUP_MIN = 2;
+
+    public static final int DEFAULT_PROMPT_LOOKUP_MAX = 4;
 
     private ExecutionPolicy(
             PhaseStrategy phaseStrategy,
@@ -112,8 +135,28 @@ public final class ExecutionPolicy {
             boolean scalarFp16KeyValueReads,
             boolean nativeLibraries,
             DecodedProjections decodedProjections,
-            boolean hiddenStateToHost) {
+            boolean hiddenStateToHost,
+            int speculativeTokens,
+            int promptLookupMin,
+            int promptLookupMax) {
         this.hiddenStateToHost = hiddenStateToHost;
+        if (speculativeTokens < 0 || speculativeTokens > MAX_SPECULATIVE_TOKENS) {
+            throw new IllegalArgumentException(
+                    "speculativeTokens must be between 0 and "
+                            + MAX_SPECULATIVE_TOKENS
+                            + ": "
+                            + speculativeTokens);
+        }
+        if (promptLookupMin < 1 || promptLookupMax < promptLookupMin) {
+            throw new IllegalArgumentException(
+                    "prompt lookup needs 1 <= min <= max, got min "
+                            + promptLookupMin
+                            + " and max "
+                            + promptLookupMax);
+        }
+        this.speculativeTokens = speculativeTokens;
+        this.promptLookupMin = promptLookupMin;
+        this.promptLookupMax = promptLookupMax;
         this.nativeLibraries = nativeLibraries;
         this.decodedProjections = Objects.requireNonNull(decodedProjections, "decodedProjections");
         this.packedHalf2Attention = packedHalf2Attention;
@@ -157,7 +200,9 @@ public final class ExecutionPolicy {
                 .scalarFp16KeyValueReads(base.scalarFp16KeyValueReads)
                 .nativeLibraries(base.nativeLibraries)
                 .decodedProjections(base.decodedProjections)
-                .hiddenStateToHost(base.hiddenStateToHost);
+                .hiddenStateToHost(base.hiddenStateToHost)
+                .speculativeTokens(base.speculativeTokens)
+                .promptLookup(base.promptLookupMin, base.promptLookupMax);
     }
 
     /**
@@ -187,6 +232,10 @@ public final class ExecutionPolicy {
                 .scalarFp16KeyValueReads(Boolean.getBoolean("jitllm.kvcache.fp16.scalar"))
                 .nativeLibraries(nativeLibrariesFromProperties())
                 .decodedProjections(decodedProjectionsFromProperties())
+                .speculativeTokens(Integer.getInteger(SPECULATIVE_TOKENS_PROPERTY, 0))
+                .promptLookup(
+                        Integer.getInteger(PROMPT_LOOKUP_MIN_PROPERTY, DEFAULT_PROMPT_LOOKUP_MIN),
+                        Integer.getInteger(PROMPT_LOOKUP_MAX_PROPERTY, DEFAULT_PROMPT_LOOKUP_MAX))
                 .build();
     }
 
@@ -311,6 +360,29 @@ public final class ExecutionPolicy {
         return hiddenStateToHost;
     }
 
+    /**
+     * How many tokens a greedy decode step proposes from earlier text (prompt lookup) for the model
+     * to check in one pass; 0, the default, decodes one token per pass.
+     *
+     * <p>A plan-shaping choice: the GPU plan builds its verifier for this many rows when it is
+     * built, on the families and weight types that verify speculatively (a plan that cannot logs
+     * why and decodes plainly). Only greedy sampling speculates; a request that samples falls back
+     * to one token per pass on the same plan.
+     */
+    public int speculativeTokens() {
+        return speculativeTokens;
+    }
+
+    /** The shortest n-gram the prompt-lookup drafter matches; 2 unless set. */
+    public int promptLookupMin() {
+        return promptLookupMin;
+    }
+
+    /** The longest n-gram the prompt-lookup drafter matches, tried first; 4 unless set. */
+    public int promptLookupMax() {
+        return promptLookupMax;
+    }
+
     @Override
     public boolean equals(Object other) {
         if (this == other) {
@@ -327,7 +399,10 @@ public final class ExecutionPolicy {
                 && scalarFp16KeyValueReads == that.scalarFp16KeyValueReads
                 && nativeLibraries == that.nativeLibraries
                 && decodedProjections == that.decodedProjections
-                && hiddenStateToHost == that.hiddenStateToHost;
+                && hiddenStateToHost == that.hiddenStateToHost
+                && speculativeTokens == that.speculativeTokens
+                && promptLookupMin == that.promptLookupMin
+                && promptLookupMax == that.promptLookupMax;
     }
 
     @Override
@@ -341,7 +416,10 @@ public final class ExecutionPolicy {
                 scalarFp16KeyValueReads,
                 nativeLibraries,
                 decodedProjections,
-                hiddenStateToHost);
+                hiddenStateToHost,
+                speculativeTokens,
+                promptLookupMin,
+                promptLookupMax);
     }
 
     @Override
@@ -363,6 +441,14 @@ public final class ExecutionPolicy {
                 + ", decodedProjections="
                 + decodedProjections
                 + (hiddenStateToHost ? ", hiddenStateToHost=true" : "")
+                + (speculativeTokens > 0
+                        ? ", speculativeTokens="
+                                + speculativeTokens
+                                + ", promptLookup="
+                                + promptLookupMin
+                                + ".."
+                                + promptLookupMax
+                        : "")
                 + "]";
     }
 
@@ -377,8 +463,27 @@ public final class ExecutionPolicy {
         private boolean nativeLibraries;
         private DecodedProjections decodedProjections = DecodedProjections.BACKEND;
         private boolean hiddenStateToHost;
+        private int speculativeTokens;
+        private int promptLookupMin = DEFAULT_PROMPT_LOOKUP_MIN;
+        private int promptLookupMax = DEFAULT_PROMPT_LOOKUP_MAX;
 
         private Builder() {}
+
+        /**
+         * Speculative decoding with prompt-lookup drafts: up to {@code tokens} (1 to {@value
+         * #MAX_SPECULATIVE_TOKENS}) proposed per greedy step; 0, the default, turns it off.
+         */
+        public Builder speculativeTokens(int tokens) {
+            this.speculativeTokens = tokens;
+            return this;
+        }
+
+        /** The n-gram lengths prompt lookup matches, longest first; 2 to 4 by default. */
+        public Builder promptLookup(int min, int max) {
+            this.promptLookupMin = min;
+            this.promptLookupMax = max;
+            return this;
+        }
 
         /** Copy the final-normalised hidden state to the host each step; off by default. */
         public Builder hiddenStateToHost(boolean hiddenStateToHost) {
@@ -445,7 +550,10 @@ public final class ExecutionPolicy {
                     scalarFp16KeyValueReads,
                     nativeLibraries,
                     decodedProjections,
-                    hiddenStateToHost);
+                    hiddenStateToHost,
+                    speculativeTokens,
+                    promptLookupMin,
+                    promptLookupMax);
         }
     }
 

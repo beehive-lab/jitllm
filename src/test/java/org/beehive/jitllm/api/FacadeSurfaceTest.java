@@ -121,6 +121,8 @@ public class FacadeSurfaceTest {
                         "thinkingMode",
                         "reasoningEffort",
                         "maxConcurrentSessions",
+                        "speculativeTokens",
+                        "promptLookup",
                         "build"),
                 builderMethods);
 

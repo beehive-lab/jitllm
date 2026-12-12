@@ -17,6 +17,8 @@
  */
 package org.beehive.jitllm.auxiliary.metrics;
 
+import org.beehive.jitllm.inference.speculative.SpeculativeStats;
+
 /**
  * Immutable snapshot of all performance metrics for a single inference run.
  *
@@ -42,7 +44,9 @@ public record RunMetricsSnapshot(
         int totalCount,
         double promptEvalRate,
         double evalRate,
-        double totalRate) {
+        double totalRate,
+        // speculative decoding's counts; null when the run did not decode speculatively
+        SpeculativeStats speculative) {
     public static RunMetricsSnapshot of(
             long totalDuration,
             long loadDuration,
@@ -58,6 +62,41 @@ public record RunMetricsSnapshot(
             String executionCombination,
             Boolean executionQualified,
             String executionOverride) {
+        return of(
+                totalDuration,
+                loadDuration,
+                promptEvalCount,
+                promptEvalDuration,
+                evalCount,
+                evalDuration,
+                hasPrefillPhase,
+                tornadoPlanCreationDuration,
+                tornadoJitDuration,
+                tornadoReadOnlyWeightsCopyInDuration,
+                executionPath,
+                executionCombination,
+                executionQualified,
+                executionOverride,
+                null);
+    }
+
+    /** {@link #of} with speculative decoding's counts, null for a run without them. */
+    public static RunMetricsSnapshot of(
+            long totalDuration,
+            long loadDuration,
+            int promptEvalCount,
+            long promptEvalDuration,
+            int evalCount,
+            long evalDuration,
+            boolean hasPrefillPhase,
+            long tornadoPlanCreationDuration,
+            long tornadoJitDuration,
+            long tornadoReadOnlyWeightsCopyInDuration,
+            String executionPath,
+            String executionCombination,
+            Boolean executionQualified,
+            String executionOverride,
+            SpeculativeStats speculative) {
 
         int totalCount = promptEvalCount + evalCount;
         double promptEvalRate = tokensPerSecond(promptEvalCount, promptEvalDuration);
@@ -82,7 +121,8 @@ public record RunMetricsSnapshot(
                 totalCount,
                 promptEvalRate,
                 evalRate,
-                totalRate);
+                totalRate,
+                speculative);
     }
 
     private static double tokensPerSecond(int tokens, long durationNs) {

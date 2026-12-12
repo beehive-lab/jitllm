@@ -69,7 +69,7 @@ import uk.ac.manchester.tornado.api.types.arrays.TornadoNativeArray;
 public final class PrefillFamily {
 
     /** Outside a batched-prefill build: plain graphs, no narrow family. */
-    private static final PrefillFamily PLAIN = new PrefillFamily(null, null, 0);
+    private static final PrefillFamily PLAIN = new PrefillFamily(null, null, 0, "");
 
     /** The primary family; null for the primary itself. */
     private final PrefillFamily primaryFamily;
@@ -93,26 +93,46 @@ public final class PrefillFamily {
     private final Set<Object> bound = Collections.newSetFromMap(new IdentityHashMap<>());
     private int narrowGraphs;
 
+    /** What a narrow family's graph names carry: {@code Narrow}, or {@code Verify}. */
+    private final String label;
+
     private PrefillFamily(
             PrefillFamily primaryFamily,
             BatchPrefillTransformerLayerTaskGraphs primaryLayers,
-            int rows) {
+            int rows,
+            String label) {
         this.primaryFamily = primaryFamily;
         this.primaryLayers = primaryLayers;
         this.rows = rows;
+        this.label = label;
     }
 
     /** A plan's primary family. */
     public static PrefillFamily primary() {
-        return new PrefillFamily(null, null, 0);
+        return new PrefillFamily(null, null, 0, "");
     }
 
     /** The narrow family of this primary, {@code rows} wide, over {@code layers}, its layers. */
     public PrefillFamily narrow(int rows, BatchPrefillTransformerLayerTaskGraphs layers) {
+        return narrowed(rows, layers, "Narrow");
+    }
+
+    /**
+     * The speculative verifier's family of this primary: a narrow family {@code rows} wide, at most
+     * {@link org.beehive.jitllm.backend.tornado.kernels.TransformerSkinnyKernels#MAX_ROWS}, whose
+     * graphs are named {@code batchPrefillVerifyLayer_3}. Built beside the narrow family, not
+     * instead of it, so a prompt's prefill is unchanged.
+     */
+    public PrefillFamily verify(int rows, BatchPrefillTransformerLayerTaskGraphs layers) {
+        return narrowed(rows, layers, "Verify");
+    }
+
+    private PrefillFamily narrowed(
+            int rows, BatchPrefillTransformerLayerTaskGraphs layers, String label) {
         if (primaryFamily != null || this == PLAIN) {
             throw new IllegalStateException("a narrow family is made from a plan's primary");
         }
-        return new PrefillFamily(this, layers, rows);
+        return new PrefillFamily(this, layers, rows, label);
     }
 
     /**
@@ -173,7 +193,7 @@ public final class PrefillFamily {
 
     /** The name in this family of a primary graph: {@code batchPrefillNarrowLayer_3}. */
     public String name(String primaryName) {
-        return isNarrow() ? primaryName.replace("Layer_", "NarrowLayer_") : primaryName;
+        return isNarrow() ? primaryName.replace("Layer_", label + "Layer_") : primaryName;
     }
 
     /** {@link GraphNames#batchPrefillLayer} in this family: {@code batchPrefillNarrowLayer_3}. */
@@ -205,7 +225,7 @@ public final class PrefillFamily {
             graphs.put(primaryName, graph);
             return graph;
         }
-        if (primaryName.contains("NarrowLayer_")) {
+        if (primaryName.contains("NarrowLayer_") || primaryName.contains("VerifyLayer_")) {
             throw new IllegalArgumentException(
                     primaryName + " is a narrow graph's name; pass the primary graph's");
         }
@@ -224,6 +244,19 @@ public final class PrefillFamily {
     public <T> T own(T array) {
         if (isNarrow()) {
             own.add(array);
+        }
+        return array;
+    }
+
+    /**
+     * {@link #own}, for code that has the graph rather than the family: {@code array} is the
+     * family's own where {@code graph} is a narrow or verify graph, and passes through otherwise.
+     * Example: the verifier's projections quantize each row's activation into scratch sized to its
+     * rows, which the primary family has no use for.
+     */
+    public static <T> T own(TaskGraph graph, T array) {
+        if (graph instanceof NarrowGraph narrow) {
+            narrow.family.own.add(array);
         }
         return array;
     }

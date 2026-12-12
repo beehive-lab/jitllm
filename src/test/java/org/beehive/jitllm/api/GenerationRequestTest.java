@@ -18,6 +18,7 @@
 package org.beehive.jitllm.api;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
@@ -136,6 +137,24 @@ public class GenerationRequestTest {
                 0.0,
                 untimed.generatedTokensPerSecond(),
                 1e-9);
+    }
+
+    @Test
+    public void timingsReportWhatSpeculativeDecodingDid() {
+        GenerationTimings plain =
+                new GenerationTimings(Duration.ofMillis(100), Duration.ofMillis(500), 21, 64);
+        assertFalse(plain.speculative());
+        assertEquals(0.0, plain.draftAcceptanceRate(), 0.0);
+
+        GenerationTimings speculative =
+                new GenerationTimings(
+                        Duration.ofMillis(100), Duration.ofMillis(300), 21, 64, 0, 40, 30, 34);
+        assertTrue(speculative.speculative());
+        assertEquals(40, speculative.draftedTokens());
+        assertEquals(30, speculative.acceptedDraftTokens());
+        assertEquals(34, speculative.targetPasses());
+        assertEquals(0.75, speculative.draftAcceptanceRate(), 1e-9);
+        assertTrue(speculative.toString().contains("30 of 40 drafts accepted in 34 passes"));
     }
 
     @Test

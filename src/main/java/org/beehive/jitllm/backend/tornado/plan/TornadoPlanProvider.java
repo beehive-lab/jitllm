@@ -75,6 +75,16 @@ public interface TornadoPlanProvider {
     }
 
     /**
+     * Whether this family's batched plan builds a speculative verifier for {@code weights}: its
+     * layers project through {@code SkinnyMatMul} at a few rows, and its whole sequence state is
+     * the key/value cache, so rejecting drafts is a position rewind. A family with recurrent state
+     * would need a snapshot instead.
+     */
+    default boolean speculativeVerification(DataType weights) {
+        return false;
+    }
+
+    /**
      * The <b>model-wide</b> weight representations this provider builds plan components for.
      *
      * <p>Provider admission, and nothing else. It answers "given a model whose weights report this

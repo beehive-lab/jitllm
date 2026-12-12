@@ -66,6 +66,23 @@ public interface BatchPrefillDecodePlan extends TornadoVMMasterPlan {
     }
 
     /**
+     * The rows of the plan's speculative verifier, or 0 when it has none: the last token and the
+     * drafted ones after it, which {@link #tornadoVMForwardVerify} runs in one pass.
+     */
+    default int verifyRows() {
+        return 0;
+    }
+
+    /**
+     * Runs the staged rows through the verify graphs and returns each row's argmax: the token the
+     * target puts after that row's position. The rows' keys and values are written to the cache
+     * like a prefill chunk's; the caller rewinds its position past any it rejects.
+     */
+    default int[] tornadoVMForwardVerify() {
+        throw new UnsupportedOperationException("this plan has no speculative verifier");
+    }
+
+    /**
      * Whether this plan runs a prompt's chunks overlapped, a later one starting before an earlier
      * one has finished: a pipeline, whose first device takes the next chunk while the next device
      * still works on the previous one.

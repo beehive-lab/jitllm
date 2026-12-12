@@ -445,6 +445,13 @@ class LlamaRunner:
         if args.no_batch_prefill:
             cmd.append("-Djitllm.withPrefillDecode=false")
 
+        if args.num_speculative_tokens:
+            cmd.append(f"-Djitllm.speculative.tokens={args.num_speculative_tokens}")
+            if args.prompt_lookup_min is not None:
+                cmd.append(f"-Djitllm.speculative.promptLookupMin={args.prompt_lookup_min}")
+            if args.prompt_lookup_max is not None:
+                cmd.append(f"-Djitllm.speculative.promptLookupMax={args.prompt_lookup_max}")
+
         if args.cuda_graphs:
             cmd.append("-Djitllm.cudaGraphs=true")
         elif args.no_cuda_graphs:
@@ -1102,8 +1109,25 @@ def parse_cli_args(argv):
             parser.error("--continuous-batching requires --gpu")
         if batching and args.with_native_libraries:
             parser.error("continuous batching has no native-library implementation; drop --with-native-libraries")
+        if batching and args.num_speculative_tokens:
+            parser.error("continuous batching does not verify speculatively yet; drop --num-speculative-tokens")
         if batching and (args.with_prefill_decode or args.batch_prefill_size is not None or args.cuda_graphs):
             parser.error("continuous batching does not support --with-prefill-decode, --batch-prefill-size, or --cuda-graphs")
+    if args.num_speculative_tokens is not None:
+        if not 1 <= args.num_speculative_tokens <= 7:
+            parser.error("--num-speculative-tokens takes 1 to 7")
+        if not args.use_gpu:
+            parser.error("--num-speculative-tokens verifies drafts on the GPU; add --gpu")
+        if mode == "bench":
+            parser.error("--num-speculative-tokens applies to run, chat and serve")
+        if args.no_batch_prefill:
+            parser.error("--num-speculative-tokens verifies on the batched prefill graphs; drop --no-batch-prefill")
+    if (args.prompt_lookup_min is not None or args.prompt_lookup_max is not None) and not args.num_speculative_tokens:
+        parser.error("--prompt-lookup-min/--prompt-lookup-max configure --num-speculative-tokens")
+    lookup_min = args.prompt_lookup_min if args.prompt_lookup_min is not None else 2
+    lookup_max = args.prompt_lookup_max if args.prompt_lookup_max is not None else 4
+    if args.num_speculative_tokens and not 1 <= lookup_min <= lookup_max:
+        parser.error("prompt lookup needs 1 <= --prompt-lookup-min <= --prompt-lookup-max")
     if args.print_taskgraph_chain and not args.use_gpu:
         parser.error("--print-taskgraph-chain describes the accelerator plan; add --gpu")
     if mode in {"serve", "bench"} and (args.prompt is not None or args.system_prompt is not None or args.max_new_tokens is not None):
@@ -1189,6 +1213,16 @@ def create_parser(command=None) -> argparse.ArgumentParser:
     engine.add_argument("--no-batch-prefill", dest="no_batch_prefill", action="store_true",
                         help="Read the prompt one token at a time on GPU (default: batched prefill, "
                              "512 tokens per step, where the model supports it)")
+    engine.add_argument("--num-speculative-tokens", dest="num_speculative_tokens", type=int, default=None,
+                        metavar="K",
+                        help="Speculative decoding: draft up to K tokens per step by prompt lookup (n-gram "
+                             "matching against the prompt and the output so far) and verify them in one "
+                             "GPU pass; greedy output is unchanged (run, chat, serve; --gpu; 1-7; "
+                             "Llama, Mistral, Qwen2, Qwen3, Phi-3, Granite; F16 and Q8_0; default: off)")
+    engine.add_argument("--prompt-lookup-min", dest="prompt_lookup_min", type=int, default=None, metavar="N",
+                        help="Shortest n-gram the speculative drafter matches (default: 2)")
+    engine.add_argument("--prompt-lookup-max", dest="prompt_lookup_max", type=int, default=None, metavar="N",
+                        help="Longest n-gram the speculative drafter matches, tried first (default: 4)")
     engine.add_argument("--verbose", "-v", action="store_true",
                         help="Show the startup configuration, initialization timings and detailed diagnostics on stderr")
     engine.add_argument("--show-command", action="store_true",

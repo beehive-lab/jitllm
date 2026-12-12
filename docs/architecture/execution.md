@@ -243,6 +243,59 @@ decoding so a multi-byte character is never split across events. The callback ru
 **outside** the invocation lock: the boundary copies results out, releases, and only then
 runs caller code.
 
+### Speculative decoding
+
+`--num-speculative-tokens K` (1 to 7) decodes greedily with fewer target passes. Each step, a
+**drafter** proposes up to `K` tokens; the target runs the last token and the drafts in **one**
+pass and returns its argmax after each; drafts are accepted while they match, and the target's
+own token follows the last accepted one (`inference/speculative/SpeculativeDecodeLoop`). Every
+emitted token is the target's choice, so the output is greedy decoding's.
+
+- **Drafter.** Prompt lookup (`NgramDrafter`, vLLM's `ngram` method): what followed the latest
+  earlier occurrence of the last `n` tokens of this turn's prompt and output, `n` from
+  `--prompt-lookup-max` (4) down to `--prompt-lookup-min` (2). No model, no device memory. It
+  is right where the output repeats its input — an edit that copies most of the code it was
+  given, an answer that quotes its context — and finds nothing elsewhere, when the step is a
+  plain decode and costs what it always did.
+- **Verifier.** A third prefill family beside the primary and the narrow one, `K + 1` rows
+  wide (`PrefillFamily.verify`, graphs `batchPrefillVerifyLayer_i`), and a logits graph that
+  norms, projects and argmaxes each row on the device (`VerifyLogitsTaskGraph`). Only the
+  `K + 1` token ids come back. Both sit after the decode logits graph, so a plan without them
+  keeps every graph index. The family's projections are `SkinnyMatMul`: a family at most
+  eight rows wide reads each weight once for all rows (`TransformerSkinnyKernels`) instead of
+  padding to a 128-row tensor-core tile, which made a pass over five rows cost 3.5x (Q8_0) to
+  4.5x (FP16) a decode step on Llama-3.2-1B.
+  Q8_0 in the file's layout runs as decode does: each row's activation quantized to 32-byte
+  blocks, then `dp4a` over the raw weight bytes (`skinnyMatMulQ8_0DP4A`); end to end that is
+  0% to 7% faster than the floating-point kernel on Llama-1B, Qwen3-1.7B, Phi-3.1 and Granite
+  Q8_0.
+- **Rollback is a position.** The rows write their keys and values like a prefill chunk's.
+  The next step feeds the target's token at the position after the last accepted one, and
+  every rejected row lies at or past it, so it is written again before anything reads it.
+  That only holds where the key/value cache is the whole sequence state: the attention-only
+  families, whose providers opt in through `TornadoPlanProvider.speculativeVerification`.
+  A family with recurrent state (`qwen35`, `lfm2`, `qwen4exp`) would need a snapshot.
+- **Choosing it.** `--num-speculative-tokens K` on the launcher, the
+  `jitllm.speculative.*` properties, or `ModelOptions.builder().speculativeTokens(K)` in the
+  library (`ExecutionPolicy.speculativeTokens` underneath), which the Spring AI starter exposes
+  as `spring.ai.jitllm.chat.speculative-tokens`. The plan is built for `K + 1` rows when the
+  model loads. `GenerationTimings` reports what it did per request: `draftedTokens()`,
+  `acceptedDraftTokens()` and `targetPasses()`.
+- **Backoff.** A verification whose drafts are all rejected costs more than the decode step it
+  replaces. After one, the drafter sits out the next step, then two, four, up to 16 after a
+  run of them; an accepted draft resets it.
+- **Where it applies.** GPU, `BATCH_PREFILL_DECODE`, tensor cores, Llama, Mistral (and
+  Devstral), Qwen2 (and the DeepSeek-R1 Qwen distills), Qwen3, Phi-3 and Granite with F16 or
+  Q8_0 weights, and greedy sampling. A temperature, a penalty or a logits processor keeps
+  the plain loop and says so once; a plan for another family logs why it built no verify
+  family (`speculative verify family: none, ...`). Continuous batching does not verify
+  speculatively yet.
+
+The verifier computes the same function as decode through different kernels, so at a
+position whose top two logits nearly tie the two can choose differently, as a batched prefill
+already can. `SpeculativeVerifyAccelTest` checks each verify row against decode's argmax on
+real models and skips positions closer than 0.25.
+
 ## Sampling
 
 Sampling is an operation, so it may execute on the device. `SamplingResidency` chooses:

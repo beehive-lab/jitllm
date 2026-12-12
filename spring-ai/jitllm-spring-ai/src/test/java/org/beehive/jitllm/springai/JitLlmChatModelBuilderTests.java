@@ -46,6 +46,24 @@ class JitLlmChatModelBuilderTests {
     }
 
     @Test
+    void speculativeTokensOutsideOneToSevenAreRejectedBeforeLoading() {
+        assertThatIllegalArgumentException()
+                .isThrownBy(
+                        () ->
+                                JitLlmChatModel.builder()
+                                        .modelPath(Path.of("model.gguf"))
+                                        .speculativeTokens(8)
+                                        .build());
+        assertThatIllegalArgumentException()
+                .isThrownBy(
+                        () ->
+                                JitLlmChatModel.builder()
+                                        .modelPath(Path.of("model.gguf"))
+                                        .speculativeTokens(-1)
+                                        .build());
+    }
+
+    @Test
     void anOverBudgetModelIsReportedWithWhatToChange() {
         MemoryPlan plan =
                 new MemoryPlan(
