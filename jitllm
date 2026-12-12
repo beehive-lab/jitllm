@@ -1218,7 +1218,7 @@ def create_parser(command=None) -> argparse.ArgumentParser:
                         help="Speculative decoding: draft up to K tokens per step by prompt lookup (n-gram "
                              "matching against the prompt and the output so far) and verify them in one "
                              "GPU pass; greedy output is unchanged (run, chat, serve; --gpu; 1-7; "
-                             "Llama and Qwen3, F16 and Q8_0; default: off)")
+                             "Llama, Mistral, Qwen2, Qwen3, Phi-3, Granite; F16 and Q8_0; default: off)")
     engine.add_argument("--prompt-lookup-min", dest="prompt_lookup_min", type=int, default=None, metavar="N",
                         help="Shortest n-gram the speculative drafter matches (default: 2)")
     engine.add_argument("--prompt-lookup-max", dest="prompt_lookup_max", type=int, default=None, metavar="N",

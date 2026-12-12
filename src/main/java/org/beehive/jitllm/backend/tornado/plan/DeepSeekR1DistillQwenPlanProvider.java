@@ -39,6 +39,12 @@ import org.beehive.jitllm.runtime.tensor.DataType;
 /** DeepSeek-R1-Distill-Qwen's plan components: Qwen2's, under its own identity. */
 public final class DeepSeekR1DistillQwenPlanProvider implements TornadoPlanProvider {
 
+    /** F16 and Q8_0: the weights the speculative verifier's projections read. */
+    @Override
+    public boolean speculativeVerification(DataType weights) {
+        return weights == DataType.F16 || weights == DataType.Q8_0;
+    }
+
     private static final ArchitectureId ID = ArchitectureId.of("deepseek-r1-distill-qwen");
 
     @Override

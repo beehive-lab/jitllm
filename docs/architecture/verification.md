@@ -393,9 +393,17 @@ aside a device default that would have run.
   128-row tensor-core attention. Default off.
 - **Speculative greedy output can part from plain greedy output at near-ties.** The verifier
   is the same model through other kernels; on Q8_0, decode quantizes its activations and the
-  verifier does not. `SpeculativeVerifyAccelTest` decodes 300 tokens both ways: Llama-1B F16
-  is identical on both prompts, and every place the others part, decode's own logits for the
-  two tokens are within 0.08 (0.005 to 0.074 measured); it fails a part wider than 0.25.
+  verifier does not. `SpeculativeVerifyAccelTest` decodes 300 tokens both ways: the F16
+  models (Llama-1B, Mistral-7B, Phi-3-mini, DeepSeek-R1-Distill-Qwen-1.5B) are identical on
+  both prompts. Where the Q8_0 ones part, decode's own logits for the two tokens are within
+  0.08 (0.005 to 0.074 measured), except Granite-3.3-2B, whose logits are near 1000: it parts at
+  6.0 (0.6%), and at each such place probed, a CPU pass with FP32 activations chose the
+  verifier's token, not decode's. The test fails a part wider than 0.25 plus 1% of the top
+  logit.
+- **Speculative decoding on more families.** Mistral-7B F16 1.94x (code edit) and 2.28x
+  (quote), Phi-3-mini F16 1.40x and 2.30x, Phi-3.1-mini Q8_0 1.15x and 1.73x, Granite-3.3-2B
+  Q8_0 1.05x and 1.81x; free-form stories 0.99x to 1.02x (median of three, 300 tokens, RTX
+  4090). DeepSeek-R1-Distill-Qwen-1.5B thinks first and gains 1.00x to 1.03x, as Qwen3 does.
 - **Consecutive `qwen35` tool results become separate user turns.** The template puts them in
   one, `ConversationEncoder` encodes one turn per result. No difference for a single result;
   merging needs a batched entry point on the shared encoder, which would change every family.

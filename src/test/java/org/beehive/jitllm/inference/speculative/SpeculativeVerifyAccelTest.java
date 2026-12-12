@@ -48,13 +48,26 @@ import org.junit.Test;
  *
  * <p>The verifier and decode compute the same function through different kernels (FP16 activations
  * and per-row projections against decode's own), so a position whose top two logits are closer than
- * {@link #TIE_MARGIN} may legitimately go either way. Those positions are counted and reported, not
- * asserted.
+ * {@link #TIE_MARGIN} plus {@link #RELATIVE_TIE} of the top logit may legitimately go either way.
+ * Those positions are counted and reported, not asserted.
  */
 // @formatter:on
 public class SpeculativeVerifyAccelTest {
 
     private static final float TIE_MARGIN = 0.25f;
+
+    /**
+     * The part of a tie that scales with the logits. Granite-3.3-2B's logits are near 1000, and
+     * there a Q8_0 decode, which quantizes its activations, parted from the verifier at margins up
+     * to 4.8 (0.5%): a CPU forward pass with FP32 activations chose the verifier's token at each.
+     */
+    private static final float RELATIVE_TIE = 0.01f;
+
+    /** Whether two tokens {@code margin} apart, the better at {@code top}, nearly tie. */
+    private static boolean tie(float margin, float top) {
+        return margin < TIE_MARGIN + RELATIVE_TIE * Math.abs(top);
+    }
+
     private static final int DRAFTED = 3;
     private static final int CONTINUATION = 24;
 
@@ -127,6 +140,7 @@ public class SpeculativeVerifyAccelTest {
         TornadoBatchPrefillPass.batchPrefill(model, state, head, 0, head.length, plan);
         List<Integer> sequence = new ArrayList<>(List.of(prompt.get(n - 1)));
         List<Float> margins = new ArrayList<>();
+        List<Float> tops = new ArrayList<>();
         for (int step = 0; step < CONTINUATION; step++) {
             int pos = n - 1 + step;
             Logits logits =
@@ -146,6 +160,7 @@ public class SpeculativeVerifyAccelTest {
             }
             sequence.add(argmax);
             margins.add(best - second);
+            tops.add(best);
         }
 
         // Windows of the continuation through the verifier: row r names sequence[w + r + 1].
@@ -161,7 +176,7 @@ public class SpeculativeVerifyAccelTest {
                             model, state, rows, n - 1 + w, rows.length, plan);
             for (int r = 0; r <= DRAFTED; r++) {
                 int expected = sequence.get(w + r + 1);
-                if (margins.get(w + r) < TIE_MARGIN) {
+                if (tie(margins.get(w + r), tops.get(w + r))) {
                     ties++;
                     continue;
                 }
@@ -186,7 +201,7 @@ public class SpeculativeVerifyAccelTest {
         int w = 4;
         int[] rows = {sequence.get(w), vocabulary - 1, vocabulary - 2, vocabulary - 3};
         int[] chosen = TornadoBatchPrefillPass.verify(model, state, rows, n - 1 + w, 4, plan);
-        if (margins.get(w) >= TIE_MARGIN) {
+        if (!tie(margins.get(w), tops.get(w))) {
             assertEquals(
                     name + ": first row of a rejected draft", (int) sequence.get(w + 1), chosen[0]);
         }
@@ -200,7 +215,7 @@ public class SpeculativeVerifyAccelTest {
                     argmax = i;
                 }
             }
-            if (margins.get(step) >= TIE_MARGIN) {
+            if (!tie(margins.get(step), tops.get(step))) {
                 assertEquals(
                         name + ": decode after a rejected draft, step " + step,
                         (int) sequence.get(step + 1),
@@ -360,7 +375,7 @@ public class SpeculativeVerifyAccelTest {
                     stats.tokensPerPass());
             assertTrue(
                     name + ": parted at token " + part + " with decode margin " + margin,
-                    margin < TIE_MARGIN);
+                    tie(margin, row[plain.get(part)]));
         }
     }
 
