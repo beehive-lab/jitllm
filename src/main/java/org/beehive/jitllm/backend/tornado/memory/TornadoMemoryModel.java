@@ -506,8 +506,14 @@ public final class TornadoMemoryModel {
 
     /**
      * Whether a batched prefill keeps every decoded projection resident: what the policy pins, or
-     * where the backend decides, its allowance ({@code FP16Projections.resident}) and — with a
-     * known budget — room for one resident copy per session beside everything else predicted.
+     * where the backend decides, room for one resident copy per session beside everything else
+     * predicted, within an allowance.
+     *
+     * <p>The allowance is {@code FP16Projections.resident}, or — with a known budget — copies that
+     * take at most half of it. Decoding a Q8_0 projection again on every chunk costs Qwen3-8B Q8_0
+     * on an A100 (pp512, {@code --gpu-memory 60GB}) 42% of its prefill kernel time: 4450 tok/s per
+     * chunk against 6414 resident. The half keeps a model whose copies nearly fill the budget,
+     * where the prediction has the least room for error, on the per-chunk scratch.
      *
      * @param others the bytes predicted for everything but the workspace
      */
@@ -521,10 +527,14 @@ public final class TornadoMemoryModel {
             return false;
         }
         boolean allowed = FP16Projections.resident(policy, workspace.residentContiguousSize());
-        if (!allowed || policy.decodedProjections() != ExecutionPolicy.DecodedProjections.BACKEND) {
+        if (policy.decodedProjections() != ExecutionPolicy.DecodedProjections.BACKEND) {
             return allowed;
         }
-        return configuredBudgetBytes <= 0
-                || others + workspace.residentBytes() * sessions <= configuredBudgetBytes;
+        if (configuredBudgetBytes <= 0) {
+            return allowed;
+        }
+        long copies = workspace.residentBytes() * sessions;
+        return (allowed || copies <= configuredBudgetBytes / 2)
+                && others + copies <= configuredBudgetBytes;
     }
 }

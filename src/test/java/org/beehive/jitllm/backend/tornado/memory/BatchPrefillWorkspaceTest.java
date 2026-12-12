@@ -161,6 +161,34 @@ public class BatchPrefillWorkspaceTest {
     }
 
     @Test
+    public void aKnownBudgetAllowsCopiesUpToHalfOfIt() {
+        // Llama-3.1-8B's shape: its FP16 copies (about 14 GiB) exceed the fixed allowance.
+        LlamaConfiguration llama8b =
+                new LlamaConfiguration(
+                        "Q8_0", 4096, 14336, 32, 32, 8, 128256, 1024, 1e-5f, 500000f);
+        ExecutionPolicy backend = batched(DecodedProjections.BACKEND);
+        BatchPrefillWorkspace workspace =
+                LlamaQ8_0LayersBatchPrefillMMA.workspace(llama8b, 128, backend, false);
+        long copies = workspace.residentBytes();
+        long others = 9L << 30;
+        // Unknown budget: the fixed allowance alone, which these copies exceed.
+        assertFalse(
+                TornadoMemoryModel.residentDecodedProjections(backend, workspace, others, 0, 1));
+        // Copies at most half the budget, and room beside everything else: resident.
+        assertTrue(
+                TornadoMemoryModel.residentDecodedProjections(
+                        backend, workspace, others, 2 * copies, 1));
+        // More than half the budget, though they would fit: per chunk.
+        assertFalse(
+                TornadoMemoryModel.residentDecodedProjections(
+                        backend, workspace, 0, 2 * copies - 2, 1));
+        // Half the budget but no room beside the rest: per chunk.
+        assertFalse(
+                TornadoMemoryModel.residentDecodedProjections(
+                        backend, workspace, copies + 1, 2 * copies, 1));
+    }
+
+    @Test
     public void thePlanChargesTheWorkspaceOncePerSession() {
         ExecutionPolicy backend = batched(DecodedProjections.BACKEND);
         BatchPrefillWorkspace workspace = llamaQ8(backend);
