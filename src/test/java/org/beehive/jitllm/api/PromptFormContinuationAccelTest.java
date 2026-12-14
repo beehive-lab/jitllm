@@ -66,18 +66,32 @@ public class PromptFormContinuationAccelTest {
 
     @Test
     public void llamaAfterACompleteTurnAnswersLikeTheWholeSequence() throws Exception {
-        assertSecondTurnMatches(Fixture.LLAMA_3_2_1B_Q8_0, false);
+        assertSecondTurnMatches(Fixture.LLAMA_3_2_1B_Q8_0, false, false);
     }
 
     @Test
     public void llamaAfterABudgetCutTurnAnswersLikeTheWholeSequence() throws Exception {
-        assertSecondTurnMatches(Fixture.LLAMA_3_2_1B_Q8_0, true);
+        assertSecondTurnMatches(Fixture.LLAMA_3_2_1B_Q8_0, true, false);
     }
 
     /** Qwen 3's loop feeds the prompt only, the other convention: the carried token leads it. */
     @Test
     public void qwen3AfterABudgetCutTurnAnswersLikeTheWholeSequence() throws Exception {
-        assertSecondTurnMatches(Fixture.QWEN3_0_6B_Q8_0, true);
+        assertSecondTurnMatches(Fixture.QWEN3_0_6B_Q8_0, true, false);
+    }
+
+    /**
+     * The two forms keep one history, so the turn cut short may be a conversation-form one: its
+     * unconsumed token must be carried into a prompt-form turn after it just the same.
+     */
+    @Test
+    public void llamaAfterABudgetCutConversationTurnAnswersLikeTheWholeSequence() throws Exception {
+        assertSecondTurnMatches(Fixture.LLAMA_3_2_1B_Q8_0, true, true);
+    }
+
+    @Test
+    public void qwen3AfterABudgetCutConversationTurnAnswersLikeTheWholeSequence() throws Exception {
+        assertSecondTurnMatches(Fixture.QWEN3_0_6B_Q8_0, true, true);
     }
 
     /**
@@ -196,7 +210,8 @@ public class PromptFormContinuationAccelTest {
         }
     }
 
-    private static void assertSecondTurnMatches(Fixture fixture, boolean cut) throws Exception {
+    private static void assertSecondTurnMatches(
+            Fixture fixture, boolean cut, boolean conversationFirst) throws Exception {
         Path path = GoldenFixture.locate(fixture);
         assumeTrue("environment absent: " + GoldenFixture.absentMessage(fixture), path != null);
         String previous = System.getProperty(GPU_PROPERTY);
@@ -205,11 +220,24 @@ public class PromptFormContinuationAccelTest {
             String first = cut ? OPEN_ENDED : ONE_WORD;
             Turn one;
             Turn two;
+            // The conversation form renders the whole template, a default system message
+            // included, so its first prompt comes from the session's own encoder.
+            List<Integer> conversationPrompt = null;
             try (LocalModel model =
                             LocalModels.load(
                                     path, ModelOptions.builder().contextLength(CONTEXT).build());
                     GenerationSession session = ((TextGenerationModel) model).newSession()) {
-                one = promptTurn(session, first, cut ? CUT_NEW : COMPLETE_NEW);
+                if (conversationFirst) {
+                    conversationPrompt =
+                            ((DelegatingSession) session)
+                                    .encoder()
+                                    .encode(
+                                            List.of(ChatMessage.of(ChatRole.USER, first)),
+                                            List.of());
+                    one = conversationTurn(session, first, cut ? CUT_NEW : COMPLETE_NEW);
+                } else {
+                    one = promptTurn(session, first, cut ? CUT_NEW : COMPLETE_NEW);
+                }
                 two = promptTurn(session, SECOND, SECOND_NEW);
             }
             assertEquals(
@@ -220,10 +248,14 @@ public class PromptFormContinuationAccelTest {
             Model model = ModelLoader.loadModel(path, CONTEXT, true, false);
             ChatFormat format = model.chatFormat();
             List<Integer> firstPrompt = new ArrayList<>();
-            if (model.shouldAddBeginOfText()) {
-                firstPrompt.addAll(format.beginOfTextTokens());
+            if (conversationPrompt != null) {
+                firstPrompt.addAll(conversationPrompt);
+            } else {
+                if (model.shouldAddBeginOfText()) {
+                    firstPrompt.addAll(format.beginOfTextTokens());
+                }
+                firstPrompt.addAll(userTurn(format, first));
             }
-            firstPrompt.addAll(userTurn(format, first));
             List<Integer> secondPrompt = new ArrayList<>(assistantTerminator(format));
             secondPrompt.addAll(userTurn(format, SECOND));
 
@@ -244,10 +276,11 @@ public class PromptFormContinuationAccelTest {
             List<Integer> reference = greedyAfter(model, whole, two.tokens().size());
 
             System.out.printf(
-                    "[PROMPT-FORM] %s %s: first turn %s (%d generated), whole sequence %d tokens;"
-                            + " second turn %s%n",
+                    "[PROMPT-FORM] %s %s%s: first turn %s (%d generated), whole sequence %d"
+                            + " tokens; second turn %s%n",
                     fixture,
                     cut ? "budget-cut" : "complete",
+                    conversationFirst ? " conversation" : "",
                     one.result().finishReason(),
                     one.tokens().size(),
                     whole.size(),
@@ -323,12 +356,23 @@ public class PromptFormContinuationAccelTest {
     private record Turn(GenerationResult result, List<Integer> tokens) {}
 
     private static Turn promptTurn(GenerationSession session, String prompt, int maxNew) {
+        return turn(session, GenerationRequest.builder().prompt(prompt), maxNew);
+    }
+
+    private static Turn conversationTurn(GenerationSession session, String prompt, int maxNew) {
+        return turn(
+                session,
+                GenerationRequest.builder()
+                        .messages(List.of(ChatMessage.of(ChatRole.USER, prompt))),
+                maxNew);
+    }
+
+    private static Turn turn(
+            GenerationSession session, GenerationRequest.Builder request, int maxNew) {
         List<Integer> tokens = new ArrayList<>();
         GenerationResult result =
                 session.generate(
-                        GenerationRequest.builder()
-                                .prompt(prompt)
-                                .maxNewTokens(maxNew)
+                        request.maxNewTokens(maxNew)
                                 .temperature(0f)
                                 .seed(1234L)
                                 .onEvent(event -> tokens.add(event.tokenId()))

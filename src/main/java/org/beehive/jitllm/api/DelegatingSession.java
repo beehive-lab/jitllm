@@ -461,10 +461,10 @@ final class DelegatingSession implements GenerationSession {
         encodedContext.append(promptTokens);
         encodedContext.append(responseTokens);
         started = true;
-        if (promptForm) {
-            if (!dropReasoningFromHistory(responseStart, responseTokens)) {
-                carryUnconsumedToken(responseTokens);
-            }
+        boolean rewound = promptForm && dropReasoningFromHistory(responseStart, responseTokens);
+        // Whatever form this turn had: a prompt-form turn may follow a conversation-form one.
+        if (!rewound) {
+            carryUnconsumedToken(responseTokens);
         }
 
         // The stream drops a held terminal stop token and returns everything else, so the text and
@@ -563,15 +563,18 @@ final class DelegatingSession implements GenerationSession {
     }
 
     /**
-     * Carries a cut-short prompt-form turn's last token into the next turn.
+     * Carries a cut-short turn's last token into the next turn.
      *
      * <p>A turn that ends without a stop token (the budget, a stop sequence, a cancellation) ends
      * with a sampled token the model never consumed, so it is not in the key/value cache, yet the
      * position counts it. Continuing there would leave its slot unwritten for every later token to
      * attend to. So the position steps back over it and the next turn feeds it first, as the
-     * conversation form does through {@code EncodedPrefix.keepFor}. Not called when {@link
-     * #dropReasoningFromHistory} already rewound: the answer it carries is fed whole, its last
-     * token included, and stepping back again would drop a token the model did consume.
+     * conversation form does through {@code EncodedPrefix.keepFor}. A conversation-form turn steps
+     * back too, since the next request may be in the prompt form; a next conversation-form request
+     * ignores the carried token and re-encodes it with the history, so for it the step back only
+     * does early what {@code keepFor} would do. Not called when {@link #dropReasoningFromHistory}
+     * already rewound: the answer it carries is fed whole, its last token included, and stepping
+     * back again would drop a token the model did consume.
      */
     private void carryUnconsumedToken(List<Integer> responseTokens) {
         if (lastTurnComplete || responseTokens.isEmpty()) {
