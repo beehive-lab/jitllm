@@ -2108,4 +2108,349 @@ public final class TransformerComputeKernelsQ5_K {
                 + x.getZ() * S2 * (q & 0xFF0000)
                 + x.getW() * S3 * (q & 0xFF000000);
     }
+
+    /** Output rows per SIMD group of {@link #matrixVectorQ5_KSimdgroup}. */
+    public static final int SIMDGROUP_ROWS = 4;
+
+    /** Output rows per workgroup of {@link #matrixVectorQ5_KSimdgroup}. */
+    public static final int SIMDGROUP_GROUP_ROWS = SIMDGROUP_ROWS * SIMDGROUPS;
+
+    /**
+     * {@code output[row] (+)= w[row]·x} for Q5_K, one 32-lane SIMD group per four rows: {@code
+     * TransformerComputeKernelsQ4_K.matrixVectorQ4_KSimdgroup} with each weight's fifth bit added
+     * from the bit plane. {@code residual} 1 adds into {@code out}. Launch {@link
+     * #SIMDGROUP_GROUP_ROWS} rows per workgroup of {@code 32 * SIMDGROUPS} threads.
+     */
+    public static void matrixVectorQ5_KSimdgroup(
+            KernelContext context,
+            FloatArray x,
+            FloatArray out,
+            ByteArray w,
+            int n,
+            int d,
+            int residual) {
+        // The body is here, not in a shared helper: TornadoVM 7.3 refuses to inline a callee of
+        // more than 600 nodes, and the kernel root has no such limit.
+        int lane = context.localIdx & 31;
+        int row0 = (context.groupIdx * SIMDGROUPS + (context.localIdx >> 5)) * SIMDGROUP_ROWS;
+        int blocks = n / QK_K;
+        int rowBytes = blocks * BLOCK_BYTES;
+        int ix = lane >> 3;
+        int iq = (lane & 7) >> 2;
+        int ir = lane & 3;
+        int shift = 16 * iq;
+        float sum0 = 0.0f;
+        float sum1 = 0.0f;
+        float sum2 = 0.0f;
+        float sum3 = 0.0f;
+        for (int ib = ix; ib < blocks; ib += 4) {
+            int xb = ib * QK_K + 64 * iq + 8 * ir;
+            Float4 xa0 = x.getFloat4(xb + 0);
+            Float4 xa1 = x.getFloat4(xb + 4);
+            Float4 xb0 = x.getFloat4(xb + 32);
+            Float4 xb1 = x.getFloat4(xb + 36);
+            Float4 xc0 = x.getFloat4(xb + 128);
+            Float4 xc1 = x.getFloat4(xb + 132);
+            Float4 xd0 = x.getFloat4(xb + 160);
+            Float4 xd1 = x.getFloat4(xb + 164);
+            float sa =
+                    xa0.getX()
+                            + xa0.getY()
+                            + xa0.getZ()
+                            + xa0.getW()
+                            + xa1.getX()
+                            + xa1.getY()
+                            + xa1.getZ()
+                            + xa1.getW();
+            float sb =
+                    xb0.getX()
+                            + xb0.getY()
+                            + xb0.getZ()
+                            + xb0.getW()
+                            + xb1.getX()
+                            + xb1.getY()
+                            + xb1.getZ()
+                            + xb1.getW();
+            float sc =
+                    xc0.getX()
+                            + xc0.getY()
+                            + xc0.getZ()
+                            + xc0.getW()
+                            + xc1.getX()
+                            + xc1.getY()
+                            + xc1.getZ()
+                            + xc1.getW();
+            float sd =
+                    xd0.getX()
+                            + xd0.getY()
+                            + xd0.getZ()
+                            + xd0.getW()
+                            + xd1.getX()
+                            + xd1.getY()
+                            + xd1.getZ()
+                            + xd1.getW();
+            float ya0 = xa0.getX();
+            float ya1 = xa0.getY() * S1;
+            float ya2 = xa0.getZ() * S2;
+            float ya3 = xa0.getW() * S3;
+            float ya4 = xa1.getX();
+            float ya5 = xa1.getY() * S1;
+            float ya6 = xa1.getZ() * S2;
+            float ya7 = xa1.getW() * S3;
+            float yb0 = xb0.getX();
+            float yb1 = xb0.getY() * S1;
+            float yb2 = xb0.getZ() * S2;
+            float yb3 = xb0.getW() * S3;
+            float yb4 = xb1.getX();
+            float yb5 = xb1.getY() * S1;
+            float yb6 = xb1.getZ() * S2;
+            float yb7 = xb1.getW() * S3;
+            float yc0 = xc0.getX();
+            float yc1 = xc0.getY() * S1;
+            float yc2 = xc0.getZ() * S2;
+            float yc3 = xc0.getW() * S3;
+            float yc4 = xc1.getX();
+            float yc5 = xc1.getY() * S1;
+            float yc6 = xc1.getZ() * S2;
+            float yc7 = xc1.getW() * S3;
+            float yd0 = xd0.getX();
+            float yd1 = xd0.getY() * S1;
+            float yd2 = xd0.getZ() * S2;
+            float yd3 = xd0.getW() * S3;
+            float yd4 = xd1.getX();
+            float yd5 = xd1.getY() * S1;
+            float yd6 = xd1.getZ() * S2;
+            float yd7 = xd1.getW() * S3;
+            for (int r = 0; r < SIMDGROUP_ROWS; r++) {
+                int row = row0 + r;
+                if (row < d) {
+                    float part =
+                            blockDotSimdgroup(
+                                    w,
+                                    row * rowBytes + ib * BLOCK_BYTES,
+                                    shift,
+                                    32 * iq + 8 * ir,
+                                    ya0,
+                                    ya1,
+                                    ya2,
+                                    ya3,
+                                    ya4,
+                                    ya5,
+                                    ya6,
+                                    ya7,
+                                    yb0,
+                                    yb1,
+                                    yb2,
+                                    yb3,
+                                    yb4,
+                                    yb5,
+                                    yb6,
+                                    yb7,
+                                    yc0,
+                                    yc1,
+                                    yc2,
+                                    yc3,
+                                    yc4,
+                                    yc5,
+                                    yc6,
+                                    yc7,
+                                    yd0,
+                                    yd1,
+                                    yd2,
+                                    yd3,
+                                    yd4,
+                                    yd5,
+                                    yd6,
+                                    yd7,
+                                    sa,
+                                    sb,
+                                    sc,
+                                    sd);
+                    if (r == 0) {
+                        sum0 += part;
+                    } else if (r == 1) {
+                        sum1 += part;
+                    } else if (r == 2) {
+                        sum2 += part;
+                    } else {
+                        sum3 += part;
+                    }
+                }
+            }
+        }
+        sum0 = simdSum(context, sum0);
+        sum1 = simdSum(context, sum1);
+        sum2 = simdSum(context, sum2);
+        sum3 = simdSum(context, sum3);
+        if (lane == 0) {
+            storeRow(out, row0, d, sum0, residual);
+            storeRow(out, row0 + 1, d, sum1, residual);
+            storeRow(out, row0 + 2, d, sum2, residual);
+            storeRow(out, row0 + 3, d, sum3, residual);
+        }
+    }
+
+    private static float blockDotSimdgroup(
+            ByteArray w,
+            int base,
+            int shift,
+            int qOffset,
+            float ya0,
+            float ya1,
+            float ya2,
+            float ya3,
+            float ya4,
+            float ya5,
+            float ya6,
+            float ya7,
+            float yb0,
+            float yb1,
+            float yb2,
+            float yb3,
+            float yb4,
+            float yb5,
+            float yb6,
+            float yb7,
+            float yc0,
+            float yc1,
+            float yc2,
+            float yc3,
+            float yc4,
+            float yc5,
+            float yc6,
+            float yc7,
+            float yd0,
+            float yd1,
+            float yd2,
+            float yd3,
+            float yd4,
+            float yd5,
+            float yd6,
+            float yd7,
+            float sa,
+            float sb,
+            float sc,
+            float sd) {
+        float dd = w.getHalfFloat(base).getFloat32();
+        float dmin = w.getHalfFloat(base + 2).getFloat32();
+        int a = (w.getInt(base + SCALES_OFFSET) >>> shift) & 0xFFFF;
+        int b = (w.getInt(base + SCALES_OFFSET + 4) >>> shift) & 0xFFFF;
+        int c = (w.getInt(base + SCALES_OFFSET + 8) >>> shift) & 0xFFFF;
+        int qa = base + QS_OFFSET + qOffset;
+        int q0 = w.getInt(qa);
+        int q1 = w.getInt(qa + 4);
+        int q2 = w.getInt(qa + 64);
+        int q3 = w.getInt(qa + 68);
+        // The fifth bits of this lane's eight positions, one bit per sub-block, read in place as
+        // the nibbles are: bit 2iq + j of each byte, for sub-blocks 2iq + j (j = 0, 1, 4, 5).
+        int qhA = w.getInt(base + QH_OFFSET + qOffset % 32);
+        int qhB = w.getInt(base + QH_OFFSET + qOffset % 32 + 4);
+        int iq2 = shift >>> 3;
+        int ha0 = (qhA >>> iq2) & 0x01010101;
+        int ha1 = (qhB >>> iq2) & 0x01010101;
+        int hb0 = (qhA >>> (iq2 + 1)) & 0x01010101;
+        int hb1 = (qhB >>> (iq2 + 1)) & 0x01010101;
+        int hc0 = (qhA >>> (iq2 + 4)) & 0x01010101;
+        int hc1 = (qhB >>> (iq2 + 4)) & 0x01010101;
+        int hd0 = (qhA >>> (iq2 + 5)) & 0x01010101;
+        int hd1 = (qhB >>> (iq2 + 5)) & 0x01010101;
+        int h0 = q0 >>> 4;
+        int h1 = q1 >>> 4;
+        int h2 = q2 >>> 4;
+        int h3 = q3 >>> 4;
+        float da =
+                ya0 * (q0 & 0xF)
+                        + ya1 * (q0 & 0xF00)
+                        + ya2 * (q0 & 0xF0000)
+                        + ya3 * (q0 & 0xF000000)
+                        + ya4 * (q1 & 0xF)
+                        + ya5 * (q1 & 0xF00)
+                        + ya6 * (q1 & 0xF0000)
+                        + ya7 * (q1 & 0xF000000);
+        da +=
+                16.0f
+                        * (ya0 * (ha0 & 0x1)
+                                + ya1 * (ha0 & 0x100)
+                                + ya2 * (ha0 & 0x10000)
+                                + ya3 * (ha0 & 0x1000000)
+                                + ya4 * (ha1 & 0x1)
+                                + ya5 * (ha1 & 0x100)
+                                + ya6 * (ha1 & 0x10000)
+                                + ya7 * (ha1 & 0x1000000));
+        float db =
+                yb0 * (h0 & 0xF)
+                        + yb1 * (h0 & 0xF00)
+                        + yb2 * (h0 & 0xF0000)
+                        + yb3 * (h0 & 0xF000000)
+                        + yb4 * (h1 & 0xF)
+                        + yb5 * (h1 & 0xF00)
+                        + yb6 * (h1 & 0xF0000)
+                        + yb7 * (h1 & 0xF000000);
+        db +=
+                16.0f
+                        * (yb0 * (hb0 & 0x1)
+                                + yb1 * (hb0 & 0x100)
+                                + yb2 * (hb0 & 0x10000)
+                                + yb3 * (hb0 & 0x1000000)
+                                + yb4 * (hb1 & 0x1)
+                                + yb5 * (hb1 & 0x100)
+                                + yb6 * (hb1 & 0x10000)
+                                + yb7 * (hb1 & 0x1000000));
+        float dc =
+                yc0 * (q2 & 0xF)
+                        + yc1 * (q2 & 0xF00)
+                        + yc2 * (q2 & 0xF0000)
+                        + yc3 * (q2 & 0xF000000)
+                        + yc4 * (q3 & 0xF)
+                        + yc5 * (q3 & 0xF00)
+                        + yc6 * (q3 & 0xF0000)
+                        + yc7 * (q3 & 0xF000000);
+        dc +=
+                16.0f
+                        * (yc0 * (hc0 & 0x1)
+                                + yc1 * (hc0 & 0x100)
+                                + yc2 * (hc0 & 0x10000)
+                                + yc3 * (hc0 & 0x1000000)
+                                + yc4 * (hc1 & 0x1)
+                                + yc5 * (hc1 & 0x100)
+                                + yc6 * (hc1 & 0x10000)
+                                + yc7 * (hc1 & 0x1000000));
+        float de =
+                yd0 * (h2 & 0xF)
+                        + yd1 * (h2 & 0xF00)
+                        + yd2 * (h2 & 0xF0000)
+                        + yd3 * (h2 & 0xF000000)
+                        + yd4 * (h3 & 0xF)
+                        + yd5 * (h3 & 0xF00)
+                        + yd6 * (h3 & 0xF0000)
+                        + yd7 * (h3 & 0xF000000);
+        de +=
+                16.0f
+                        * (yd0 * (hd0 & 0x1)
+                                + yd1 * (hd0 & 0x100)
+                                + yd2 * (hd0 & 0x10000)
+                                + yd3 * (hd0 & 0x1000000)
+                                + yd4 * (hd1 & 0x1)
+                                + yd5 * (hd1 & 0x100)
+                                + yd6 * (hd1 & 0x10000)
+                                + yd7 * (hd1 & 0x1000000));
+        // Sub-blocks 2iq and 2iq+1 take the plain 6-bit pairs; 2iq+4 and 2iq+5 take four bits
+        // from c and two from the top of a (scale) and b (min).
+        int sc0 = a & 63;
+        int sc1 = (a >>> 8) & 63;
+        int m0 = b & 63;
+        int m1 = (b >>> 8) & 63;
+        int sc4 = (c & 0xF) | (((a >>> 6) & 3) << 4);
+        int sc5 = ((c >>> 8) & 0xF) | (((a >>> 14) & 3) << 4);
+        int m4 = ((c >>> 4) & 0xF) | (((b >>> 6) & 3) << 4);
+        int m5 = ((c >>> 12) & 0xF) | (((b >>> 14) & 3) << 4);
+        return dd * (sc0 * da + sc1 * db + sc4 * dc + sc5 * de)
+                - dmin * (m0 * sa + m1 * sb + m4 * sc + m5 * sd);
+    }
+
+    private static void storeRow(FloatArray out, int row, int d, float v, int residual) {
+        if (row < d) {
+            out.set(row, residual == 1 ? out.get(row) + v : v);
+        }
+    }
 }
