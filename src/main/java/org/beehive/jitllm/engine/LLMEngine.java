@@ -272,79 +272,89 @@ public final class LLMEngine implements AutoCloseable {
                 if (isEmpty(slots)) {
                     collectTerminal(terminal);
                 } else {
-                if (metrics.isEnabled()) {
-                    metrics.record(MetricKey.ENGINE_STEPS, 1);
-                    metrics.record(MetricKey.BATCH_OCCUPANCY, scheduler.runningCount());
-                    var capacity = manager.capacity();
-                    metrics.record(MetricKey.KV_BLOCKS_IN_USE, capacity.usedBlocks());
-                    metrics.record(MetricKey.KV_BLOCKS_TOTAL, capacity.totalBlocks());
-                }
-                int[] tokens;
-                try {
-                    tokens = executor.decodeStep(compose(slots));
-                } catch (RuntimeException | Error failure) {
-                    decodeFailure = failure;
-                    for (ScheduledRequest request : slots) {
-                        if (request != null && !request.isTerminal()) {
-                            scheduler.fail(request, failure);
+                    if (metrics.isEnabled()) {
+                        metrics.record(MetricKey.ENGINE_STEPS, 1);
+                        metrics.record(MetricKey.BATCH_OCCUPANCY, scheduler.runningCount());
+                        var capacity = manager.capacity();
+                        metrics.record(MetricKey.KV_BLOCKS_IN_USE, capacity.usedBlocks());
+                        metrics.record(MetricKey.KV_BLOCKS_TOTAL, capacity.totalBlocks());
+                    }
+                    int[] tokens;
+                    try {
+                        tokens = executor.decodeStep(compose(slots));
+                    } catch (RuntimeException | Error failure) {
+                        decodeFailure = failure;
+                        for (ScheduledRequest request : slots) {
+                            if (request != null && !request.isTerminal()) {
+                                scheduler.fail(request, failure);
+                            }
                         }
+                        collectTerminal(terminal);
+                        tokens = null;
                     }
-                    collectTerminal(terminal);
-                    tokens = null;
-                }
-                if (decodeFailure != null) {
-                    // The requests have been failed and their leases released. Signal their
-                    // handles after dropping the engine lock, then rethrow below.
-                }
-                if (decodeFailure == null) {
-                for (int slot = 0; slot < slots.length; slot++) {
-                    ScheduledRequest request = slots[slot];
-                    if (request == null) {
-                        continue; // inactive slot: ran, contributed nothing
+                    if (decodeFailure != null) {
+                        // The requests have been failed and their leases released. Signal their
+                        // handles after dropping the engine lock, then rethrow below.
                     }
-                    int token = tokens[slot];
-                    RequestHandle handle = handles.get(request);
-                    boolean generating = request.isGenerating();
-                    request.consume();
-                    advanced++;
+                    if (decodeFailure == null) {
+                        for (int slot = 0; slot < slots.length; slot++) {
+                            ScheduledRequest request = slots[slot];
+                            if (request == null) {
+                                continue; // inactive slot: ran, contributed nothing
+                            }
+                            int token = tokens[slot];
+                            RequestHandle handle = handles.get(request);
+                            boolean generating = request.isGenerating();
+                            request.consume();
+                            advanced++;
 
-                    if (request.consumed() == request.promptTokens().length) {
-                        // The prompt is fully ingested, so its KV exists and can be shared. Whole
-                        // blocks only — a partial block is not something the table can point at.
-                        int blockTokens = manager.capacity().blockSizeTokens();
-                        int covered = request.promptTokens().length / blockTokens * blockTokens;
-                        manager.rememberPrefix(request.lease(), request.promptTokens(), covered);
-                    }
+                            if (request.consumed() == request.promptTokens().length) {
+                                // The prompt is fully ingested, so its KV exists and can be shared.
+                                // Whole
+                                // blocks only — a partial block is not something the table can
+                                // point at.
+                                int blockTokens = manager.capacity().blockSizeTokens();
+                                int covered =
+                                        request.promptTokens().length / blockTokens * blockTokens;
+                                manager.rememberPrefix(
+                                        request.lease(), request.promptTokens(), covered);
+                            }
 
-                    if (!generating) {
-                        // Still feeding the prompt. The sample predicts a token we already have,
-                        // so it is discarded rather than delivered as output.
-                        continue;
-                    }
+                            if (!generating) {
+                                // Still feeding the prompt. The sample predicts a token we already
+                                // have,
+                                // so it is discarded rather than delivered as output.
+                                continue;
+                            }
 
-                    if (metrics.isEnabled() && handle.tokenCount() == 0) {
-                        Long submitted = submittedAtNanos.get(request);
-                        if (submitted != null) {
-                            // TTFT covers the queue wait and the prompt, which is what a caller
-                            // experiences as latency — not just the decode that produced the token.
-                            metrics.record(
-                                    MetricKey.TIME_TO_FIRST_TOKEN, System.nanoTime() - submitted);
+                            if (metrics.isEnabled() && handle.tokenCount() == 0) {
+                                Long submitted = submittedAtNanos.get(request);
+                                if (submitted != null) {
+                                    // TTFT covers the queue wait and the prompt, which is what a
+                                    // caller
+                                    // experiences as latency — not just the decode that produced
+                                    // the token.
+                                    metrics.record(
+                                            MetricKey.TIME_TO_FIRST_TOKEN,
+                                            System.nanoTime() - submitted);
+                                }
+                            }
+                            handle.appendToken(
+                                    token); // before the callback, which runs outside the lock
+                            int count = generated.merge(request, 1, Integer::sum);
+                            // The stop token is the model's vocabulary; the budget is the
+                            // scheduler's.
+                            boolean finished =
+                                    executor.isStopToken(token) || count >= request.maxNewTokens();
+                            if (finished) {
+                                scheduler.complete(request);
+                            }
+                            if (handle.callback() != null) {
+                                callbacks.add(() -> deliver(handle, token));
+                            }
                         }
+                        collectTerminal(terminal);
                     }
-                    handle.appendToken(token); // before the callback, which runs outside the lock
-                    int count = generated.merge(request, 1, Integer::sum);
-                    // The stop token is the model's vocabulary; the budget is the scheduler's.
-                    boolean finished =
-                            executor.isStopToken(token) || count >= request.maxNewTokens();
-                    if (finished) {
-                        scheduler.complete(request);
-                    }
-                    if (handle.callback() != null) {
-                        callbacks.add(() -> deliver(handle, token));
-                    }
-                }
-                collectTerminal(terminal);
-                }
                 }
             }
             // Outside every lock, on this thread.
@@ -366,7 +376,9 @@ public final class LLMEngine implements AutoCloseable {
         return advanced;
     }
 
-    /** Removes every terminal request in one pass so scheduler transitions cannot bypass cleanup. */
+    /**
+     * Removes every terminal request in one pass so scheduler transitions cannot bypass cleanup.
+     */
     private void collectTerminal(List<RequestHandle> terminal) {
         var iterator = handles.entrySet().iterator();
         while (iterator.hasNext()) {

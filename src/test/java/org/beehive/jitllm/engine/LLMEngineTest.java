@@ -505,7 +505,11 @@ public class LLMEngineTest {
                     };
             try (LLMEngine engine =
                     new LLMEngine(
-                            TestModels.sharedKvCapable(), manager, executor, 2, 8,
+                            TestModels.sharedKvCapable(),
+                            manager,
+                            executor,
+                            2,
+                            8,
                             new InMemoryMetricsSink())) {
                 RequestHandle first = engine.addRequest(PROMPT, 20, null);
                 RequestHandle second = engine.addRequest(PROMPT, 20, null);
