@@ -227,12 +227,13 @@ public final class TornadoMemoryModel {
         // ── key/value cache ──────────────────────────────────────────────────
         // The layers that actually hold key/value entries, which is every layer for every family
         // but qwen35 — where it is one in four, and the layer count would predict four times the
-        // store that is allocated.
+        // store that is allocated. Gemma 4's layers differ in width and some share a cache, so the
+        // configuration states what one position stores across them.
         // Block-rounded, and for a shared pool sized for every session plus its scratch block:
         // the pool is what the device holds, and it is reserved whether or not the sessions open.
         long kvElements =
-                keyValue.elementsPerArray(
-                        config.contextLength(), config.keyValueLayerCount(), config.kvDim());
+                keyValue.elementsPerArray(config.contextLength(), 1, 1)
+                        * config.keyValueElementsPerPosition();
         // FP16 KV is a storage choice, so it must be read rather than assumed FP32 — assuming
         // FP32 would over-predict a configured FP16 cache by exactly its own size.
         int kvElementBytes = keyValue.bytesPerElement();
@@ -446,8 +447,9 @@ public final class TornadoMemoryModel {
      */
     private static long activationWorkspaceBytes(Configuration config) {
         long dim = config.dim();
-        long hidden = config.hiddenDim();
-        long kvDim = config.kvDim();
+        // The widest layer's sizes: these buffers are shared by every layer.
+        long hidden = config.widestFeedForwardLength();
+        long kvDim = config.keyValueAddressingWidth();
         // Two attention buffers where a family decodes with the split-KV decomposition: the
         // scalar scratch of heads x context, and the split scratch holding per head nSplits
         // partial numerators of headSize plus nSplits maxima and sums. The term below counted the
@@ -455,7 +457,7 @@ public final class TornadoMemoryModel {
         // scratch is the larger, so it is now sized from what is actually allocated.
         long scalarAttention = (long) config.numberOfHeads() * config.contextLength();
         long splitKvAttention =
-                (long) config.numberOfHeads() * State.SPLIT_KV * (config.headSize() + 2L);
+                (long) config.numberOfHeads() * State.SPLIT_KV * (config.widestHeadSize() + 2L);
         long floats =
                 dim * 6 // x, xb, xb2, q, and two spare dim-sized activations
                         + hidden * 2 // hb, hb2
@@ -483,9 +485,9 @@ public final class TornadoMemoryModel {
         // Llama-3.2-1B. The per-row inputs and scales are the requested width.
         long padded = (batchSize + 127L) & ~127L;
         long dim = config.dim();
-        long hidden = config.hiddenDim();
-        long kv = config.kvDim();
-        long q = kv * config.numberOfHeads() / config.numberOfKeyValueHeads();
+        long hidden = config.widestFeedForwardLength();
+        long kv = config.keyValueAddressingWidth();
+        long q = config.queryWidth();
         long paddedBytes =
                 padded
                         * (dim * Short.BYTES // xb (FP16)
