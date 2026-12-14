@@ -72,6 +72,47 @@ public class GenerationRequestTest {
     }
 
     @Test
+    public void samplerProcessorsAreOffByDefaultAndRangeChecked() {
+        GenerationRequest plain = GenerationRequest.of("x");
+        assertEquals(0, plain.topK());
+        assertEquals(0f, plain.minP(), 0f);
+        assertEquals(1f, plain.repeatPenalty(), 0f);
+        assertEquals(0f, plain.presencePenalty(), 0f);
+        assertEquals(0f, plain.frequencyPenalty(), 0f);
+
+        GenerationRequest tuned =
+                GenerationRequest.builder()
+                        .prompt("x")
+                        .topK(40)
+                        .minP(0.05f)
+                        .repeatPenalty(1.1f)
+                        .presencePenalty(-2f)
+                        .frequencyPenalty(2f)
+                        .build();
+        assertEquals(40, tuned.topK());
+        assertEquals(1.1f, tuned.repeatPenalty(), 0f);
+
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> GenerationRequest.builder().prompt("x").topK(-1).build());
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> GenerationRequest.builder().prompt("x").minP(1f).build());
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> GenerationRequest.builder().prompt("x").minP(Float.NaN).build());
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> GenerationRequest.builder().prompt("x").repeatPenalty(0f).build());
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> GenerationRequest.builder().prompt("x").presencePenalty(2.5f).build());
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> GenerationRequest.builder().prompt("x").frequencyPenalty(Float.NaN).build());
+    }
+
+    @Test
     public void aBuiltRequestDoesNotSeeLaterChangesToWhatItWasGiven() {
         List<String> stops = new ArrayList<>(List.of("</s>"));
         GenerationRequest request =

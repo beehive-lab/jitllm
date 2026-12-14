@@ -72,9 +72,11 @@ jobs:
           RELEASE_NOTES="${{ runner.temp }}/release_notes.txt"
           
           if [ -f "$CHANGELOG_FILE" ]; then
-            # Extract section for this version
-            awk -v ver="## \\[${VERSION}\\]" '
-              $0 ~ ver { found=1; next }
+            # Extract section for this version. The heading is matched as a plain string: awk -v
+            # drops the backslashes of "\[", which made "[X.Y.Z]" a bracket expression that never
+            # matched, so every release fell back to "See CHANGELOG.md for details."
+            awk -v ver="## [${VERSION}]" '
+              index($0, ver) == 1 { found=1; next }
               found && /^## \[/ { exit }
               found { print }
             ' "$CHANGELOG_FILE" > "$RELEASE_NOTES"

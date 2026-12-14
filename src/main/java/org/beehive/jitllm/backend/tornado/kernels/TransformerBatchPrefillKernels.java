@@ -1591,7 +1591,8 @@ public final class TransformerBatchPrefillKernels {
             FloatArray qkvBatch,
             FloatArray wrapKeyCache,
             FloatArray wrapValueCache,
-            float ropeTheta,
+            FloatArray freqCisReal,
+            FloatArray freqCisImag,
             int kvDim,
             int headSize,
             int layerIndex,
@@ -1611,11 +1612,12 @@ public final class TransformerBatchPrefillKernels {
         int vOffset = batchIdx * qkvStride + dim + kvDim;
 
         if (i + 1 < dim) {
+            // The model's precomputed table, as prefill reads it: it carries any per-pair
+            // frequency factors (Llama 3.1/3.2 rope_freqs) and is accurate at large positions.
             int head_dim = i % headSize;
-            float freq = 1.0f / TornadoMath.pow(ropeTheta, head_dim / (float) headSize);
-            float val = pos * freq;
-            float fcr = TornadoMath.cos(val);
-            float fci = TornadoMath.sin(val);
+            int freqIdx = pos * (headSize / 2) + (head_dim / 2);
+            float fcr = freqCisReal.get(freqIdx);
+            float fci = freqCisImag.get(freqIdx);
 
             float v0q = qkvBatch.get(qOffset + i);
             float v1q = qkvBatch.get(qOffset + i + 1);
@@ -1774,7 +1776,8 @@ public final class TransformerBatchPrefillKernels {
             FloatArray qkvBatch,
             FloatArray keyPool,
             FloatArray valuePool,
-            float ropeTheta,
+            FloatArray freqCisReal,
+            FloatArray freqCisImag,
             int kvDim,
             int headSize,
             int layerIndex,
@@ -1796,11 +1799,12 @@ public final class TransformerBatchPrefillKernels {
         int vOffset = batchIdx * qkvStride + dim + kvDim;
 
         if (i + 1 < dim) {
+            // The model's precomputed table, as prefill reads it: it carries any per-pair
+            // frequency factors (Llama 3.1/3.2 rope_freqs) and is accurate at large positions.
             int head_dim = i % headSize;
-            float freq = 1.0f / TornadoMath.pow(ropeTheta, head_dim / (float) headSize);
-            float val = pos * freq;
-            float fcr = TornadoMath.cos(val);
-            float fci = TornadoMath.sin(val);
+            int freqIdx = pos * (headSize / 2) + (head_dim / 2);
+            float fcr = freqCisReal.get(freqIdx);
+            float fci = freqCisImag.get(freqIdx);
 
             float v0q = qkvBatch.get(qOffset + i);
             float v1q = qkvBatch.get(qOffset + i + 1);
@@ -1840,7 +1844,8 @@ public final class TransformerBatchPrefillKernels {
             FloatArray qkvBatch,
             HalfFloatArray keyPool,
             HalfFloatArray valuePool,
-            float ropeTheta,
+            FloatArray freqCisReal,
+            FloatArray freqCisImag,
             int kvDim,
             int headSize,
             int layerIndex,
@@ -1862,11 +1867,12 @@ public final class TransformerBatchPrefillKernels {
         int vOffset = batchIdx * qkvStride + dim + kvDim;
 
         if (i + 1 < dim) {
+            // The model's precomputed table, as prefill reads it: it carries any per-pair
+            // frequency factors (Llama 3.1/3.2 rope_freqs) and is accurate at large positions.
             int head_dim = i % headSize;
-            float freq = 1.0f / TornadoMath.pow(ropeTheta, head_dim / (float) headSize);
-            float val = pos * freq;
-            float fcr = TornadoMath.cos(val);
-            float fci = TornadoMath.sin(val);
+            int freqIdx = pos * (headSize / 2) + (head_dim / 2);
+            float fcr = freqCisReal.get(freqIdx);
+            float fci = freqCisImag.get(freqIdx);
 
             float v0q = qkvBatch.get(qOffset + i);
             float v1q = qkvBatch.get(qOffset + i + 1);

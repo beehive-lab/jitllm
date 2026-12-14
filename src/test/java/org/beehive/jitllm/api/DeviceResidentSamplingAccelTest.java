@@ -50,6 +50,65 @@ public class DeviceResidentSamplingAccelTest {
         assertDeviceMatchesHost(Fixture.LFM2_8B_A1B_Q4_K_XL);
     }
 
+    /**
+     * A policy that samples on the device, built through the API with no {@code
+     * -Djitllm.deviceSample}, still refuses the host-only processors: the refusal reads the
+     * session's resolved policy, which is what the decode loop and the logits layers read.
+     */
+    @Test
+    public void hostOnlyProcessorsAreRefusedWhenThePolicySamplesOnTheDevice() throws Exception {
+        Path model = GoldenFixture.locate(Fixture.LLAMA_3_2_1B_F16);
+        if (model == null) {
+            assumeTrue(
+                    "environment absent: " + GoldenFixture.absentMessage(Fixture.LLAMA_3_2_1B_F16),
+                    false);
+        }
+        String previousGpu = System.getProperty("use.tornadovm");
+        String previousDeviceSample = System.getProperty("jitllm.deviceSample");
+        System.setProperty("use.tornadovm", "true");
+        System.clearProperty("jitllm.deviceSample");
+        try (LocalModel loaded =
+                LocalModels.load(
+                        model,
+                        ModelOptions.builder()
+                                .contextLength(512)
+                                .executionPolicy(
+                                        org.beehive.jitllm.runtime.policy.ExecutionPolicy.builder()
+                                                .samplingResidency(
+                                                        org.beehive.jitllm.runtime.policy
+                                                                .ExecutionPolicy.SamplingResidency
+                                                                .DEVICE)
+                                                .build())
+                                .build())) {
+            try (GenerationSession session = ((TextGenerationModel) loaded).newSession()) {
+                IllegalArgumentException refused =
+                        org.junit.Assert.assertThrows(
+                                IllegalArgumentException.class,
+                                () ->
+                                        session.generate(
+                                                GenerationRequest.builder()
+                                                        .prompt("Hello")
+                                                        .maxNewTokens(4)
+                                                        .repeatPenalty(1.3f)
+                                                        .build()));
+                assertTrue(refused.getMessage(), refused.getMessage().contains("host sampling"));
+                GenerationResult plain =
+                        session.generate(
+                                GenerationRequest.builder()
+                                        .prompt("Hello")
+                                        .maxNewTokens(4)
+                                        .temperature(0f)
+                                        .build());
+                assertTrue(
+                        "a plain request on the same session still generates",
+                        plain.generatedTokens() > 0);
+            }
+        } finally {
+            restore("use.tornadovm", previousGpu);
+            restore("jitllm.deviceSample", previousDeviceSample);
+        }
+    }
+
     private static void assertDeviceMatchesHost(Fixture fixture) throws Exception {
         Path model = GoldenFixture.locate(fixture);
         if (model == null) {

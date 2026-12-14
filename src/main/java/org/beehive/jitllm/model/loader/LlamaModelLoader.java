@@ -94,21 +94,24 @@ public class LlamaModelLoader extends AbstractModelLoader<Llama, LlamaConfigurat
 
     @Override
     protected Pair<float[], float[]> precomputeRopeFrequencies(LlamaConfiguration config) {
+        // rope_freqs.weight, when the file has it, carries the checkpoint's long-context scaling
+        // (Llama 3.1/3.2's "llama3" rope scaling); llama.cpp divides each pair's frequency by it.
         return RopeFrequencies.precomputeFreqsCis(
                 config.contextLength(),
                 config.dim() / config.numberOfHeads(),
                 config.ropeTheta(),
-                false,
-                1.0f,
-                1.0f,
-                1.0f,
-                config.contextLength());
+                ropeFrequencyFactors());
     }
 
     @Override
     protected Llama createModel(LlamaConfiguration config, Tokenizer tokenizer, Weights weights) {
         return new Llama(
-                config, tokenizer, weights, new LlamaChatFormat((LlamaTokenizer) tokenizer));
+                config,
+                tokenizer,
+                weights,
+                new LlamaChatFormat(
+                        (LlamaTokenizer) tokenizer,
+                        (String) gguf.getMetadata().get("tokenizer.chat_template")));
     }
 
     // @formatter:off

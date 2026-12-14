@@ -66,12 +66,29 @@ public class LlamaQ8_0FFNLayers
             SchedulerType schedulerType,
             int firstLayer,
             int endLayer) {
+        this(state, weights, config, schedulerType, firstLayer, endLayer, true);
+    }
+
+    /**
+     * As the public constructor, building the layer graphs only when {@code build}: a subclass
+     * whose graphs read its own fields builds them itself, once those are set.
+     */
+    protected LlamaQ8_0FFNLayers(
+            LlamaState state,
+            LlamaTornadoWeights weights,
+            LlamaConfiguration config,
+            SchedulerType schedulerType,
+            int firstLayer,
+            int endLayer,
+            boolean build) {
         super(state, weights, config, schedulerType);
         restrictToLayers(firstLayer, endLayer);
         this.projections =
                 new QuantizedProjections(
                         context, state.workspace, LOCAL_WORK_GROUP_SIZE_ALLOC, PACKED_LOCAL);
-        setupFFNLayers();
+        if (build) {
+            setupFFNLayers();
+        }
     }
 
     /**
@@ -568,10 +585,10 @@ public class LlamaQ8_0FFNLayers
     static final int LAYERS_PER_GRAPH = 8;
 
     /** Lanes per output row of the packed projections: a multiple of 32. */
-    private static final int PACKED_LOCAL = 64;
+    protected static final int PACKED_LOCAL = 64;
 
     /** The per-weight projections of a layer that is not entirely Q8_0. */
-    private final QuantizedProjections projections;
+    protected final QuantizedProjections projections;
 
     // @formatter:off
     /**

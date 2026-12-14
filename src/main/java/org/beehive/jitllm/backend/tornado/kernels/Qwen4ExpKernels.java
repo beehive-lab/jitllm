@@ -92,6 +92,135 @@ public final class Qwen4ExpKernels {
     // matrixVector*Warp kernels) for short ones, where a workgroup would leave lanes idle.
 
     /**
+     * {@code scale · (quants . x)} over the eight weights {@code quarter..quarter+8} of the Q8_0
+     * block at byte {@code at}, against {@code x[xAt + quarter ..]}: one lane's share when four
+     * lanes split a block, as {@link #matVecQ8_0} does.
+     */
+    private static float quarterDotQ8_0(ByteArray w, int at, FloatArray x, int xAt, int quarter) {
+        float scale = w.getHalfFloat(at).getFloat32();
+        // Blocks are 34 bytes, so their quants are only two-byte aligned.
+        int q = at + 2 + quarter;
+        int p0 = w.getHalfFloat(q).getHalfFloatValue();
+        int p1 = w.getHalfFloat(q + 2).getHalfFloatValue();
+        int p2 = w.getHalfFloat(q + 4).getHalfFloatValue();
+        int p3 = w.getHalfFloat(q + 6).getHalfFloatValue();
+        Float4 lo = x.getFloat4(xAt + quarter);
+        Float4 hi = x.getFloat4(xAt + quarter + 4);
+        float dot =
+                ((p0 << 24) >> 24) * lo.getX()
+                        + ((p0 << 16) >> 24) * lo.getY()
+                        + ((p1 << 24) >> 24) * lo.getZ()
+                        + ((p1 << 16) >> 24) * lo.getW()
+                        + ((p2 << 24) >> 24) * hi.getX()
+                        + ((p2 << 16) >> 24) * hi.getY()
+                        + ((p3 << 24) >> 24) * hi.getZ()
+                        + ((p3 << 16) >> 24) * hi.getW();
+        return scale * dot;
+    }
+
+    /**
+     * A warp's lane-partial dot of the Q8_0 row at byte {@code rowAt} ({@code blocks} blocks) with
+     * {@code x}: four lanes to a block, so a warp step covers eight consecutive blocks.
+     */
+    private static float warpRowDotQ8_0(
+            ByteArray w, int rowAt, FloatArray x, int blocks, int lane) {
+        int quarter = (lane & 3) << 3;
+        float partial = 0.0f;
+        for (int b = lane >> 2; b < blocks; b += 8) {
+            partial += quarterDotQ8_0(w, rowAt + b * Q8_0_BLOCK_BYTES, x, b * 32, quarter);
+        }
+        return partial;
+    }
+
+    /** The sum of {@code v} over a warp, in lane 0. */
+    private static float warpSum(KernelContext context, float v) {
+        v += context.simdShuffleDown(v, 16);
+        v += context.simdShuffleDown(v, 8);
+        v += context.simdShuffleDown(v, 4);
+        v += context.simdShuffleDown(v, 2);
+        v += context.simdShuffleDown(v, 1);
+        return v;
+    }
+
+    /**
+     * {@code out = w . x} over a Q8_0 {@code [rows, n]} tensor, a warp per row and {@code
+     * Gemma4Kernels.WARP_ROWS_PER_GROUP} rows per workgroup, four lanes to a block ({@link
+     * #warpRowDotQ8_0}): a row of up to eight blocks is one warp step. Example: Qwen4-35B-A3B's
+     * hyper-connection up projections, 8192 rows over {@code n = 256}. Worker: as {@code
+     * Gemma4Kernels.matrixVectorQ8_0Warp}.
+     */
+    public static void matVecQ8_0WarpQuarter(
+            KernelContext context, FloatArray x, FloatArray out, ByteArray w, int n, int rows) {
+        int lane = context.localIdx & 31;
+        int row = context.groupIdx * Gemma4Kernels.WARP_ROWS_PER_GROUP + (context.localIdx >> 5);
+        if (row < rows) {
+            int blocks = n / 32;
+            float sum =
+                    warpSum(
+                            context,
+                            warpRowDotQ8_0(w, row * blocks * Q8_0_BLOCK_BYTES, x, blocks, lane));
+            if (lane == 0) {
+                out.set(row, sum);
+            }
+        }
+    }
+
+    /**
+     * {@code outA = wA . x} and {@code outB = wB . x} in one dispatch, over Q8_0 tensors of {@code
+     * dA} and {@code dB} rows of the same {@code n}, a workgroup per row as {@link #matVecQ8_0}.
+     * For the hyper-connection down and inject projections, which read the same normed residual:
+     * the inject's four rows would otherwise be a dispatch of their own. Worker: {@code dA + dB}
+     * workgroups of {@code localSize} lanes.
+     */
+    public static void matVecQ8_0Pair(
+            KernelContext context,
+            FloatArray x,
+            FloatArray outA,
+            ByteArray wA,
+            int dA,
+            FloatArray outB,
+            ByteArray wB,
+            int dB,
+            int n,
+            int localSize) {
+        int r = context.groupIdx;
+        if (r >= dA + dB) {
+            return;
+        }
+        float[] sums = context.allocateFloatLocalArray(32);
+        int blocks = n / 32;
+        int quarter = (context.localIdx & 3) << 3;
+        float partial = 0.0f;
+        if (r < dA) {
+            int rowAt = r * blocks * Q8_0_BLOCK_BYTES;
+            for (int b = context.localIdx >> 2; b < blocks; b += localSize >> 2) {
+                partial += quarterDotQ8_0(wA, rowAt + b * Q8_0_BLOCK_BYTES, x, b * 32, quarter);
+            }
+        } else {
+            int rowAt = (r - dA) * blocks * Q8_0_BLOCK_BYTES;
+            for (int b = context.localIdx >> 2; b < blocks; b += localSize >> 2) {
+                partial += quarterDotQ8_0(wB, rowAt + b * Q8_0_BLOCK_BYTES, x, b * 32, quarter);
+            }
+        }
+        partial = warpSum(context, partial);
+        if ((context.localIdx & 31) == 0) {
+            sums[context.localIdx >> 5] = partial;
+        }
+        context.localBarrier();
+        if (context.localIdx == 0) {
+            float total = 0.0f;
+            for (int i = 0; i < localSize >> 5; i++) {
+                total += sums[i];
+            }
+            if (r < dA) {
+                outA.set(r, total);
+            } else {
+                outB.set(r - dA, total);
+            }
+        }
+    }
+
+    /**
      * {@code out[r] = w[r] . x}, Q8_0, a workgroup per row.
      *
      * <p>Four lanes share each 34-byte block, eight weights a lane, so a warp step covers eight
@@ -708,10 +837,9 @@ public final class Qwen4ExpKernels {
     // @formatter:off
     /**
      * The shared expert's {@code hb[r] = silu(gate[r] . x) · (up[r] . x)} over Q8_0 {@code [H, n]}
-     * tensors, a warp per row and {@value #EXPERT_WARP_ROWS} rows per workgroup: lane {@code l}
-     * takes element {@code l} of every 32-weight block, so a block's quants are one coalesced read
-     * and its scale a broadcast, as {@code Gemma4Kernels.matrixVectorQ8_0Warp}; the gate and up
-     * rows share the activation loads. Worker: {@code ceil(H / 8) * 256} lanes, local 256.
+     * tensors, a warp per row and {@value #EXPERT_WARP_ROWS} rows per workgroup: four lanes to a
+     * block ({@link #warpRowDotQ8_0}), so a warp step covers eight blocks rather than one; the gate
+     * and up rows share the activation loads. Worker: {@code ceil(H / 8) * 256} lanes, local 256.
      */
     // @formatter:on
     public static void sharedGateUpSiLUQ8_0Warp(
@@ -729,24 +857,16 @@ public final class Qwen4ExpKernels {
         }
         int blocks = n / 32;
         int rowBase = row * blocks * Q8_0_BLOCK_BYTES;
+        int quarter = (lane & 3) << 3;
         float g = 0.0f;
         float u = 0.0f;
-        for (int b = 0; b < blocks; b++) {
+        for (int b = lane >> 2; b < blocks; b += 8) {
             int off = rowBase + b * Q8_0_BLOCK_BYTES;
-            float xv = x.get(b * 32 + lane);
-            g += gate.getHalfFloat(off).getFloat32() * gate.get(off + 2 + lane) * xv;
-            u += up.getHalfFloat(off).getFloat32() * up.get(off + 2 + lane) * xv;
+            g += quarterDotQ8_0(gate, off, x, b * 32, quarter);
+            u += quarterDotQ8_0(up, off, x, b * 32, quarter);
         }
-        g += context.simdShuffleDown(g, 16);
-        g += context.simdShuffleDown(g, 8);
-        g += context.simdShuffleDown(g, 4);
-        g += context.simdShuffleDown(g, 2);
-        g += context.simdShuffleDown(g, 1);
-        u += context.simdShuffleDown(u, 16);
-        u += context.simdShuffleDown(u, 8);
-        u += context.simdShuffleDown(u, 4);
-        u += context.simdShuffleDown(u, 2);
-        u += context.simdShuffleDown(u, 1);
+        g = warpSum(context, g);
+        u = warpSum(context, u);
         if (lane == 0) {
             hb.set(row, g / (1.0f + TornadoMath.exp(-g)) * u);
         }
@@ -771,20 +891,10 @@ public final class Qwen4ExpKernels {
             return;
         }
         int blocks = hidden / 32;
-        int rowBase = row * blocks * Q8_0_BLOCK_BYTES;
-        float sum = 0.0f;
-        for (int b = 0; b < blocks; b++) {
-            int off = rowBase + b * Q8_0_BLOCK_BYTES;
-            sum +=
-                    down.getHalfFloat(off).getFloat32()
-                            * down.get(off + 2 + lane)
-                            * hb.get(b * 32 + lane);
-        }
-        sum += context.simdShuffleDown(sum, 16);
-        sum += context.simdShuffleDown(sum, 8);
-        sum += context.simdShuffleDown(sum, 4);
-        sum += context.simdShuffleDown(sum, 2);
-        sum += context.simdShuffleDown(sum, 1);
+        float sum =
+                warpSum(
+                        context,
+                        warpRowDotQ8_0(down, row * blocks * Q8_0_BLOCK_BYTES, hb, blocks, lane));
         if (lane == 0) {
             out.set(row, out.get(row) + gateWeight.get(0) * sum);
         }

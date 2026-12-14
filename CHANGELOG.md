@@ -8,6 +8,44 @@ Releases up to and including 1.0.0 of 2026-07-28 are GPULlama3.java releases (ar
 `llama-tornado` and `llamaTornado` launchers are now `jitllm` and `jitllm4j`, and `-Dllama.*`
 properties are now `-Djitllm.*`.
 
+## [Unreleased]
+
+### Engine
+
+- `LLMEngine` now drops its per-request bookkeeping (handle, generated-token count, submission
+  time) when a request completes, is cancelled, fails or is rejected. Before, every request left
+  an entry behind for the life of the engine, an unbounded leak under
+  `jitllm serve --continuous-batching`.
+- Lazy KV block allocation and recompute preemption in `LLMEngine`'s scheduler, after vLLM v1:
+  leases grow as sequences do, and a pool that runs dry preempts the latest-admitted request,
+  which re-feeds its prompt and generated tokens on readmission. Greedy output is unchanged
+  and no token is emitted twice. Counted in the new `REQUESTS_PREEMPTED` metric. The earlier
+  whole-budget reservation stays available as `KvAllocation.WHOLE_BUDGET`.
+
+### Other Changes
+
+- [feat][sampler] LogitsProcessor SPI and full per-request SamplingParams
+- [feat][bench] `jitllm bench serve`: an OpenAI-API load generator after `vllm bench serve` (random, fixed and ShareGPT prompts, `--shared-prefix-len`, Poisson `--request-rate`, `--max-concurrency`), reporting throughput, TTFT/TPOT/ITL/E2EL mean, median and percentiles, goodput under `--goodput` SLOs, `/metrics` deltas when the server has them, and JSON with `--save-result`
+- [feat][server] Prometheus `GET /metrics` on `jitllm serve`: vLLM's serving metrics under a `jitllm:` prefix (requests running/waiting, KV usage, prefix-cache hits, token counters, request success by finish reason, TTFT/ITL/e2e/queue-time histograms), for the single-session server and `--continuous-batching`; `--no-metrics` turns it off
+- [docs][server] `examples/prometheus/`: Prometheus and Grafana for `jitllm serve` in one `docker compose up`, with a provisioned serving dashboard and a stdlib-only load script
+- [refactor][server] Split OpenAIServer into request parsers and endpoint handlers
+
+## [3.1.1] - 2026-12-10
+
+### Other Changes
+
+- Spring AI integration: @since 3.1.1 ([#323](https://github.com/beehive-lab/jitllm/pull/323))
+- Add a release-jitllm skill ([#192](https://github.com/beehive-lab/jitllm/pull/192))
+- Add the Spring AI integration under spring-ai/ ([#321](https://github.com/beehive-lab/jitllm/pull/321))
+- [docs] Update the LangChain4j integration skill from the jitllm 3.1.0 upgrade ([#285](https://github.com/beehive-lab/jitllm/pull/285))
+- Port Qwen4 (qwen4exp) ([#299](https://github.com/beehive-lab/jitllm/pull/299))
+- Build and run jitllm without a TornadoVM SDK: TornadoVM from Maven Central by default ([#297](https://github.com/beehive-lab/jitllm/pull/297))
+- JBang: default to CUDA only where it can run, else OpenCL ([#298](https://github.com/beehive-lab/jitllm/pull/298))
+- Build native images without shared arenas, and give the real reason the CPU path is scalar ([#292](https://github.com/beehive-lab/jitllm/pull/292))
+- Use split-KV lane attention for FP16-cache decode on Metal (Granite, Llama Q8_0/Q4_0, 64-wide heads) ([#291](https://github.com/beehive-lab/jitllm/pull/291))
+- Restore attribution for code derived from Llama3.java ([#286](https://github.com/beehive-lab/jitllm/pull/286))
+- Accept TornadoVM HIP SDKs in the jitllm and jitllm4j launchers ([#284](https://github.com/beehive-lab/jitllm/pull/284))
+
 ## [3.1.0] - 2026-11-25
 
 ### Other Changes

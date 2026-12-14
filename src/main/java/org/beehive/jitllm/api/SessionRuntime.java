@@ -96,6 +96,21 @@ sealed interface SessionRuntime permits LegacySessionRuntime, LoweredSessionRunt
      */
     void reseed(int token);
 
+    /** The token the next turn would feed first at its start position: see {@link #reseed}. */
+    int seedToken();
+
+    /**
+     * Whether the loop this runtime generates with feeds the seed at a continuation's start
+     * position, ahead of the prompt; see {@link
+     * org.beehive.jitllm.model.Model#continuationFeedsSeed}.
+     *
+     * @param sessionPolicy the session's policy, for a runtime that has no state to read one from
+     */
+    boolean continuationFeedsSeed(
+            org.beehive.jitllm.model.Model model,
+            boolean gpu,
+            org.beehive.jitllm.runtime.policy.ExecutionPolicy sessionPolicy);
+
     /** Returns this session's logical state to its starting point. */
     void reset();
 

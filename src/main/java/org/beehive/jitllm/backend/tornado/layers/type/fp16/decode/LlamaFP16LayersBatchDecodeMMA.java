@@ -214,7 +214,9 @@ public class LlamaFP16LayersBatchDecodeMMA implements BatchDecodeLayers {
                 weights.rms_ffn_weightLayered[layerIndex].asFloatArray(),
                 weights.w1Layered[layerIndex].asHalfFloatArray(),
                 weights.w2Layered[layerIndex].asHalfFloatArray(),
-                weights.w3Layered[layerIndex].asHalfFloatArray());
+                weights.w3Layered[layerIndex].asHalfFloatArray(),
+                weights.freq_cis_realFlat.asFloatArray(),
+                weights.freq_cis_imagFlat.asFloatArray());
 
         int dim = config.dim();
         int kvDim = config.kvDim();
@@ -268,7 +270,8 @@ public class LlamaFP16LayersBatchDecodeMMA implements BatchDecodeLayers {
                         state.workspace.qkvResultBatch,
                         keyCacheBatchFP16,
                         valueCacheBatchFP16,
-                        config.ropeTheta(),
+                        weights.freq_cis_realFlat.asFloatArray(),
+                        weights.freq_cis_imagFlat.asFloatArray(),
                         kvDim,
                         config.headSize(),
                         layerIndex,
@@ -285,7 +288,8 @@ public class LlamaFP16LayersBatchDecodeMMA implements BatchDecodeLayers {
                         state.workspace.qkvResultBatch,
                         keyCacheBatch,
                         valueCacheBatch,
-                        config.ropeTheta(),
+                        weights.freq_cis_realFlat.asFloatArray(),
+                        weights.freq_cis_imagFlat.asFloatArray(),
                         kvDim,
                         config.headSize(),
                         layerIndex,
@@ -340,7 +344,8 @@ public class LlamaFP16LayersBatchDecodeMMA implements BatchDecodeLayers {
                     state.workspace.qkvResultBatch,
                     keyCacheBatch,
                     valueCacheBatch,
-                    config.ropeTheta(),
+                    weights.freq_cis_realFlat.asFloatArray(),
+                    weights.freq_cis_imagFlat.asFloatArray(),
                     kvDim,
                     config.headSize(),
                     layerIndex,

@@ -199,7 +199,10 @@ abstract class TensorCoreSteps implements Instance {
                     graph.getTaskGraphName());
         }
         producers.put(first.output().name(), first);
-        grid(graph, task, mmaGrid(first.batchSize(), step.outputWidth()));
+        // A projection that registered its own grid for the task keeps it.
+        grids.putIfAbsent(
+                graph.getTaskGraphName() + "." + task,
+                mmaGrid(first.batchSize(), step.outputWidth()));
         return first;
     }
 

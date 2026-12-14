@@ -16,6 +16,7 @@ Respect the assigned mode and hypothesis test. Return samples, run validity, unc
 | --- | --- |
 | Whole launch/first token | `jitllm`; Java `inference/TokenGenerationLoop.java`, `auxiliary/RunMetrics.java`, `auxiliary/metrics/{RunMetricsSnapshot,JsonMetricsRenderer}.java` |
 | In-process warmed forwards, pp/tg/KV depth/synthetic | Java `bench/JitllmBench.java`; `./jitllm --bench --help` |
+| Serving latency under load (TTFT/TPOT/ITL/E2EL percentiles, goodput, vs vLLM) | `./jitllm bench serve --help` against a running `jitllm serve`; see `jitllm-serving` |
 | Paired commits or JVM properties | `scripts/perf-ab-run.sh`, `scripts/perf_gate.py` paired mode |
 | Historical tracking | `scripts/perf-gate-run.sh`, `scripts/perf-gate-tolerances.json` |
 | Requested full backend matrix | `scripts/benchmark_backends.sh` (rebuilds dependencies/selects JDK) |
