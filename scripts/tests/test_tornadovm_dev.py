@@ -299,7 +299,7 @@ class WorkflowRevisionPropagation(unittest.TestCase):
         self.assertNotIn("current/provenance.json", yaml.dump(action))
         self.assertIn("install_dir", action["outputs"])
 
-    def test_build_and_run_resolves_once_and_passes_it_everywhere(self):
+    def test_build_and_run_resolves_once_and_passes_it_to_every_sdk_job(self):
         wf = self._load("build-and-run.yml")
         jobs = wf["jobs"]
         self.assertIn("resolve-tornadovm", jobs)
@@ -308,25 +308,31 @@ class WorkflowRevisionPropagation(unittest.TestCase):
             if name == "resolve-tornadovm":
                 continue
             uses_action = [s for s in job.get("steps", []) if s.get("uses") == "./.github/actions/setup-tornadovm"]
-            calls_reusable = job.get("uses", "").endswith("standalone-inference.yml")
             needs = job.get("needs", [])
             needs = [needs] if isinstance(needs, str) else needs
-            if uses_action or calls_reusable:
+            if uses_action:
                 self.assertIn("resolve-tornadovm", needs, f"{name} does not depend on resolve-tornadovm")
             for step in uses_action:
                 self.assertEqual(step["with"]["ref"], expected, f"{name} passes a different revision")
                 self.assertNotIn("env", step, f"{name} still sets TORNADO_ROOT by hand")
-            if calls_reusable:
-                self.assertEqual(job["with"]["tornadovm_ref"], expected, f"{name} does not forward the revision")
+            # The builds and the model runs take TornadoVM from Maven Central: no revision to pass.
+            if job.get("uses", "").endswith(("standalone-inference.yml", "build-maven-central.yml")):
+                self.assertNotIn("tornadovm_ref", job.get("with", {}), f"{name} passes a TornadoVM revision")
 
-    def test_reusable_workflow_takes_the_revision_and_forwards_it(self):
-        wf = self._load("standalone-inference.yml")
-        inputs = wf[True]["workflow_call"]["inputs"] if True in wf else wf["on"]["workflow_call"]["inputs"]
-        self.assertTrue(inputs["tornadovm_ref"]["required"])
-        steps = wf["jobs"]["run"]["steps"]
-        uses = [s for s in steps if s.get("uses") == "./.github/actions/setup-tornadovm"]
-        self.assertEqual(len(uses), 1)
-        self.assertEqual(uses[0]["with"]["ref"], "${{ inputs.tornadovm_ref }}")
+    def test_reusable_workflows_take_tornadovm_from_maven_central(self):
+        for name in ("standalone-inference.yml", "build-maven-central.yml"):
+            wf = self._load(name)
+            on = wf[True] if True in wf else wf["on"]
+            self.assertNotIn("tornadovm_ref", on["workflow_call"]["inputs"], name)
+            for job_name, job in wf["jobs"].items():
+                steps = job["steps"]
+                self.assertFalse(
+                    [s for s in steps if s.get("uses") == "./.github/actions/setup-tornadovm"],
+                    f"{name}:{job_name} sets up a TornadoVM SDK")
+                # Empty, whatever the runner's own environment exports: the build then stages
+                # TornadoVM from Maven Central and the launcher runs that copy.
+                self.assertEqual(job["env"]["TORNADOVM_HOME"], "", f"{name}:{job_name}")
+                self.assertEqual(job["env"]["MAVEN_ARGS"], "", f"{name}:{job_name}")
 
     def test_reproduction_input_exists(self):
         wf = self._load("build-and-run.yml")
