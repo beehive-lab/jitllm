@@ -700,14 +700,14 @@ public final class Qwen35BatchKernels {
      * lane holding sixteen of its column's 128 state rows in registers.
      *
      * <p>Lane {@code l} of segment {@code c} (lanes {@code 8c .. 8c + 7} of a warp) holds rows
-     * {@code r * 8 + (l % 8)}, {@code r = 0 .. 15}, loaded once from the persistent
-     * {@code [head][row][column]} layout and written back once. Per token: decay each element and
-     * fold its products with the key; a three-step butterfly gives every lane of the segment the
-     * prediction; then each element takes {@code key * correction} and its product with the query
-     * is folded in the same pass; a second butterfly gives the readout, which the segment's first
-     * lane stores. Against {@link #deltaRuleScanWarp} the reductions are sixteen-long chains and
-     * three shuffles instead of four-long chains, five shuffles and a broadcast, and a warp serves
-     * four columns, so each token's key and query are loaded by a quarter of the lanes.
+     * {@code r * 8 + (l % 8)}, {@code r = 0 .. 15}, loaded once from the persistent {@code
+     * [head][row][column]} layout and written back once. Per token: decay each element and fold its
+     * products with the key; a three-step butterfly gives every lane of the segment the prediction;
+     * then each element takes {@code key * correction} and its product with the query is folded in
+     * the same pass; a second butterfly gives the readout, which the segment's first lane stores.
+     * Against {@link #deltaRuleScanWarp} the reductions are sixteen-long chains and three shuffles
+     * instead of four-long chains, five shuffles and a broadcast, and a warp serves four columns,
+     * so each token's key and query are loaded by a quarter of the lanes.
      *
      * <p><b>Not bit-preserving</b> against the warp scan: the two reductions are reassociated. The
      * decay is applied to each element before its product, as in the other scans.
