@@ -513,6 +513,10 @@ public final class TornadoMemoryModel {
      * FP16Projections.resident}) decide: a model whose copies pass it, such as a 4B Q8_0 one, would
      * otherwise decode every weight again on every prefill chunk on a device with room to spare.
      *
+     * <p>Decoding a Q8_0 projection again on every chunk costs Qwen3-8B Q8_0 on an A100 (pp512,
+     * {@code --gpu-memory 60GB}) 42% of its prefill kernel time: 4450 tok/s per chunk against 6414
+     * resident.
+     *
      * @param others the bytes predicted for everything but the workspace
      */
     public static boolean residentDecodedProjections(
