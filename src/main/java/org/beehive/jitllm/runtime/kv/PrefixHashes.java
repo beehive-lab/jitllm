@@ -20,14 +20,14 @@ package org.beehive.jitllm.runtime.kv;
 import java.util.Arrays;
 
 /**
- * A token sequence together with the chain hashes of its leading full blocks, computed on first
- * use and kept.
+ * A token sequence together with the chain hashes of its leading full blocks, computed on first use
+ * and kept.
  *
  * <p>A request blocked at the head of the queue is looked up again on every step until it is
- * admitted. The chain hash of a block depends only on the tokens up to and including it, so
- * hashing them once per sequence — not once per lookup — leaves a repeated lookup with map probes
- * and token comparisons. A sequence whose tokens change (a preemption appends a replay) is a new
- * {@code PrefixHashes}.
+ * admitted. The chain hash of a block depends only on the tokens up to and including it, so hashing
+ * them once per sequence — not once per lookup — leaves a repeated lookup with map probes and token
+ * comparisons. A sequence whose tokens change (a preemption appends a replay) is a new {@code
+ * PrefixHashes}.
  *
  * <p>Not thread-safe; the scheduler and the KV manager use it under their own locks.
  */
@@ -38,7 +38,9 @@ public final class PrefixHashes {
     private int blockSizeTokens;
     private int hashed;
 
-    /** @param tokens the sequence; not copied, and must not change while this is in use */
+    /**
+     * @param tokens the sequence; not copied, and must not change while this is in use
+     */
     public PrefixHashes(int[] tokens) {
         this.tokens = tokens;
     }
