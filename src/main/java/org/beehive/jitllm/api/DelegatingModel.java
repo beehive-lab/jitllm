@@ -107,6 +107,9 @@ final class DelegatingModel implements TextGenerationModel {
      */
     private final int maxConcurrentSessions;
 
+    /** The file this model was loaded from: what a memory failure's plan is predicted for. */
+    private final Path source;
+
     DelegatingModel(Model delegate, Path source, boolean gpu) {
         this(
                 delegate,
@@ -170,6 +173,7 @@ final class DelegatingModel implements TextGenerationModel {
         }
         this.maxConcurrentSessions = maxConcurrentSessions;
         this.delegate = delegate;
+        this.source = source;
         this.gpu = gpu;
         this.thinkingMode = thinkingMode;
         this.reasoningEffort = reasoningEffort;
@@ -446,7 +450,7 @@ final class DelegatingModel implements TextGenerationModel {
                 if (gpu
                         && org.beehive.jitllm.backend.tornado.DeviceMemoryExhaustedException
                                 .isDeviceExhaustion(failure)) {
-                    throw InsufficientDeviceMemoryException.buildingSession(failure);
+                    throw outOfDeviceMemory(failure, contextLength, policy);
                 }
                 throw failure;
             }
@@ -530,6 +534,41 @@ final class DelegatingModel implements TextGenerationModel {
      * the lowered one over session-private key/value arrays: that is the topology in which one
      * session executes against another's cache.
      */
+    /**
+     * A session runtime that owns its state, reporting device memory running out while its plan is
+     * built with the plan predicted for its context.
+     */
+    private SessionRuntime legacyRuntime(
+            org.beehive.jitllm.model.Model delegate,
+            org.beehive.jitllm.runtime.kv.KvLease lease,
+            ExecutionPolicy policy) {
+        return new LegacySessionRuntime(
+                delegate,
+                lease,
+                policy,
+                storageOptions,
+                failure -> outOfDeviceMemory(failure, lease.tokenCapacity(), policy));
+    }
+
+    /**
+     * {@code failure}, device memory running out while a session of {@code contextLength} tokens
+     * was built under {@code policy}, as the public exception. It carries the plan predicted for
+     * that session and, when the budget is what stopped it, the longest context the budget holds:
+     * the session path used to report only the size of the allocation that failed, while a load
+     * that ran out reported the plan.
+     */
+    InsufficientDeviceMemoryException outOfDeviceMemory(
+            Throwable failure, int contextLength, ExecutionPolicy policy) {
+        ModelOptions options =
+                ModelOptions.builder()
+                        .contextLength(contextLength)
+                        .executionPolicy(policy)
+                        .storageOptions(storageOptions)
+                        .maxConcurrentSessions(maxConcurrentSessions)
+                        .build();
+        return InsufficientDeviceMemoryException.buildingSession(failure, source, options);
+    }
+
     synchronized SessionRuntime newRuntime(
             org.beehive.jitllm.model.Model delegate,
             org.beehive.jitllm.runtime.kv.KvLease lease,
@@ -537,14 +576,14 @@ final class DelegatingModel implements TextGenerationModel {
         if (!gpu
                 || !org.beehive.jitllm.backend.tornado.lowering.LoweredPlanSelection.mayHandle(
                         delegate, executionPolicy)) {
-            return new LegacySessionRuntime(delegate, lease, policy, storageOptions);
+            return legacyRuntime(delegate, lease, policy);
         }
         if (!policy.equals(executionPolicy)) {
             // The domain's workspace is built once, for the model's policy. A session that
             // overrode it needs a program built for its own, and it cannot get one out of a
             // workspace bound to another — so it runs standalone rather than borrowing a program
             // that answers a different question.
-            return new LegacySessionRuntime(delegate, lease, policy, storageOptions);
+            return legacyRuntime(delegate, lease, policy);
         }
         if (loweredWorkspace == null) {
             if (!sessions.hasStorage()) {
@@ -557,7 +596,7 @@ final class DelegatingModel implements TextGenerationModel {
                                         + info.name()
                                         + " has no shared key/value storage; using the legacy"
                                         + " path");
-                return new LegacySessionRuntime(delegate, lease, policy, storageOptions);
+                return legacyRuntime(delegate, lease, policy);
             }
             // Allocated once per domain. A second lowered session reaches neither of these lines.
             // Sized for the model's prefill width, which the policy carries and the properties
@@ -580,7 +619,7 @@ final class DelegatingModel implements TextGenerationModel {
         }
         if (!org.beehive.jitllm.backend.tornado.lowering.LoweredPlanSelection.handles(
                 delegate, loweredWorkspace)) {
-            return new LegacySessionRuntime(delegate, lease, policy, storageOptions);
+            return legacyRuntime(delegate, lease, policy);
         }
         var key =
                 org.beehive.jitllm.backend.tornado.lowering.LoweredPlanSelection.key(

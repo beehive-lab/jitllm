@@ -20,6 +20,7 @@ package org.beehive.jitllm.inference.state;
 import org.beehive.jitllm.backend.tornado.workspace.TornadoWorkspaces;
 import org.beehive.jitllm.model.Configuration;
 import org.beehive.jitllm.model.deepseek2.DeepSeek2Configuration;
+import org.beehive.jitllm.runtime.memory.AttentionScoreAddressing;
 import org.beehive.jitllm.tensor.standard.ArrayFloatTensor;
 import org.beehive.jitllm.tensor.standard.FloatTensor;
 
@@ -114,8 +115,10 @@ public final class DeepSeek2State extends State {
         workspace.absorbedF16Batch = TornadoWorkspaces.halfFloats(rows * keyWidth);
         workspace.keysF16 = TornadoWorkspaces.halfFloats(paddedPositions * keyWidth);
         workspace.latentTF16 = TornadoWorkspaces.halfFloats(rank * paddedPositions);
-        workspace.scoresBatch = TornadoWorkspaces.floats(rows * paddedPositions);
-        workspace.probsF16Batch = TornadoWorkspaces.halfFloats(rows * paddedPositions);
+        int scoreElements =
+                AttentionScoreAddressing.elements(rows, paddedPositions, c.contextLength());
+        workspace.scoresBatch = TornadoWorkspaces.floats(scoreElements);
+        workspace.probsF16Batch = TornadoWorkspaces.halfFloats(scoreElements);
         workspace.latentBatch = TornadoWorkspaces.floats(rows * rank);
         workspace.latentF16Batch = TornadoWorkspaces.halfFloats(rows * rank);
         workspace.attnOutBatch = TornadoWorkspaces.floats(p * c.attentionOutputInputDim());

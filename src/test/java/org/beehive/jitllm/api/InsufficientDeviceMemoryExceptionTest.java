@@ -23,8 +23,10 @@ import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
 
+import java.nio.file.Path;
 import org.beehive.jitllm.backend.tornado.DeviceMemoryExhaustedException;
 import org.beehive.jitllm.runtime.diagnostics.DiagnosticCode;
+import org.beehive.jitllm.runtime.memory.ContextFit;
 import org.junit.Test;
 import uk.ac.manchester.tornado.api.exceptions.TornadoOutOfMemoryException;
 
@@ -74,6 +76,50 @@ public class InsufficientDeviceMemoryExceptionTest {
                 InsufficientDeviceMemoryException.buildingSession(backend);
         assertSame(backend, failure.getCause());
         assertEquals(backend.getMessage(), failure.getMessage());
+    }
+
+    /**
+     * Qwen3.8-27B with a 22GB budget asked for 65,536 tokens: the session path named only the
+     * allocation that failed, so nothing said a shorter context would have fitted.
+     */
+    @Test
+    public void aBudgetThatStoppedTheSessionNamesTheLongestContextItHolds() {
+        String line =
+                InsufficientDeviceMemoryException.budgetLine(
+                        new ContextFit(61_440, 262_144, 174_720, ContextFit.Limit.MEMORY_BUDGET),
+                        65_536);
+        assertTrue(line, line.contains("longest context this budget holds is 61440 tokens"));
+        assertTrue(line, line.contains("asked for 65536"));
+    }
+
+    @Test
+    public void noBudgetLineWhenTheBudgetDidNotStopIt() {
+        assertEquals(
+                "",
+                InsufficientDeviceMemoryException.budgetLine(
+                        new ContextFit(123_360, 262_144, 123_360, ContextFit.Limit.ADDRESSING),
+                        131_072));
+        assertEquals(
+                "",
+                InsufficientDeviceMemoryException.budgetLine(
+                        new ContextFit(65_536, 262_144, 174_720, ContextFit.Limit.MEMORY_BUDGET),
+                        32_768));
+    }
+
+    /** A plan that cannot be predicted leaves the finding intact and says so. */
+    @Test
+    public void aSessionWhosePlanCannotBePredictedStillReportsTheExhaustion() {
+        TornadoOutOfMemoryException device =
+                new TornadoOutOfMemoryException("Unable to allocate 1042944128 bytes of memory.");
+        InsufficientDeviceMemoryException failure =
+                InsufficientDeviceMemoryException.buildingSession(
+                        device,
+                        Path.of("no-such-model.gguf"),
+                        ModelOptions.builder().contextLength(65_536).build());
+        assertSame(device, failure.getCause());
+        assertTrue(failure.getMessage(), failure.getMessage().startsWith("[GPUL-MEM-001]"));
+        assertTrue(failure.getMessage(), failure.getMessage().contains("no memory plan available"));
+        assertNull(failure.plan());
     }
 
     @Test

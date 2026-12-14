@@ -5,6 +5,7 @@ import org.beehive.jitllm.backend.tornado.workspace.KdaDeviceArrays;
 import org.beehive.jitllm.backend.tornado.workspace.TornadoWorkspace;
 import org.beehive.jitllm.backend.tornado.workspace.TornadoWorkspaces;
 import org.beehive.jitllm.model.kimilinear.KimiLinearConfiguration;
+import org.beehive.jitllm.runtime.memory.AttentionScoreAddressing;
 
 // @formatter:off
 /**
@@ -121,8 +122,9 @@ final class KimiLinearDeviceWorkspace {
         ws.absorbedF16Batch = TornadoWorkspaces.halfFloats(rows * keyWidth);
         ws.keysF16 = TornadoWorkspaces.halfFloats(positions * keyWidth);
         ws.latentTF16 = TornadoWorkspaces.halfFloats(rank * positions);
-        ws.scoresBatch = TornadoWorkspaces.floats(rows * positions);
-        ws.probsF16Batch = TornadoWorkspaces.halfFloats(rows * positions);
+        int scoreElements = AttentionScoreAddressing.elements(rows, positions, c.contextLength());
+        ws.scoresBatch = TornadoWorkspaces.floats(scoreElements);
+        ws.probsF16Batch = TornadoWorkspaces.halfFloats(scoreElements);
         ws.latentBatch = TornadoWorkspaces.floats(rows * rank);
         ws.latentF16Batch = TornadoWorkspaces.halfFloats(rows * rank);
         ws.attnOutBatch = TornadoWorkspaces.floats(p * c.attentionOutputInputDim());

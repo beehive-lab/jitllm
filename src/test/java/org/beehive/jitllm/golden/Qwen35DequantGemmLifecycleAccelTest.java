@@ -28,7 +28,7 @@ import java.util.List;
 import java.util.Set;
 import org.beehive.jitllm.backend.tornado.PlanDispatchEvidence;
 import org.beehive.jitllm.backend.tornado.TornadoVMMasterPlan;
-import org.beehive.jitllm.backend.tornado.tensor.PackedWeights;
+import org.beehive.jitllm.backend.tornado.plan.prepacking.WeightPrepacking;
 import org.beehive.jitllm.golden.GoldenFixture.Fixture;
 import org.beehive.jitllm.inference.sampler.Sampler;
 import org.beehive.jitllm.inference.state.State;
@@ -137,15 +137,15 @@ public class Qwen35DequantGemmLifecycleAccelTest {
     /** Long enough for two full 256-token chunks and a partial third. */
     private static final String PROMPT_A =
             repeat(
-                            "A matrix multiplication combines two matrices by taking dot products of the"
-                                    + " rows of the first with the columns of the second. ",
+                            "A matrix multiplication combines two matrices by taking dot products"
+                                    + " of the rows of the first with the columns of the second. ",
                             32 * WIDTH / 256)
                     + "Explain what a matrix multiplication is in one paragraph.";
 
     private static final String PROMPT_B =
             repeat(
-                            "The river flows past the old mill, turning the wheel that grinds the grain"
-                                    + " the farmers bring each autumn. ",
+                            "The river flows past the old mill, turning the wheel that grinds the"
+                                    + " grain the farmers bring each autumn. ",
                             20 * WIDTH / 256)
                     + "Describe the mill in one paragraph.";
 
@@ -416,7 +416,7 @@ public class Qwen35DequantGemmLifecycleAccelTest {
         command.add("-Djitllm.cudaGraphs=true");
         // Unpacked Q4_0 weights: a packed weight has only the int8 GEMM, so the direct FP16
         // kernels could not be built for it.
-        command.add("-D" + PackedWeights.Q4_PROPERTY + "=false");
+        command.add("-D" + WeightPrepacking.Q4_PROPERTY + "=false");
         command.add("-cp");
         command.add(System.getProperty("java.class.path"));
         command.add(Qwen35DequantGemmLifecycleAccelTest.class.getName());

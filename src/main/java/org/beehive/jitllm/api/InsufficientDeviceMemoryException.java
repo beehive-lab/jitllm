@@ -17,7 +17,10 @@
  */
 package org.beehive.jitllm.api;
 
+import java.io.IOException;
+import java.nio.file.Path;
 import org.beehive.jitllm.runtime.diagnostics.DiagnosticCode;
+import org.beehive.jitllm.runtime.memory.ContextFit;
 import org.beehive.jitllm.runtime.memory.MemoryPlan;
 
 /**
@@ -39,19 +42,66 @@ public class InsufficientDeviceMemoryException extends RuntimeException {
     }
 
     /**
-     * {@code failure}, memory running out while a GPU session's state, workspace or plan was built,
-     * as this public type, with {@code failure} as the cause. The backend's translation keeps its
-     * message; a raw failure gets one naming the host's direct memory or the device budget. Callers
-     * ({@code DelegatingModel.newSession}, the legacy runtime's plan) check {@code
-     * DeviceMemoryExhaustedException.isDeviceExhaustion} first and rethrow anything else unchanged.
+     * {@code failure}, memory running out while a GPU session's state, workspace or plan was built
+     * for {@code options.contextLength()} tokens of {@code modelFile}, as this public type, with
+     * {@code failure} as the cause. The backend's translation keeps its message; a raw failure gets
+     * one naming the host's direct memory or the device budget. To it are added the memory plan
+     * predicted for the session and, when the budget is what stopped it, the longest context the
+     * budget holds. Callers ({@code DelegatingModel.newSession}, the legacy runtime's plan) check
+     * {@code DeviceMemoryExhaustedException.isDeviceExhaustion} first and rethrow anything else
+     * unchanged.
+     *
+     * <p>Example: Qwen3.8-27B Q4_0 with a 22GB budget, asked for 65,536 tokens, runs out while its
+     * plan is built. The plan predicts 22.96 GiB, and the message ends with the longest context
+     * that does fit — where the bare failure named only the size of one allocation.
+     */
+    static InsufficientDeviceMemoryException buildingSession(
+            Throwable failure, Path modelFile, ModelOptions options) {
+        StringBuilder message = new StringBuilder(sessionMessage(failure));
+        MemoryPlan plan = null;
+        try {
+            plan = MemoryPreflight.plan(modelFile, options.contextLength(), options);
+            message.append("\n\n").append(plan.describe());
+            message.append(
+                    budgetLine(
+                            MemoryPreflight.largestFittingContext(modelFile, options),
+                            options.contextLength()));
+        } catch (RuntimeException | IOException unavailable) {
+            // A prediction is an aid here, not the finding: the exhaustion is already established.
+            message.append("\n  (no memory plan available: ").append(unavailable).append(')');
+        }
+        return new InsufficientDeviceMemoryException(message.toString(), failure, plan);
+    }
+
+    /**
+     * The line naming the longest context the budget holds, when the budget is what stopped a
+     * session that asked for {@code asked} tokens; empty when something else did, or when the
+     * request fits.
+     */
+    static String budgetLine(ContextFit fit, int asked) {
+        if (fit.limitedBy() != ContextFit.Limit.MEMORY_BUDGET || fit.contextLength() >= asked) {
+            return "";
+        }
+        return "\n  The longest context this budget holds is "
+                + fit.contextLength()
+                + " tokens; this session asked for "
+                + asked
+                + ".";
+    }
+
+    /**
+     * {@code failure} as this type with its message alone: for a caller with no model file to
+     * predict a plan for. {@link #buildingSession(Throwable, Path, ModelOptions)} adds the plan.
      */
     static InsufficientDeviceMemoryException buildingSession(Throwable failure) {
-        String message =
-                failure instanceof org.beehive.jitllm.backend.tornado.DeviceMemoryExhaustedException
-                        ? failure.getMessage()
-                        : org.beehive.jitllm.backend.tornado.DeviceMemoryExhaustedException.message(
-                                "building a session", failure);
-        return new InsufficientDeviceMemoryException(message, failure, null);
+        return new InsufficientDeviceMemoryException(sessionMessage(failure), failure, null);
+    }
+
+    private static String sessionMessage(Throwable failure) {
+        return failure instanceof org.beehive.jitllm.backend.tornado.DeviceMemoryExhaustedException
+                ? failure.getMessage()
+                : org.beehive.jitllm.backend.tornado.DeviceMemoryExhaustedException.message(
+                        "building a session", failure);
     }
 
     /** The stable code for this failure: {@code GPUL-MEM-001}. */
