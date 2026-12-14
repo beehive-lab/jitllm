@@ -17,7 +17,9 @@
  */
 package org.beehive.jitllm.inference.sampler;
 
+import java.nio.IntBuffer;
 import java.util.Arrays;
+import java.util.List;
 import java.util.random.RandomGenerator;
 import java.util.random.RandomGeneratorFactory;
 import org.beehive.jitllm.inference.Logits;
@@ -29,6 +31,8 @@ import org.beehive.jitllm.inference.Logits;
  *
  * <ol>
  *   <li>penalties (repeat, presence, frequency), which read the tokens this sampler has returned;
+ *   <li>the {@link LogitsProcessor}s of {@link SamplingParams#logitsProcessors()}, in list order,
+ *       each given the tokens returned so far; what they mask is out for every mode below;
  *   <li>greedy argmax when the temperature is 0, and nothing below runs;
  *   <li>top-k;
  *   <li>temperature and softmax over the survivors;
@@ -85,6 +89,15 @@ public final class ProcessingSampler implements Sampler {
 
     private int step;
 
+    private final List<LogitsProcessor> processors;
+
+    /**
+     * Every returned token, oldest first; kept only when there are logits processors to read it.
+     */
+    private int[] history = new int[0];
+
+    private int historySize;
+
     /**
      * @param vocabularySize the model's vocabulary; rows are read up to it
      */
@@ -94,6 +107,10 @@ public final class ProcessingSampler implements Sampler {
                     "vocabularySize must be positive: " + vocabularySize);
         }
         this.params = params;
+        this.processors = params.logitsProcessors();
+        if (!processors.isEmpty()) {
+            this.history = new int[64];
+        }
         this.rng = RandomGeneratorFactory.getDefault().create(params.seed());
         this.vocabularySize = vocabularySize;
         this.scores = new float[vocabularySize];
@@ -119,7 +136,8 @@ public final class ProcessingSampler implements Sampler {
             scores[i] = host.get(i);
         }
         applyPenalties(scores);
-        int token = params.temperature() == 0f ? argmax(scores, n) : sample(scores, n);
+        applyProcessors(scores);
+        int token = params.temperature() == 0f ? greedy(scores, n) : sample(scores, n);
         record(token);
         return token;
     }
@@ -161,7 +179,34 @@ public final class ProcessingSampler implements Sampler {
         }
     }
 
+    private void applyProcessors(float[] s) {
+        if (processors.isEmpty()) {
+            return;
+        }
+        for (LogitsProcessor processor : processors) {
+            processor.apply(IntBuffer.wrap(history, 0, historySize).asReadOnlyBuffer(), s);
+        }
+    }
+
+    /**
+     * Argmax, refusing a row that logits processors have excluded entirely: argmax would return
+     * token 0, a token they excluded, without a word.
+     */
+    private int greedy(float[] s, int n) {
+        int token = argmax(s, n);
+        if (!processors.isEmpty() && s[token] == Float.NEGATIVE_INFINITY) {
+            throw new IllegalStateException("every token was excluded; nothing left to sample");
+        }
+        return token;
+    }
+
     private void record(int token) {
+        if (!processors.isEmpty()) {
+            if (historySize == history.length) {
+                history = Arrays.copyOf(history, history.length * 2);
+            }
+            history[historySize++] = token;
+        }
         recent[recentNext] = token;
         recentNext = (recentNext + 1) % recent.length;
         recentSize = Math.min(recentSize + 1, recent.length);

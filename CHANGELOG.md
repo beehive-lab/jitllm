@@ -16,9 +16,15 @@ properties are now `-Djitllm.*`.
   time) when a request completes, is cancelled, fails or is rejected. Before, every request left
   an entry behind for the life of the engine, an unbounded leak under
   `jitllm serve --continuous-batching`.
+- Lazy KV block allocation and recompute preemption in `LLMEngine`'s scheduler, after vLLM v1:
+  leases grow as sequences do, and a pool that runs dry preempts the latest-admitted request,
+  which re-feeds its prompt and generated tokens on readmission. Greedy output is unchanged
+  and no token is emitted twice. Counted in the new `REQUESTS_PREEMPTED` metric. The earlier
+  whole-budget reservation stays available as `KvAllocation.WHOLE_BUDGET`.
 
 ### Other Changes
 
+- [feat][sampler] LogitsProcessor SPI and full per-request SamplingParams
 - [feat][bench] `jitllm bench serve`: an OpenAI-API load generator after `vllm bench serve` (random, fixed and ShareGPT prompts, `--shared-prefix-len`, Poisson `--request-rate`, `--max-concurrency`), reporting throughput, TTFT/TPOT/ITL/E2EL mean, median and percentiles, goodput under `--goodput` SLOs, `/metrics` deltas when the server has them, and JSON with `--save-result`
 - [feat][server] Prometheus `GET /metrics` on `jitllm serve`: vLLM's serving metrics under a `jitllm:` prefix (requests running/waiting, KV usage, prefix-cache hits, token counters, request success by finish reason, TTFT/ITL/e2e/queue-time histograms), for the single-session server and `--continuous-batching`; `--no-metrics` turns it off
 - [docs][server] `examples/prometheus/`: Prometheus and Grafana for `jitllm serve` in one `docker compose up`, with a provisioned serving dashboard and a stdlib-only load script
