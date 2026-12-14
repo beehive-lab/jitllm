@@ -155,7 +155,7 @@ def compose(review_md, files, posted, footer):
         else:
             elsewhere.append(f)
 
-    body = [MARKER, "### Automated review (jitllm + Qwen3.8-27B)", ""]
+    body = [MARKER, "### Automated review (Ollama + Qwen4)", ""]
     body += [secs.get("summary") or "(no summary)", ""]
     if secs.get("verdict"):
         body += ["**Verdict:** " + " ".join(secs["verdict"].split()), ""]
