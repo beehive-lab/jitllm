@@ -30,7 +30,8 @@ env:
 
 jobs:
   build:
-    runs-on: ${{ fromJSON(format('["self-hosted","{0}"]', inputs.runner_os)) }}
+    # Linux asks for X64 too: caprica (Linux ARM64) runs the AI review only.
+    runs-on: ${{ fromJSON(format('["self-hosted","{0}","{1}"]', inputs.runner_os, inputs.runner_os == 'Linux' && 'X64' || 'ARM64')) }}
     timeout-minutes: 45
     # No SDK: TORNADOVM_HOME empty, whatever the runner's own environment exports.
     env:

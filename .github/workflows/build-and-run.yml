@@ -43,6 +43,8 @@ env:
   PERF_HISTORY_FILE: docs/perf-history.jsonl
 
 jobs:
+  # Linux jobs ask for X64 too: caprica (Linux ARM64) runs the AI review only
+  # (pr-code-review.yml), and GitHub's built-in Linux label cannot be taken off it.
   # The builds, the model runs and the performance gate use the TornadoVM release from Maven
   # Central (build-maven-central.yml). The jobs that need a TornadoVM SDK -- the Spring AI and
   # Quarkus integrations and the native image -- follow upstream TornadoVM develop: its head is
@@ -77,7 +79,7 @@ jobs:
 
   code-quality:
     if: github.repository == 'beehive-lab/jitllm'
-    runs-on: [self-hosted, Linux]
+    runs-on: [self-hosted, Linux, X64]
     timeout-minutes: 30
 
     steps:
@@ -131,17 +133,19 @@ jobs:
   # against TornadoVM develop, as the Quarkus integration job does.
   spring-ai-integration:
     if: github.repository == 'beehive-lab/jitllm'
-    runs-on: [self-hosted, "${{ matrix.os }}"]
+    runs-on: [self-hosted, "${{ matrix.os }}", "${{ matrix.arch }}"]
     needs: [build-linux, build-macos, resolve-tornadovm]
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
         os: [Linux]
+        arch: [X64]
         backend: [opencl, cuda]
         jdk: ['21', '25']
         include:
           - os: macOS
+            arch: ARM64
             backend: metal
             jdk: '21'
 
@@ -193,7 +197,7 @@ jobs:
   # Not required yet (continue-on-error): make it required once it has been stable.
   native-image:
     if: github.repository == 'beehive-lab/jitllm'
-    runs-on: [self-hosted, "${{ matrix.os }}"]
+    runs-on: [self-hosted, "${{ matrix.os }}", "${{ matrix.arch }}"]
     needs: [code-quality, resolve-tornadovm]
     continue-on-error: true
     # The Mac usually builds the JDK 25 Metal SDK here first: build-macos only prepares JDK 21.
@@ -203,10 +207,13 @@ jobs:
       matrix:
         include:
           - os: Linux
+            arch: X64
             backend: cuda
           - os: Linux
+            arch: X64
             backend: opencl
           - os: macOS
+            arch: ARM64
             backend: metal
 
     steps:
@@ -385,7 +392,7 @@ jobs:
   # delete the `&& false` from the condition.
   quarkus-langchain4j-integration:
     if: github.repository == 'beehive-lab/jitllm' && false
-    runs-on: [self-hosted, Linux]
+    runs-on: [self-hosted, Linux, X64]
     needs: [build-linux, resolve-tornadovm]
     timeout-minutes: 45
     strategy:
@@ -590,7 +597,7 @@ jobs:
       github.event_name == 'workflow_dispatch' &&
       github.ref == 'refs/heads/main'
 
-    runs-on: [self-hosted, Linux]
+    runs-on: [self-hosted, Linux, X64]
     needs: [standalone-inference-linux]
     timeout-minutes: 30
     # TornadoVM from Maven Central, as the inference it gates ran with: no SDK.
@@ -654,7 +661,7 @@ jobs:
       github.event_name == 'workflow_dispatch' &&
       github.ref == 'refs/heads/main'
 
-    runs-on: [self-hosted, Linux]
+    runs-on: [self-hosted, Linux, X64]
     needs: [standalone-inference-linux]
     timeout-minutes: 15
 
