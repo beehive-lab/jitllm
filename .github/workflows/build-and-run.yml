@@ -43,10 +43,11 @@ env:
   PERF_HISTORY_FILE: docs/perf-history.jsonl
 
 jobs:
-  # Development CI follows upstream TornadoVM develop: its head is resolved ONCE here and the
-  # same commit reaches every build and inference job below, including the reusable
-  # standalone-inference workflow, so one run is one runtime. A run can be reproduced by
-  # dispatching it with that commit.
+  # The builds, the model runs and the performance gate use the TornadoVM release from Maven
+  # Central (build-maven-central.yml). The jobs that need a TornadoVM SDK -- the Spring AI and
+  # Quarkus integrations and the native image -- follow upstream TornadoVM develop: its head is
+  # resolved ONCE here and the same commit reaches each of them, so one run is one runtime. A run
+  # can be reproduced by dispatching it with that commit.
   resolve-tornadovm:
     if: github.repository == 'beehive-lab/jitllm'
     runs-on: ubuntu-latest
@@ -98,23 +99,51 @@ jobs:
       - name: Run the Python tooling tests
         run: make test-scripts
 
-  # Linux build and Class A gates, on both published JDK lines. The artifact coordinates and
-  # the TornadoVM line both follow from the JDK the build runs on (pom.xml's jdk21/jdk22plus
-  # profiles), so a line that is never compiled here is a line nobody has checked.
+  # The build and Class A gates, with TornadoVM from Maven Central (no SDK): what a user gets
+  # from `./mvnw package` and `./jitllm`. Each OS's backends on both published JDK lines; the
+  # artifact coordinates and the TornadoVM line both follow from the JDK the build runs on
+  # (pom.xml's jdk21/jdk22plus profiles), so a line that is never compiled here is a line nobody
+  # has checked. See build-maven-central.yml for the steps.
   #
-  # Split from the macOS job rather than expressed as one matrix with an `os` dimension: jobs
-  # depend on jobs, not on matrix cells, so with one `build` job an unavailable Mac runner
-  # leaves every Linux consumer queued behind it.
+  # One job per OS rather than one matrix with an `os` dimension: jobs depend on jobs, not on
+  # matrix cells, so with one `build` job an unavailable Mac runner leaves every Linux consumer
+  # queued behind it.
   build-linux:
     if: github.repository == 'beehive-lab/jitllm'
-    runs-on: [self-hosted, Linux]
-    needs: [code-quality, resolve-tornadovm]
+    needs: [code-quality]
+    uses: ./.github/workflows/build-maven-central.yml
+    with:
+      runner_os: Linux
+      backends: '["opencl", "cuda"]'
+
+  build-macos:
+    if: github.repository == 'beehive-lab/jitllm'
+    needs: [code-quality]
+    uses: ./.github/workflows/build-maven-central.yml
+    with:
+      runner_os: macOS
+      backends: '["opencl", "metal"]'
+
+  # The Spring AI integration (spring-ai/, a build of its own) against this jitllm: unit tests on
+  # the CPU, then the real-model ITs and the unit tests again in a TornadoVM JVM on each backend.
+  # Spring AI's own CI has no GPU; this is where it is tested. Its validation script
+  # (.agents/skills/update-spring-ai-integration) runs from a TornadoVM SDK, so this job builds
+  # against TornadoVM develop, as the Quarkus integration job does.
+  spring-ai-integration:
+    if: github.repository == 'beehive-lab/jitllm'
+    runs-on: [self-hosted, "${{ matrix.os }}"]
+    needs: [build-linux, build-macos, resolve-tornadovm]
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
+        os: [Linux]
         backend: [opencl, cuda]
         jdk: ['21', '25']
+        include:
+          - os: macOS
+            backend: metal
+            jdk: '21'
 
     steps:
       - name: Checkout jitllm
@@ -134,19 +163,10 @@ jobs:
           backend: ${{ matrix.backend }}
           jdk: ${{ matrix.jdk }}
 
-      - name: Build and unit-test jitllm
-        run: |
-          set -euo pipefail
-          # Compiles against the SDK the previous step prepared and exported as TORNADOVM_HOME;
-          # the POM refuses an SDK of the other JDK line.
-          ./mvnw clean install
-          JITLLM_VERSION=$(./mvnw -q help:evaluate -Dexpression=project.version -DforceStdout)
-          echo "jitllm version: $JITLLM_VERSION against TornadoVM $TORNADOVM_RUNTIME_ID"
-          echo "JITLLM_VERSION=$JITLLM_VERSION" >> $GITHUB_ENV
+      # spring-ai/ depends on the jitllm in the local repository, so install this one first.
+      - name: Build jitllm
+        run: ./mvnw -q -B clean install -DskipTests
 
-      # The Spring AI integration (spring-ai/, a build of its own) against the jitllm just
-      # installed: unit tests on the CPU, then the real-model ITs and the unit tests again in a
-      # TornadoVM JVM on this backend. Spring AI's own CI has no GPU; this is where it is tested.
       - name: Spring AI integration
         env:
           TORNADO_DEVICE_MEMORY: 4GB
@@ -155,193 +175,6 @@ jobs:
           ./mvnw -B -f spring-ai/pom.xml clean verify
           .agents/skills/update-spring-ai-integration/scripts/validate-spring-ai-integration.sh \
             . "$JAVA_HOME" "$TORNADOVM_HOME" "$MODELS_DIR/Qwen3-0.6B-f16.gguf"
-
-      - name: Check the artifact matches the JDK that built it
-        run: |
-          set -euo pipefail
-          # JDK 21 -> -jdk21 (class major 65); JDK 25 -> -jdk22plus, compiled with release 22 (66).
-          if [ "${{ matrix.jdk }}" = 21 ]; then EXPECTED_SUFFIX=-jdk21; EXPECTED_MAJOR=65; else EXPECTED_SUFFIX=-jdk22plus; EXPECTED_MAJOR=66; fi
-          case "$JITLLM_VERSION" in
-            *"$EXPECTED_SUFFIX") ;;
-            *) echo "::error::JDK ${{ matrix.jdk }} produced $JITLLM_VERSION, which does not end in $EXPECTED_SUFFIX"; exit 1 ;;
-          esac
-          JAR="target/jitllm-${JITLLM_VERSION}.jar"
-          MAJOR=$("$JAVA_HOME/bin/javap" -verbose -classpath "$JAR" \
-            org.beehive.jitllm.model.Model | awk '/major version:/ { print $3; exit }')
-          if [ "$MAJOR" != "$EXPECTED_MAJOR" ]; then
-            echo "::error::$JAR has class major $MAJOR, expected $EXPECTED_MAJOR"; exit 1
-          fi
-          # The seven provider/architecture SPIs. A missing one loses a model family at runtime
-          # and nothing else notices until a load fails.
-          SERVICES=$("$JAVA_HOME/bin/jar" tf "$JAR" | grep -c '^META-INF/services/org\.beehive\.jitllm\.' || true)
-          if [ "$SERVICES" != "7" ]; then
-            echo "::error::$JAR declares $SERVICES project service files, expected 7"
-            "$JAVA_HOME/bin/jar" tf "$JAR" | grep '^META-INF/services/' || true
-            exit 1
-          fi
-          # The jar is a library: TornadoVM and its dependencies come from the SDK's modules,
-          # and a bundled copy breaks containers such as Quarkus (issue #176).
-          python3 scripts/check_library_jar.py "$JAR"
-          echo "$JAR: version $JITLLM_VERSION, class major $MAJOR, $SERVICES service files"
-
-      - name: Launcher smoke test
-        run: |
-          set -euo pipefail
-          export JITLLM_ROOT="${{ github.workspace }}"
-          ./jitllm --help > /dev/null
-          # --show-command without --execute-after-show builds the whole JVM command line,
-          # which is what proves the SDK argfile was found and read.
-          ./jitllm --show-command --gpu \
-            --model "$MODELS_DIR/Llama-3.2-1B-Instruct-F16.gguf" --prompt hi \
-            | tee /tmp/llama-command.txt > /dev/null
-          # `if` blocks, not AND/OR lists: under `bash -e` a list whose final status is
-          # non-zero terminates the step, so the negative check below would fail the job
-          # precisely when it passes.
-          if ! grep -q -- "@$TORNADOVM_HOME/tornado-argfile" /tmp/llama-command.txt; then
-            echo "::error::launcher did not use the SDK argfile"
-            cat /tmp/llama-command.txt
-            exit 1
-          fi
-          if grep -q -- "-XX:+EnableJVMCI" /tmp/llama-command.txt; then
-            echo "::error::launcher hardcodes a JVMCI flag again; it must come from the SDK argfile"
-            exit 1
-          fi
-          echo "launcher command built from the SDK argfile"
-
-  build-macos:
-    if: github.repository == 'beehive-lab/jitllm'
-    runs-on: [self-hosted, macOS]
-    needs: [code-quality, resolve-tornadovm]
-    timeout-minutes: 45
-
-    steps:
-      - name: Checkout jitllm
-        uses: actions/checkout@v4
-        with:
-          clean: false
-
-      - name: Set up Java
-        uses: ./.github/actions/setup-java
-        with:
-          java_version: ${{ env.JAVA_VERSION }}
-
-      - name: Setup TornadoVM
-        uses: ./.github/actions/setup-tornadovm
-        with:
-          ref: ${{ needs.resolve-tornadovm.outputs.sha }}
-          backend: metal
-          jdk: '21'
-
-      - name: Build and unit-test jitllm
-        run: ./mvnw clean install
-
-      # The Spring AI integration (spring-ai/, a build of its own) against the jitllm just
-      # installed: unit tests on the CPU, then the real-model ITs and the unit tests again in a
-      # TornadoVM JVM on this backend. Spring AI's own CI has no GPU; this is where it is tested.
-      - name: Spring AI integration
-        env:
-          TORNADO_DEVICE_MEMORY: 4GB
-        run: |
-          set -euo pipefail
-          ./mvnw -B -f spring-ai/pom.xml clean verify
-          .agents/skills/update-spring-ai-integration/scripts/validate-spring-ai-integration.sh \
-            . "$JAVA_HOME" "$TORNADOVM_HOME" "$MODELS_DIR/Qwen3-0.6B-f16.gguf"
-
-  # What a user gets from `./mvnw package` and `./jitllm`: TornadoVM from Maven Central, no SDK.
-  # The jobs above test jitllm against TornadoVM develop built from source (setup-tornadovm adds
-  # -Dtornadovm.sdk to MAVEN_ARGS); this one builds with no SDK at all, on every backend and both
-  # JDK lines, against the release pom.xml names (tornadovm.release.version), and runs a model
-  # from the TornadoVM the build staged in target/tornadovm. On CUDA and Metal the launcher
-  # picks the backend itself, which is the part only real hardware can check: CUDA where the
-  # NVIDIA driver library is installed, Metal on macOS. OpenCL is asked for explicitly, since the
-  # same machine also has CUDA.
-  #
-  # Nothing depends on it, so a Mac runner that is not available holds up only its own cells.
-  build-maven-central:
-    if: github.repository == 'beehive-lab/jitllm'
-    runs-on: [self-hosted, "${{ matrix.os }}"]
-    needs: [code-quality]
-    timeout-minutes: 45
-    # No SDK: TORNADOVM_HOME empty, whatever the runner's own environment exports.
-    env:
-      TORNADOVM_HOME: ''
-      MAVEN_ARGS: ''
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [Linux]
-        backend: [opencl, cuda]
-        jdk: ['21', '25']
-        include:
-          - os: macOS
-            backend: metal
-            jdk: '21'
-          - os: macOS
-            backend: metal
-            jdk: '25'
-
-    steps:
-      - name: Checkout jitllm
-        uses: actions/checkout@v4
-        with:
-          clean: false
-
-      - name: Set up Java
-        uses: ./.github/actions/setup-java
-        with:
-          java_version: ${{ matrix.jdk == '25' && env.JAVA_VERSION_25 || env.JAVA_VERSION }}
-
-      - name: Build and unit-test jitllm against TornadoVM from Maven Central
-        run: |
-          set -euo pipefail
-          ./mvnw -B clean package
-          echo "TORNADOVM_ARTIFACT=$(./mvnw -q help:evaluate -Dexpression=tornadovm.version -DforceStdout)" >> $GITHUB_ENV
-
-      - name: Check the TornadoVM staged in target/tornadovm
-        run: |
-          set -euo pipefail
-          STAGED=target/tornadovm
-          STAGED_VERSION=$(sed -n 's/^tornadovm.artifact.version=//p' "$STAGED/tornadovm.properties")
-          if [ "$STAGED_VERSION" != "$TORNADOVM_ARTIFACT" ]; then
-            echo "::error::$STAGED holds TornadoVM $STAGED_VERSION, the build resolved $TORNADOVM_ARTIFACT"; exit 1
-          fi
-          for backend in metal cuda opencl; do
-            ARGFILE="$STAGED/$backend.argfile"
-            if [ ! -f "$ARGFILE" ] || [ -z "$(ls "$STAGED/$backend"/*.jar 2>/dev/null)" ]; then
-              echo "::error::$STAGED has no $backend argfile or driver jars"; exit 1
-            fi
-            # The JDK 21 line of TornadoVM is preview class files: only its argfiles enable them.
-            if [ "${{ matrix.jdk }}" = 21 ]; then
-              if ! grep -qx -- --enable-preview "$ARGFILE"; then echo "::error::$ARGFILE lacks --enable-preview"; exit 1; fi
-            else
-              if grep -qx -- --enable-preview "$ARGFILE"; then echo "::error::$ARGFILE enables preview on JDK 22+"; exit 1; fi
-            fi
-          done
-          echo "target/tornadovm: TornadoVM $STAGED_VERSION, argfiles for metal, cuda and opencl"
-
-      - name: Run a model from Maven Central's TornadoVM
-        run: |
-          set -euo pipefail
-          export JITLLM_ROOT="${{ github.workspace }}"
-          FLAGS=""
-          # OpenCL by request; CUDA and Metal by the launcher's own detection.
-          if [ "${{ matrix.backend }}" = opencl ]; then FLAGS="--opencl"; fi
-          # Metal has no verified FP16 key/value cache path (as in run-inference).
-          if [ "${{ matrix.backend }}" = metal ]; then FLAGS="$FLAGS --fp32-kv-cache"; fi
-          ./jitllm run --gpu -v $FLAGS \
-            --model "$MODELS_DIR/Qwen3-0.6B-f16.gguf" --prompt "Tell me a joke" \
-            -c 256 --max-new-tokens 32 --seed 42 2>&1 | tee "$RUNNER_TEMP/maven-central-run.log"
-          if ! grep -q "from Maven Central" "$RUNNER_TEMP/maven-central-run.log"; then
-            echo "::error::the launcher did not run the TornadoVM staged from Maven Central"; exit 1
-          fi
-          if ! grep -qE "using ${{ matrix.backend }} \(" "$RUNNER_TEMP/maven-central-run.log"; then
-            echo "::error::expected the ${{ matrix.backend }} backend"
-            grep -m1 "TornadoVM" "$RUNNER_TEMP/maven-central-run.log" || true
-            exit 1
-          fi
-          if ! grep -q "achieved tok/s" "$RUNNER_TEMP/maven-central-run.log"; then
-            echo "::error::the run produced no tokens"; exit 1
-          fi
 
   # GraalVM native image of the CLI (docs/native-image.md), built and run on every backend.
   #
@@ -522,7 +355,7 @@ jobs:
 
   standalone-inference-linux:
     if: github.repository == 'beehive-lab/jitllm'
-    needs: [build-linux, resolve-tornadovm]
+    needs: [build-linux]
     strategy:
       fail-fast: false
       matrix:
@@ -530,16 +363,14 @@ jobs:
     uses: ./.github/workflows/standalone-inference.yml
     with:
       backend: ${{ matrix.backend }}
-      tornadovm_ref: ${{ needs.resolve-tornadovm.outputs.sha }}
       runner_os: Linux
 
   standalone-inference-macos:
     if: github.repository == 'beehive-lab/jitllm'
-    needs: [build-macos, resolve-tornadovm]
+    needs: [build-macos]
     uses: ./.github/workflows/standalone-inference.yml
     with:
       backend: metal
-      tornadovm_ref: ${{ needs.resolve-tornadovm.outputs.sha }}
       runner_os: macOS
       # The same rows take far longer on the Mac than on the CUDA/OpenCL machine, so the
       # budget is per machine, not per matrix.
@@ -760,8 +591,12 @@ jobs:
       github.ref == 'refs/heads/main'
 
     runs-on: [self-hosted, Linux]
-    needs: [standalone-inference-linux, resolve-tornadovm]
+    needs: [standalone-inference-linux]
     timeout-minutes: 30
+    # TornadoVM from Maven Central, as the inference it gates ran with: no SDK.
+    env:
+      TORNADOVM_HOME: ''
+      MAVEN_ARGS: ''
 
     steps:
       - name: Checkout jitllm
@@ -773,13 +608,6 @@ jobs:
         uses: ./.github/actions/setup-java
         with:
           java_version: ${{ env.JAVA_VERSION }}
-
-      - name: Setup TornadoVM
-        uses: ./.github/actions/setup-tornadovm
-        with:
-          ref: ${{ needs.resolve-tornadovm.outputs.sha }}
-          backend: cuda
-          jdk: '21'
 
       - name: Build
         run: ./mvnw -q -B clean package -DskipTests
@@ -796,7 +624,6 @@ jobs:
             --model Llama-3.2-1B-Instruct \
             --quantization Q8_0 \
             --backend cuda \
-            --tornadovm-version "$TORNADOVM_RUNTIME_ID" \
             --machine "${{ runner.name }}" 2>&1 | tee gate-q8.log
           status=${PIPESTATUS[0]}
           set -e
@@ -828,7 +655,7 @@ jobs:
       github.ref == 'refs/heads/main'
 
     runs-on: [self-hosted, Linux]
-    needs: [standalone-inference-linux, resolve-tornadovm]
+    needs: [standalone-inference-linux]
     timeout-minutes: 15
 
     steps:
@@ -847,12 +674,11 @@ jobs:
           # Gate tuple fields (M1.7): a row missing any of these can never serve as a
           # baseline, so they are derived here rather than left null.
           GPU_NAME="$(nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | head -1)"
-          # The runtime that produced these rows, commit included: the base version alone
-          # (6.1.1) names every develop commit alike, and rows from different runtimes must
-          # not be compared as one tuple. Each sidecar carries the runtime id the inference
-          # job ran with (run-inference writes it); this is the fallback for a sidecar
-          # without one, and it names the commit this run resolved.
-          TVM_VERSION="develop+g$(echo '${{ needs.resolve-tornadovm.outputs.sha }}' | cut -c1-12)"
+          # The runtime that produced these rows: rows from different runtimes must not be
+          # compared as one tuple. Each sidecar carries the TornadoVM version the inference job
+          # ran with (run-inference writes it); this is the fallback for a sidecar without one,
+          # the Maven Central release pom.xml names.
+          TVM_VERSION="$(sed -n 's:.*<tornadovm.release.version>\(.*\)</tornadovm.release.version>.*:\1:p' pom.xml | head -1)"
           python3 scripts/process_metrics.py \
             --metrics-dir "${{ runner.temp }}/metrics-artifacts" \
             --gpu "$GPU_NAME" \

@@ -1,0 +1,138 @@
+name: Build with TornadoVM from Maven Central
+
+# What a user gets from `./mvnw package` and `./jitllm`: TornadoVM from Maven Central, no SDK.
+# Builds and unit-tests jitllm on one OS's backends and both JDK lines, against the release
+# pom.xml names (tornadovm.release.version), checks the artifact and the TornadoVM the build
+# staged in target/tornadovm, and runs a model from it. On CUDA and Metal the launcher picks the
+# backend itself, which is the part only real hardware can check: CUDA where the NVIDIA driver
+# library is installed, Metal on macOS. OpenCL is asked for explicitly, since the same machines
+# also have CUDA or Metal.
+#
+# A reusable workflow so each OS is a job of its own in build-and-run.yml: jobs depend on jobs,
+# not on matrix cells, so one matrix job would leave every Linux consumer queued behind the Mac.
+
+on:
+  workflow_call:
+    inputs:
+      runner_os:
+        description: 'macOS or Linux, as the self-hosted runner label'
+        required: true
+        type: string
+      backends:
+        description: 'JSON array of the backends to build and run on this OS'
+        required: true
+        type: string
+
+env:
+  JAVA_VERSION: 21.0.2-open
+  JAVA_VERSION_25: 25.0.2-open
+  MODELS_DIR: /opt/models
+
+jobs:
+  build:
+    runs-on: ${{ fromJSON(format('["self-hosted","{0}"]', inputs.runner_os)) }}
+    timeout-minutes: 45
+    # No SDK: TORNADOVM_HOME empty, whatever the runner's own environment exports.
+    env:
+      TORNADOVM_HOME: ''
+      MAVEN_ARGS: ''
+    strategy:
+      fail-fast: false
+      matrix:
+        backend: ${{ fromJSON(inputs.backends) }}
+        jdk: ['21', '25']
+
+    steps:
+      - name: Checkout jitllm
+        uses: actions/checkout@v4
+        with:
+          clean: false
+
+      - name: Set up Java
+        uses: ./.github/actions/setup-java
+        with:
+          java_version: ${{ matrix.jdk == '25' && env.JAVA_VERSION_25 || env.JAVA_VERSION }}
+
+      - name: Build and unit-test jitllm against TornadoVM from Maven Central
+        run: |
+          set -euo pipefail
+          ./mvnw -B clean package
+          JITLLM_VERSION=$(./mvnw -q help:evaluate -Dexpression=project.version -DforceStdout)
+          echo "jitllm version: $JITLLM_VERSION"
+          echo "JITLLM_VERSION=$JITLLM_VERSION" >> "$GITHUB_ENV"
+          echo "TORNADOVM_ARTIFACT=$(./mvnw -q help:evaluate -Dexpression=tornadovm.version -DforceStdout)" >> "$GITHUB_ENV"
+
+      - name: Check the artifact matches the JDK that built it
+        run: |
+          set -euo pipefail
+          # JDK 21 -> -jdk21 (class major 65); JDK 25 -> -jdk22plus, compiled with release 22 (66).
+          if [ "${{ matrix.jdk }}" = 21 ]; then EXPECTED_SUFFIX=-jdk21; EXPECTED_MAJOR=65; else EXPECTED_SUFFIX=-jdk22plus; EXPECTED_MAJOR=66; fi
+          case "$JITLLM_VERSION" in
+            *"$EXPECTED_SUFFIX") ;;
+            *) echo "::error::JDK ${{ matrix.jdk }} produced $JITLLM_VERSION, which does not end in $EXPECTED_SUFFIX"; exit 1 ;;
+          esac
+          JAR="target/jitllm-${JITLLM_VERSION}.jar"
+          MAJOR=$("$JAVA_HOME/bin/javap" -verbose -classpath "$JAR" \
+            org.beehive.jitllm.model.Model | awk '/major version:/ { print $3; exit }')
+          if [ "$MAJOR" != "$EXPECTED_MAJOR" ]; then
+            echo "::error::$JAR has class major $MAJOR, expected $EXPECTED_MAJOR"; exit 1
+          fi
+          # The seven provider/architecture SPIs. A missing one loses a model family at runtime
+          # and nothing else notices until a load fails.
+          SERVICES=$("$JAVA_HOME/bin/jar" tf "$JAR" | grep -c '^META-INF/services/org\.beehive\.jitllm\.' || true)
+          if [ "$SERVICES" != "7" ]; then
+            echo "::error::$JAR declares $SERVICES project service files, expected 7"
+            "$JAVA_HOME/bin/jar" tf "$JAR" | grep '^META-INF/services/' || true
+            exit 1
+          fi
+          # The jar is a library: TornadoVM and its dependencies are not bundled, since a bundled
+          # copy breaks containers such as Quarkus (issue #176).
+          python3 scripts/check_library_jar.py "$JAR"
+          echo "$JAR: version $JITLLM_VERSION, class major $MAJOR, $SERVICES service files"
+
+      - name: Check the TornadoVM staged in target/tornadovm
+        run: |
+          set -euo pipefail
+          STAGED=target/tornadovm
+          STAGED_VERSION=$(sed -n 's/^tornadovm.artifact.version=//p' "$STAGED/tornadovm.properties")
+          if [ "$STAGED_VERSION" != "$TORNADOVM_ARTIFACT" ]; then
+            echo "::error::$STAGED holds TornadoVM $STAGED_VERSION, the build resolved $TORNADOVM_ARTIFACT"; exit 1
+          fi
+          for backend in metal cuda opencl; do
+            ARGFILE="$STAGED/$backend.argfile"
+            if [ ! -f "$ARGFILE" ] || [ -z "$(ls "$STAGED/$backend"/*.jar 2>/dev/null)" ]; then
+              echo "::error::$STAGED has no $backend argfile or driver jars"; exit 1
+            fi
+            # The JDK 21 line of TornadoVM is preview class files: only its argfiles enable them.
+            if [ "${{ matrix.jdk }}" = 21 ]; then
+              if ! grep -qx -- --enable-preview "$ARGFILE"; then echo "::error::$ARGFILE lacks --enable-preview"; exit 1; fi
+            else
+              if grep -qx -- --enable-preview "$ARGFILE"; then echo "::error::$ARGFILE enables preview on JDK 22+"; exit 1; fi
+            fi
+          done
+          echo "target/tornadovm: TornadoVM $STAGED_VERSION, argfiles for metal, cuda and opencl"
+
+      - name: Run a model from Maven Central's TornadoVM
+        run: |
+          set -euo pipefail
+          export JITLLM_ROOT="${{ github.workspace }}"
+          FLAGS=""
+          # OpenCL by request; CUDA and Metal by the launcher's own detection.
+          if [ "${{ matrix.backend }}" = opencl ]; then FLAGS="--opencl"; fi
+          # Metal has no verified FP16 key/value cache path (as in run-inference).
+          if [ "${{ matrix.backend }}" = metal ]; then FLAGS="$FLAGS --fp32-kv-cache"; fi
+          # shellcheck disable=SC2086 # FLAGS is a list of flags
+          ./jitllm run --gpu -v $FLAGS \
+            --model "$MODELS_DIR/Qwen3-0.6B-f16.gguf" --prompt "Tell me a joke" \
+            -c 256 --max-new-tokens 32 --seed 42 2>&1 | tee "$RUNNER_TEMP/maven-central-run.log"
+          if ! grep -q "from Maven Central" "$RUNNER_TEMP/maven-central-run.log"; then
+            echo "::error::the launcher did not run the TornadoVM staged from Maven Central"; exit 1
+          fi
+          if ! grep -qE "using ${{ matrix.backend }} \(" "$RUNNER_TEMP/maven-central-run.log"; then
+            echo "::error::expected the ${{ matrix.backend }} backend"
+            grep -m1 "TornadoVM" "$RUNNER_TEMP/maven-central-run.log" || true
+            exit 1
+          fi
+          if ! grep -q "achieved tok/s" "$RUNNER_TEMP/maven-central-run.log"; then
+            echo "::error::the run produced no tokens"; exit 1
+          fi
