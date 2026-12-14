@@ -124,7 +124,8 @@ public final class BatchPrefillSupport {
      * Pro. Q4_0 is batched by default for llama and qwen35 only. Other families keep single-token
      * prefill on Metal until their batched kernels are tuned there. A model split across devices
      * ({@code --devices}) keeps single-token prefill: not every family splits its batched prefill.
-     * Only a single-token policy is changed, so an explicit choice is never overridden.
+     * Only a single-token policy is changed, so an explicit choice is never overridden. A family
+     * may choose a wider chunk ({@code TornadoPlanProvider.defaultPrefillBatch}).
      */
     // @formatter:on
     public static ExecutionPolicy defaultFor(Model model, ExecutionPolicy policy) {
@@ -143,9 +144,18 @@ public final class BatchPrefillSupport {
         if (unsupportedOnCurrentDevice(model).isPresent()) {
             return policy;
         }
+        int chunk =
+                TornadoPlanRegistry.provider(model.architectureId())
+                        .map(
+                                provider ->
+                                        provider.defaultPrefillBatch(
+                                                model.weights().dataType(),
+                                                backend,
+                                                DEFAULT_PREFILL_BATCH))
+                        .orElse(DEFAULT_PREFILL_BATCH);
         return ExecutionPolicy.from(policy)
                 .phaseStrategy(ExecutionPolicy.PhaseStrategy.PREFILL_DECODE)
-                .prefillBatchSize(DEFAULT_PREFILL_BATCH)
+                .prefillBatchSize(chunk)
                 .build();
     }
 
