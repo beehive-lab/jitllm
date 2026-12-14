@@ -43,6 +43,10 @@ env:
   PERF_HISTORY_FILE: docs/perf-history.jsonl
 
 jobs:
+  # Every self-hosted job names its architecture too: Linux X64, macOS ARM64. caprica (Linux
+  # ARM64) runs the AI review only (pr-code-review.yml), and GitHub's built-in Linux label can't be
+  # taken off it, so a job asking for [self-hosted, Linux] alone could land there.
+  #
   # Development CI follows upstream TornadoVM develop: its head is resolved ONCE here and the
   # same commit reaches every build and inference job below, including the reusable
   # standalone-inference workflow, so one run is one runtime. A run can be reproduced by
@@ -76,7 +80,7 @@ jobs:
 
   code-quality:
     if: github.repository == 'beehive-lab/jitllm'
-    runs-on: [self-hosted, Linux]
+    runs-on: [self-hosted, Linux, X64]
     timeout-minutes: 30
 
     steps:
@@ -107,7 +111,7 @@ jobs:
   # leaves every Linux consumer queued behind it.
   build-linux:
     if: github.repository == 'beehive-lab/jitllm'
-    runs-on: [self-hosted, Linux]
+    runs-on: [self-hosted, Linux, X64]
     needs: [code-quality, resolve-tornadovm]
     timeout-minutes: 45
     strategy:
@@ -210,7 +214,7 @@ jobs:
 
   build-macos:
     if: github.repository == 'beehive-lab/jitllm'
-    runs-on: [self-hosted, macOS]
+    runs-on: [self-hosted, macOS, ARM64]
     needs: [code-quality, resolve-tornadovm]
     timeout-minutes: 45
 
@@ -259,7 +263,7 @@ jobs:
   # Nothing depends on it, so a Mac runner that is not available holds up only its own cells.
   build-maven-central:
     if: github.repository == 'beehive-lab/jitllm'
-    runs-on: [self-hosted, "${{ matrix.os }}"]
+    runs-on: [self-hosted, "${{ matrix.os }}", "${{ matrix.os == 'Linux' && 'X64' || 'ARM64' }}"]
     needs: [code-quality]
     timeout-minutes: 45
     # No SDK: TORNADOVM_HOME empty, whatever the runner's own environment exports.
@@ -360,7 +364,7 @@ jobs:
   # Not required yet (continue-on-error): make it required once it has been stable.
   native-image:
     if: github.repository == 'beehive-lab/jitllm'
-    runs-on: [self-hosted, "${{ matrix.os }}"]
+    runs-on: [self-hosted, "${{ matrix.os }}", "${{ matrix.os == 'Linux' && 'X64' || 'ARM64' }}"]
     needs: [code-quality, resolve-tornadovm]
     continue-on-error: true
     # The Mac usually builds the JDK 25 Metal SDK here first: build-macos only prepares JDK 21.
@@ -554,7 +558,7 @@ jobs:
   # delete the `&& false` from the condition.
   quarkus-langchain4j-integration:
     if: github.repository == 'beehive-lab/jitllm' && false
-    runs-on: [self-hosted, Linux]
+    runs-on: [self-hosted, Linux, X64]
     needs: [build-linux, resolve-tornadovm]
     timeout-minutes: 45
     strategy:
@@ -759,7 +763,7 @@ jobs:
       github.event_name == 'workflow_dispatch' &&
       github.ref == 'refs/heads/main'
 
-    runs-on: [self-hosted, Linux]
+    runs-on: [self-hosted, Linux, X64]
     needs: [standalone-inference-linux, resolve-tornadovm]
     timeout-minutes: 30
 
@@ -827,7 +831,7 @@ jobs:
       github.event_name == 'workflow_dispatch' &&
       github.ref == 'refs/heads/main'
 
-    runs-on: [self-hosted, Linux]
+    runs-on: [self-hosted, Linux, X64]
     needs: [standalone-inference-linux, resolve-tornadovm]
     timeout-minutes: 15
 
