@@ -49,6 +49,19 @@ public interface Logits {
     void softmaxInPlace(int from, int to);
 
     /**
+     * {@link #divideInPlace} by {@code temperature} then {@link #softmaxInPlace}, over all the
+     * scores, and the indices of the probabilities that are not 0 when this view can list them.
+     *
+     * @param nonZero receives the indices, in increasing order; at least {@link #size()} long
+     * @return how many indices {@code nonZero} received, or {@code -1} if it holds no list
+     */
+    default int temperatureSoftmax(float temperature, int[] nonZero) {
+        divideInPlace(0, size(), temperature);
+        softmaxInPlace(0, size());
+        return -1;
+    }
+
+    /**
      * These scores as a view a sampler can read element by element: a host view is one already and
      * returns itself; a device view copies its scores to the heap in one transfer and returns that
      * copy, so {@link #divideInPlace} and {@link #softmaxInPlace} on the result leave the device

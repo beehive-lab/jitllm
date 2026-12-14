@@ -160,6 +160,115 @@ public final class FloatArrayUtils {
     }
 
     /**
+     * {@link #divideInPlace(float[], int, int, float)} by {@code temperature} over the whole array,
+     * then {@link #softmaxInPlace(float[], int, int)}: the same probabilities, bit for bit, and the
+     * indices of those that are not 0.
+     *
+     * <p>At sampling temperatures most of the vocabulary's probabilities are 0, so this does less
+     * work than the two calls while giving each element the same value:
+     *
+     * <ul>
+     *   <li>The temperature is applied as each score is read rather than in a pass of its own. The
+     *       largest score divided by the temperature is the largest of the divided scores, because
+     *       rounding a division by a positive number keeps the order.
+     *   <li>The sum adds the non-zero values in index order, which is the sequence the full pass
+     *       adds once its {@code +0.0f} terms, which change nothing, are left out.
+     *   <li>Only the non-zero values are divided by the sum: 0 divided by a positive, finite sum is
+     *       0.
+     *   <li>When more than a quarter of the values are non-zero, the sum and the division run over
+     *       the whole array instead, as the full passes do, which is faster there.
+     * </ul>
+     *
+     * <p>When the sum is 0 or not finite, or the temperature is not positive, the full passes run
+     * instead, and there is no list.
+     *
+     * @param nonZero receives the indices, in increasing order; at least {@code array.length} long
+     * @return how many indices {@code nonZero} received, or {@code -1} if it holds no list
+     */
+    public static int temperatureSoftmax(float[] array, float temperature, int[] nonZero) {
+        int n = array.length;
+        if (!(temperature > 0.0f) || nonZero.length < n) {
+            divideInPlace(array, 0, n, temperature);
+            softmaxInPlace(array, 0, n);
+            return -1;
+        }
+        float maxVal = HostParallel.max(array, 0, n) / temperature;
+        int chunks = (n + HostParallel.CHUNK - 1) / HostParallel.CHUNK;
+        int[] counts = new int[chunks];
+        HostParallel.forRange(
+                0,
+                n,
+                (from, to) -> {
+                    for (int lo = from; lo < to; lo += HostParallel.CHUNK) {
+                        int hi = Math.min(to, lo + HostParallel.CHUNK);
+                        int c = lo / HostParallel.CHUNK;
+                        int k = lo;
+                        for (int i = lo; i < hi; i++) {
+                            float x = array[i] / temperature - maxVal;
+                            float v = x < -EXP_UNDERFLOW_ABS ? 0.0f : (float) Math.exp(x);
+                            array[i] = v;
+                            if (v != 0.0f) {
+                                nonZero[k++] = i;
+                            }
+                        }
+                        counts[c] = k - lo;
+                    }
+                });
+        // Each chunk's indices start at the chunk's own offset: close the gaps, keeping the order.
+        int count = 0;
+        for (int c = 0; c < chunks; c++) {
+            int lo = c * HostParallel.CHUNK;
+            if (count != lo) {
+                System.arraycopy(nonZero, lo, nonZero, count, counts[c]);
+            }
+            count += counts[c];
+        }
+        // When most values are non-zero, the full passes are the faster ones and give the same
+        // values: the sum adds the zeros, which change nothing, and 0 divided by the sum is 0.
+        boolean dense = count > n / 4;
+        float sum = 0.0f;
+        if (dense) {
+            for (int i = 0; i < n; i++) {
+                sum += array[i];
+            }
+        } else {
+            for (int j = 0; j < count; j++) {
+                sum += array[nonZero[j]];
+            }
+        }
+        if (!(sum > 0.0f) || Float.isInfinite(sum)) {
+            if (sum == 0.0f) {
+                float value = 1.0f / n;
+                for (int i = 0; i < n; i++) {
+                    array[i] = value;
+                }
+            } else {
+                for (int i = 0; i < n; i++) {
+                    array[i] = array[i] / sum;
+                }
+            }
+            return -1;
+        }
+        float total = sum;
+        if (dense) {
+            HostParallel.forRange(
+                    0,
+                    n,
+                    (from, to) -> {
+                        for (int i = from; i < to; i++) {
+                            array[i] = array[i] / total;
+                        }
+                    });
+        } else {
+            for (int j = 0; j < count; j++) {
+                int i = nonZero[j];
+                array[i] = array[i] / total;
+            }
+        }
+        return count;
+    }
+
+    /**
      * Below {@code -EXP_UNDERFLOW_ABS}, {@code (float) Math.exp(x)} is 0: {@code exp(-104)} is
      * about 6.8e-46, under 2^-150 (7.0e-46), half the smallest subnormal float, so it rounds to 0.
      * {@link TornadoMath#exp(float)} on the host is that same expression, so either branch of the

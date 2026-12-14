@@ -87,6 +87,33 @@ public final class ToppSampler implements Sampler {
     }
 
     /**
+     * {@link #sampleToken(Logits)} over probabilities whose non-zero entries are listed: the same
+     * token, without scanning the zeros. When the cutoff is above 0, every candidate is non-zero,
+     * so the list holds all of them, in the order the full scan finds them; otherwise the full scan
+     * runs.
+     *
+     * @param nonZero the indices of every probability that is not 0, in increasing order
+     * @param count how many of {@code nonZero} are set
+     */
+    public int sampleToken(Logits probabilities, int[] nonZero, int count) {
+        int n = probabilities.size();
+        float cutoff = (1.0f - topp) / (n - 1);
+        if (!(cutoff > 0.0f)) {
+            return sampleToken(probabilities);
+        }
+        Comparator<Integer> comparator =
+                (a, b) -> Float.compare(probabilities.get(b), probabilities.get(a));
+        int head = 0;
+        for (int j = 0; j < count; j++) {
+            int i = nonZero[j];
+            if (probabilities.get(i) >= cutoff) {
+                indices[head++] = i;
+            }
+        }
+        return processTopP(probabilities, comparator, head);
+    }
+
+    /**
      * Common implementation for processing top-p sampling once indices are prepared. Uses a
      * type-specific value getter function to access tensor values.
      */
