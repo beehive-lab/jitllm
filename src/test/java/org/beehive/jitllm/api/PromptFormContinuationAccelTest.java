@@ -80,6 +80,122 @@ public class PromptFormContinuationAccelTest {
         assertSecondTurnMatches(Fixture.QWEN3_0_6B_Q8_0, true);
     }
 
+    /**
+     * A continued turn on a loop that feeds its seed generates exactly the tokens it was allowed.
+     * It used to count its whole prompt against the budget, one token more than the first turn
+     * counts, and so generated one token too many.
+     */
+    @Test
+    public void llamaContinuedTurnGeneratesExactlyItsBudget() throws Exception {
+        Path path = GoldenFixture.locate(Fixture.LLAMA_3_2_1B_Q8_0);
+        assumeTrue(
+                "environment absent: " + GoldenFixture.absentMessage(Fixture.LLAMA_3_2_1B_Q8_0),
+                path != null);
+        String previous = System.getProperty(GPU_PROPERTY);
+        System.setProperty(GPU_PROPERTY, "false");
+        try (LocalModel model =
+                        LocalModels.load(
+                                path, ModelOptions.builder().contextLength(CONTEXT).build());
+                GenerationSession session = ((TextGenerationModel) model).newSession()) {
+            Turn one = promptTurn(session, OPEN_ENDED, CUT_NEW);
+            Turn two = promptTurn(session, SECOND, CUT_NEW);
+            for (Turn turn : List.of(one, two)) {
+                assertEquals(FinishReason.MAX_TOKENS, turn.result().finishReason());
+                assertEquals(
+                        "a cut turn generates exactly maxNewTokens",
+                        CUT_NEW,
+                        turn.result().generatedTokens());
+                assertEquals(CUT_NEW, turn.tokens().size());
+            }
+        } finally {
+            restore(previous);
+        }
+    }
+
+    /**
+     * A reasoning turn cut right after {@code </think>} keeps an empty answer. Dropping the
+     * reasoning rewinds the position to where the response began, and that rewind already accounts
+     * for the unconsumed last token. Stepping back over it again would move the position into the
+     * prompt, so the next turn would overwrite the slot of a prompt token the model did consume.
+     */
+    @Test
+    public void qwen3AfterATurnCutRightAfterReasoningAnswersLikeTheWholeSequence()
+            throws Exception {
+        Path path = GoldenFixture.locate(Fixture.QWEN3_0_6B_Q8_0);
+        assumeTrue(
+                "environment absent: " + GoldenFixture.absentMessage(Fixture.QWEN3_0_6B_Q8_0),
+                path != null);
+        String previous = System.getProperty(GPU_PROPERTY);
+        System.setProperty(GPU_PROPERTY, "false");
+        try {
+            Model model = ModelLoader.loadModel(path, CONTEXT, true, false);
+            ChatFormat format = model.chatFormat();
+            int reasoningEnd = format.reasoningEndToken();
+            assumeTrue("the format has a reasoning end token", reasoningEnd >= 0);
+
+            ModelOptions options = ModelOptions.builder().contextLength(CONTEXT).build();
+            // Where the greedy first turn closes its reasoning.
+            Turn probe;
+            try (LocalModel loaded = LocalModels.load(path, options);
+                    GenerationSession session = ((TextGenerationModel) loaded).newSession()) {
+                probe = promptTurn(session, ONE_WORD, 512);
+            }
+            int close = probe.tokens().indexOf(reasoningEnd);
+            assumeTrue("the probe turn closed its reasoning: " + probe.tokens(), close >= 0);
+
+            Turn one = null;
+            Turn two = null;
+            int reused = -1;
+            // The first turn of this loop may stop one token short of its budget, so try the
+            // budget that ends on the reasoning end token and the one after it.
+            for (int budget = close + 1; budget <= close + 2 && one == null; budget++) {
+                try (LocalModel loaded = LocalModels.load(path, options);
+                        GenerationSession session = ((TextGenerationModel) loaded).newSession()) {
+                    Turn first = promptTurn(session, ONE_WORD, budget);
+                    if (first.tokens().isEmpty() || first.tokens().getLast() != reasoningEnd) {
+                        continue;
+                    }
+                    one = first;
+                    two = promptTurn(session, SECOND, SECOND_NEW);
+                    reused = two.result().timings().reusedPromptTokens();
+                }
+            }
+            assumeTrue("no budget cut the first turn right after its reasoning", one != null);
+            assertEquals(FinishReason.MAX_TOKENS, one.result().finishReason());
+
+            List<Integer> firstPrompt = new ArrayList<>();
+            if (model.shouldAddBeginOfText()) {
+                firstPrompt.addAll(format.beginOfTextTokens());
+            }
+            firstPrompt.addAll(userTurn(format, ONE_WORD));
+            List<Integer> secondPrompt = new ArrayList<>(assistantTerminator(format));
+            secondPrompt.addAll(userTurn(format, SECOND));
+
+            assertEquals("first prompt length", one.result().promptTokens(), firstPrompt.size());
+            // The whole response is dropped: the next turn continues right after the first prompt.
+            assertEquals("tokens the second turn reuses", firstPrompt.size(), reused);
+            assertEquals("second prompt length", secondPrompt.size(), two.result().promptTokens());
+
+            List<Integer> whole = new ArrayList<>(firstPrompt);
+            whole.addAll(secondPrompt);
+            List<Integer> reference = greedyAfter(model, whole, two.tokens().size());
+            assertEquals(
+                    "the second turn answers as the whole sequence fed from position 0 does",
+                    reference,
+                    two.tokens());
+        } finally {
+            restore(previous);
+        }
+    }
+
+    private static void restore(String previous) {
+        if (previous == null) {
+            System.clearProperty(GPU_PROPERTY);
+        } else {
+            System.setProperty(GPU_PROPERTY, previous);
+        }
+    }
+
     private static void assertSecondTurnMatches(Fixture fixture, boolean cut) throws Exception {
         Path path = GoldenFixture.locate(fixture);
         assumeTrue("environment absent: " + GoldenFixture.absentMessage(fixture), path != null);

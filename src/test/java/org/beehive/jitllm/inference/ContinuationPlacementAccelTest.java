@@ -58,6 +58,13 @@ public class ContinuationPlacementAccelTest {
                     + " the river keeps flowing towards the distant sea under a pale sky.";
     private static final int SPLIT = 15;
 
+    /**
+     * How far a correctly placed continuation may move the logits. It is bit-exact on the CPU
+     * today, but a backend may accumulate in another order; a misplaced token moves them by about
+     * 1.
+     */
+    private static final float TOLERANCE = 0.05f;
+
     @Test
     public void llamaFeedsTheSeedFirstAndTheRewoundShapeIsExact() throws Exception {
         Model model = load(Fixture.LLAMA_3_2_1B_Q8_0);
@@ -95,7 +102,7 @@ public class ContinuationPlacementAccelTest {
             System.out.printf("[PLACEMENT] prefill/decode batch=%d maxdiff=%.6f%n", batch, diff);
             // Batched kernels accumulate in a different order than the single-token ones; a
             // misplaced token moves logits by whole units.
-            assertTrue("batch " + batch + " moved the first logits by " + diff, diff < 0.05f);
+            assertTrue("batch " + batch + " moved the first logits by " + diff, diff < TOLERANCE);
         }
     }
 
@@ -126,11 +133,12 @@ public class ContinuationPlacementAccelTest {
                 System.out.printf(
                         "[PLACEMENT] feedsSeed=%s %s-ended, rewound: maxdiff=%.6f%n",
                         expectedFeedsSeed, ending, diff);
-                assertEquals(
-                        "a rewound continuation must equal the sequence fed whole (" + ending + ")",
-                        0f,
-                        diff,
-                        0f);
+                assertTrue(
+                        "a rewound continuation must match the sequence fed whole ("
+                                + ending
+                                + "), maxdiff "
+                                + diff,
+                        diff < TOLERANCE);
             }
             // What the session used to do: continue at position SPLIT + 1 with the seed the loop
             // left. Exact only for a prompt-only loop after a stop, which is why it went unseen.
@@ -143,7 +151,10 @@ public class ContinuationPlacementAccelTest {
                         "[PLACEMENT] feedsSeed=%s %s-ended, continued at position: maxdiff=%.6f%n",
                         expectedFeedsSeed, ending, diff);
                 boolean exact = !expectedFeedsSeed && stopEnded;
-                assertEquals("the old continuation shape (" + ending + ")", exact, diff == 0f);
+                assertEquals(
+                        "the old continuation shape (" + ending + "), maxdiff " + diff,
+                        exact,
+                        diff < TOLERANCE);
             }
         }
     }

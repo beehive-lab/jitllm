@@ -462,8 +462,9 @@ final class DelegatingSession implements GenerationSession {
         encodedContext.append(responseTokens);
         started = true;
         if (promptForm) {
-            dropReasoningFromHistory(responseStart, responseTokens);
-            carryUnconsumedToken(responseTokens);
+            if (!dropReasoningFromHistory(responseStart, responseTokens)) {
+                carryUnconsumedToken(responseTokens);
+            }
         }
 
         // The stream drops a held terminal stop token and returns everything else, so the text and
@@ -568,12 +569,12 @@ final class DelegatingSession implements GenerationSession {
      * with a sampled token the model never consumed, so it is not in the key/value cache, yet the
      * position counts it. Continuing there would leave its slot unwritten for every later token to
      * attend to. So the position steps back over it and the next turn feeds it first, as the
-     * conversation form does through {@code EncodedPrefix.keepFor}. Nothing to do when {@link
+     * conversation form does through {@code EncodedPrefix.keepFor}. Not called when {@link
      * #dropReasoningFromHistory} already rewound: the answer it carries is fed whole, its last
-     * token included.
+     * token included, and stepping back again would drop a token the model did consume.
      */
     private void carryUnconsumedToken(List<Integer> responseTokens) {
-        if (lastTurnComplete || responseTokens.isEmpty() || !carriedHistory.isEmpty()) {
+        if (lastTurnComplete || responseTokens.isEmpty()) {
             return;
         }
         position--;
@@ -594,17 +595,20 @@ final class DelegatingSession implements GenerationSession {
      * began; the answer is fed again with the next turn. One that also carries recurrent state
      * cannot rewind, because that state has already consumed the reasoning, so it is reset and the
      * whole history, answer included, is fed again.
+     *
+     * @return whether the position moved back, which it does whenever there was a reasoning block
+     *     to drop, even when the answer after it is empty
      */
-    private void dropReasoningFromHistory(int responseStart, List<Integer> responseTokens) {
+    private boolean dropReasoningFromHistory(int responseStart, List<Integer> responseTokens) {
         List<Integer> answer = answerOf(responseTokens);
         if (answer == null) {
-            return;
+            return false;
         }
         if (canRewind()) {
             position = responseStart;
             encodedContext.truncate(responseStart);
             carriedHistory = answer;
-            return;
+            return true;
         }
         List<Integer> history = new ArrayList<>(encodedContext.tokens().subList(0, responseStart));
         history.addAll(answer);
@@ -612,6 +616,7 @@ final class DelegatingSession implements GenerationSession {
         encodedContext.clear();
         runtime.reset();
         carriedHistory = history;
+        return true;
     }
 
     /**
@@ -751,6 +756,10 @@ final class DelegatingSession implements GenerationSession {
         position = 0;
         started = false;
         encodedContext.clear();
+        // What a cut-short or reasoning turn left to feed with the next prompt belongs to the
+        // conversation being dropped; fed after a reset it would open the new one.
+        carriedHistory = List.of();
+        lastTurnComplete = true;
         // Only this session's logical state. The lowered runtime deliberately does not reach into
         // the shared workspace here — that would be another session's turn.
         runtime.reset();
