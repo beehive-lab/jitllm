@@ -1,8 +1,8 @@
 name: jitllm Build & Run
 
+# Not on push: merging to main runs nothing. To build main and record its performance history,
+# run it by hand there: gh workflow run build-and-run.yml --ref main
 on:
-  push:
-    branches: [ main ]
   pull_request:
     branches: [ main ]
     types: [opened, synchronize, reopened]
@@ -23,8 +23,8 @@ on:
         default: ''
 
 # A new push to a pull request supersedes the run still going for the previous one: with two
-# self-hosted runners, an outdated run otherwise holds the queue for every run behind it. Pushes
-# to main are never cancelled, since each one records performance history.
+# self-hosted runners, an outdated run otherwise holds the queue for every run behind it. Manual
+# runs are never cancelled, since one on main records performance history.
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -39,7 +39,7 @@ env:
   # quarkiverse's default branch, which lags it.
   QUARKUS_LANGCHAIN4J_REPO: https://github.com/orionpapadakis/quarkus-langchain4j.git
   QUARKUS_LANGCHAIN4J_REF: jitllm/facade-1.0.0
-  # History file committed back to the repo on push to main
+  # History file committed back to the repo by a manual run on main
   PERF_HISTORY_FILE: docs/perf-history.jsonl
 
 jobs:
@@ -580,14 +580,14 @@ jobs:
   # Deliberately NOT --append: publish-performance-history below is what records runs,
   # and two writers would race for the same file and double-count the same run.
   #
-  # Push to main only, for the same reason that job is: a PR from a fork cannot be
+  # Manual runs on main only, for the same reason that job is: a PR from a fork cannot be
   # trusted with the history, and a gate that runs on unpinned hardware compares against
   # the wrong baseline. scripts/perf-gate-tolerances.json is where a machine's tolerance
   # (or record-only status) is declared.
   performance-gate:
     if: >-
       github.repository == 'beehive-lab/jitllm' &&
-      github.event_name == 'push' &&
+      github.event_name == 'workflow_dispatch' &&
       github.ref == 'refs/heads/main'
 
     runs-on: [self-hosted, Linux]
@@ -647,11 +647,11 @@ jobs:
 
   # Collect all matrix metrics and update history
   publish-performance-history:
-    # Guard: only commit history on real pushes to main, not on PRs or forks.
-    # Prevents duplicate entries from PR runs and avoids push-permission errors on forks.
+    # Guard: only commit history on manual runs on main (dispatch needs write access), not on
+    # PRs or forks. Prevents duplicate entries from PR runs and push-permission errors on forks.
     if: >-
       github.repository == 'beehive-lab/jitllm' &&
-      github.event_name == 'push' &&
+      github.event_name == 'workflow_dispatch' &&
       github.ref == 'refs/heads/main'
 
     runs-on: [self-hosted, Linux]
