@@ -286,6 +286,9 @@ sampler's distribution, not its random numbers. `sampling.ThresholdSampler` is t
 the tests hold the kernel to. Penalties and logits processors read the generated history on
 the host, so the engine refuses them (a 400 at the server) rather than ignoring them.
 
+Structured output (JSON schema, `json_object`, regex, choice) is a `LogitsProcessor`, which
+`StructuredOutput` builds. See [`structured-outputs.md`](structured-outputs.md).
+
 Greedy decoding compares argmax; temperature and top-p sampling do not, which is why the
 numerical gates check top-k membership rather than only the emitted token. See
 [`verification.md`](verification.md).

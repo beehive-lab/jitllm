@@ -72,6 +72,30 @@ public interface Tokenizer {
     String decode(List<Integer> tokens);
 
     /**
+     * The number of token ids, for {@link #tokenBytes(int)}.
+     *
+     * @throws UnsupportedOperationException if this tokenizer does not expose its vocabulary
+     */
+    default int vocabularySize() {
+        throw new UnsupportedOperationException(
+                getClass().getSimpleName() + " does not expose its vocabulary");
+    }
+
+    /**
+     * The raw bytes {@code tokenIndex} adds to the output, or {@code null} for a control token that
+     * stands for no text (special, role and turn markers).
+     *
+     * <p>Bytes rather than a {@code String}: a byte-level BPE token may hold part of a UTF-8
+     * character. Structured output matches its grammar against these, once per vocabulary.
+     *
+     * @throws UnsupportedOperationException if this tokenizer does not expose its vocabulary
+     */
+    default byte[] tokenBytes(int tokenIndex) {
+        throw new UnsupportedOperationException(
+                getClass().getSimpleName() + " does not expose token bytes");
+    }
+
+    /**
      * {@code text} cut at every occurrence of a token in {@code specials}, keeping each occurrence
      * as its own chunk, in order; empty chunks are dropped. Where two specials match at the same
      * position, the longer one wins.
