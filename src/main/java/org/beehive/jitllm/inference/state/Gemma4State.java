@@ -20,6 +20,7 @@ package org.beehive.jitllm.inference.state;
 import org.beehive.jitllm.backend.tornado.workspace.TornadoWorkspaces;
 import org.beehive.jitllm.model.Configuration;
 import org.beehive.jitllm.model.gemma4.Gemma4Configuration;
+import org.beehive.jitllm.runtime.memory.AttentionScoreAddressing;
 import org.beehive.jitllm.tensor.standard.ArrayFloatTensor;
 import org.beehive.jitllm.tensor.standard.FloatTensor;
 
@@ -179,7 +180,11 @@ public final class Gemma4State extends State {
                                 .tcScoreKeys(config.contextLength(), config.contextLength())
                         : config.contextLength();
         this.workspace.attnScoresBatch =
-                TornadoWorkspaces.floats(padded * config.numberOfHeads() * scoreKeys);
+                TornadoWorkspaces.floats(
+                        AttentionScoreAddressing.elements(
+                                padded * config.numberOfHeads(),
+                                scoreKeys,
+                                config.contextLength()));
         // The depth slices of the two narrow projections, before they are summed. One buffer for
         // both: they are sequential in a layer's graph, so the second overwrites what the first has
         // already been reduced out of.

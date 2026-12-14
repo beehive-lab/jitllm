@@ -20,6 +20,7 @@ package org.beehive.jitllm.inference.state;
 import org.beehive.jitllm.backend.tornado.workspace.TornadoWorkspaces;
 import org.beehive.jitllm.model.Configuration;
 import org.beehive.jitllm.model.qwen35.Qwen35Configuration;
+import org.beehive.jitllm.runtime.memory.AttentionScoreAddressing;
 import org.beehive.jitllm.tensor.standard.ArrayFloatTensor;
 import org.beehive.jitllm.tensor.standard.FloatTensor;
 
@@ -491,11 +492,10 @@ public class Qwen35State extends State {
             // (row, head) span and never read past it.
             workspace.wrapAttnScoresBatch =
                     TornadoWorkspaces.floats(
-                            Math.toIntExact(
-                                    (long) batch
-                                            * config.numberOfHeads()
-                                            * Qwen35Configuration.attentionScoreKeys(
-                                                    config.contextLength())));
+                            AttentionScoreAddressing.elements(
+                                    batch * config.numberOfHeads(),
+                                    Qwen35Configuration.attentionScoreKeys(config.contextLength()),
+                                    config.contextLength()));
             // The tensor-core attention's staging, at the widths its query tiles divide; the
             // kernel is dispatched from the same answer (Qwen35Configuration.attentionStageHalves).
             long stageHalves =
