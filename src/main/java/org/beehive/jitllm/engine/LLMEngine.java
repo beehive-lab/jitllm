@@ -470,11 +470,14 @@ public final class LLMEngine implements AutoCloseable {
         var iterator = handles.entrySet().iterator();
         while (iterator.hasNext()) {
             Map.Entry<ScheduledRequest, RequestHandle> entry = iterator.next();
-            if (entry.getKey().isTerminal()) {
+            // Read the entry before removing it: an IdentityHashMap entry throws once its
+            // iterator has removed it.
+            ScheduledRequest request = entry.getKey();
+            if (request.isTerminal()) {
                 terminal.add(entry.getValue());
                 iterator.remove();
-                generated.remove(entry.getKey());
-                submittedAtNanos.remove(entry.getKey());
+                generated.remove(request);
+                submittedAtNanos.remove(request);
             }
         }
     }
