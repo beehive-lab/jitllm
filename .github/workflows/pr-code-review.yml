@@ -1,16 +1,25 @@
 name: PR code review
 
-# An advisory review of every pull request, by a local LLM on our NVIDIA runner: the
+# An advisory review of a pull request, by a local LLM on our NVIDIA runner: the
 # gh-pr-code-reviewer sample of Quarkus LangChain4j (quarkiverse/quarkus-langchain4j,
 # samples/gh-pr-code-reviewer), run as it is on the Ollama model provider, with Qwen4
 # (qwen4:35b-a3b) served by an Ollama server this job starts on the runner.
 # scripts/post_pr_review.py turns the sample's Markdown findings into a GitHub review with comments
 # on the changed lines.
 #
-# SECURITY: pull_request_target runs THIS file as it is on main, with a token that can write PR
-# reviews, on a self-hosted runner, for pull requests from forks too. That is safe only because
-# nothing that comes from the pull request is ever checked out, built or executed here:
-#   - scripts/ is checked out from main; the reviewer is a tagged upstream release;
+# Started on request only, since a review occupies the GPU runner for several minutes:
+#   - add the label 'ai-review' to a pull request. Only people with triage or write access can
+#     add labels, so a pull request's author cannot start it. The job removes the label when it
+#     ends, so adding it again reviews the latest push;
+#   - or run the workflow by hand with the pull request's number (Actions tab, or
+#     gh workflow run pr-code-review.yml -f pr_number=N). Use this for pull requests from forks:
+#     their pull_request token is read-only, so a label-started review can't post its comments.
+#
+# The label uses pull_request, not pull_request_target: on this repository pull_request_target
+# runs never start (startup_failure). With pull_request the workflow file comes from the pull
+# request's branch, as for every other CI workflow here. Even so, nothing from the pull request
+# is built or executed by this job:
+#   - scripts/ is checked out from the default branch; the reviewer is a tagged upstream release;
 #   - the pull request is read through the GitHub API, as data, by the reviewer;
 #   - no PR-controlled text (title, body, branch name) is expanded into a shell command.
 # Never add a checkout of github.event.pull_request.head.* (or of refs/pull/*) to this workflow,
@@ -18,17 +27,9 @@ name: PR code review
 # A pull request can still try to steer the model through text in its diff ("prompt injection");
 # the worst it can do is change what the review says, which is why the review is advisory, never
 # approves or requests changes, and is not a required check.
-#
-# On request only, since a review occupies the GPU runner for several minutes:
-#   - add the label 'ai-review' to a pull request (needs triage or write access, so a fork's
-#     author cannot start it); the job removes the label when it ends, so adding it again
-#     reviews the latest push;
-#   - or run the workflow by hand with the pull request's number (Actions tab, or
-#     gh workflow run pr-code-review.yml -f pr_number=N).
-# Because of pull_request_target, changes to this file take effect only once merged to main.
 
 on:
-  pull_request_target:
+  pull_request:
     branches: [ main ]
     types: [labeled]
   workflow_dispatch:
@@ -66,7 +67,7 @@ jobs:
       github.repository == 'beehive-lab/jitllm' &&
       (github.event_name == 'workflow_dispatch' || github.event.label.name == 'ai-review')
     # caprica (Linux ARM64, NVIDIA A100 80 GB; runs as the thanos user) is the only runner with
-    # this label. It also takes other self-hosted Linux jobs, hence the wait for the GPU below.
+    # this label. The wait for the GPU below covers anything else that runs on the machine.
     runs-on: [jitllm-pr-review]
     timeout-minutes: 60
     env:
