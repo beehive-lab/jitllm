@@ -27,6 +27,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import org.beehive.jitllm.inference.sampler.SamplingParams;
 import org.beehive.jitllm.model.Model;
 import org.beehive.jitllm.runtime.batch.BatchExecutor;
 import org.beehive.jitllm.runtime.kv.BlockPool;
@@ -129,6 +130,60 @@ public class LLMEngineTest {
                 assertEquals(RequestState.COMPLETED, handle.state());
                 assertEquals("three tokens then the stop token", 4, handle.tokenCount());
                 assertEquals("the lease went back", 0, manager.liveLeases());
+            }
+        }
+    }
+
+    // ── sampling parameters travel with the request ─────────────────────────────────────────────
+
+    @Test
+    public void samplingParamsAreCarriedOnTheScheduledRequest() throws Exception {
+        try (KvCacheManager manager = manager(2, 4)) {
+            FakeBatchExecutor executor = new FakeBatchExecutor(2, 3);
+            try (LLMEngine engine = engine(manager, executor, 2, 8)) {
+                SamplingParams params = SamplingParams.of(0f, 0.9f, 77L);
+                RequestHandle handle =
+                        engine.addRequest(PROMPT, BLOCK_TOKENS * 4 - PROMPT.length, params, null);
+                assertSame(params, handle.request().samplingParams());
+
+                while (!handle.isTerminal()) {
+                    engine.step();
+                }
+                assertEquals(RequestState.COMPLETED, handle.state());
+                assertSame("still there at the end", params, handle.request().samplingParams());
+            }
+        }
+    }
+
+    @Test
+    public void theThreeArgumentFormIsGreedy() {
+        try (KvCacheManager manager = manager(2, 4)) {
+            try (LLMEngine engine = engine(manager, new FakeBatchExecutor(2, 3), 2, 8)) {
+                RequestHandle handle =
+                        engine.addRequest(PROMPT, BLOCK_TOKENS * 2 - PROMPT.length, null);
+                assertSame(SamplingParams.GREEDY, handle.request().samplingParams());
+            }
+        }
+    }
+
+    @Test
+    public void samplingTheBatchedPlanCannotHonourIsRefusedNotIgnored() {
+        try (KvCacheManager manager = manager(2, 4)) {
+            try (LLMEngine engine = engine(manager, new FakeBatchExecutor(2, 3), 2, 8)) {
+                List<SamplingParams> refused =
+                        List.of(
+                                SamplingParams.of(0.7f, 0.9f, 1L),
+                                new SamplingParams(0f, 1f, 40, 0f, 1f, 0f, 0f, 1L),
+                                SamplingParams.GREEDY.withLogitsProcessors(
+                                        List.of((generated, logits) -> {})));
+                for (SamplingParams params : refused) {
+                    IllegalArgumentException e =
+                            assertThrows(
+                                    IllegalArgumentException.class,
+                                    () -> engine.addRequest(PROMPT, 4, params, null));
+                    assertTrue(e.getMessage(), e.getMessage().contains("greedy"));
+                }
+                assertEquals("nothing was queued", 0, engine.queueDepth());
             }
         }
     }

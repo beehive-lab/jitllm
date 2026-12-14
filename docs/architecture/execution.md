@@ -254,6 +254,16 @@ Device residency is a capability, not a default: a backend that does not offer i
 silently downgraded — the policy is resolved against the device's declared capabilities
 before the program is compiled, and the resolved value is what the plan is built from.
 
+On the host, `SamplingParams` carries everything a request asks for. With only temperature
+and top-p set, `Sampler.select` returns the sampler those requests always had; top-k, min-p,
+the penalties or any `LogitsProcessor` switch to `ProcessingSampler`, which runs, in order:
+penalties, logits processors (in list order, editing raw scores in place and masking with
+`-inf`), then greedy argmax or top-k, temperature, min-p and top-p. Logits processors are the
+seam for structured output, `logit_bias` and stop handling, in the shape of vLLM v1's
+per-request logits processors. A row they mask completely is refused, never sampled. The
+batched engine carries a request's `SamplingParams` on its `ScheduledRequest` but picks tokens
+by device argmax, so it refuses any parameters that are not plain greedy.
+
 Greedy decoding compares argmax; temperature and top-p sampling do not, which is why the
 numerical gates check top-k membership rather than only the emitted token. See
 [`verification.md`](verification.md).
