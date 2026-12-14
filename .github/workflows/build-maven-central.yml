@@ -120,8 +120,9 @@ jobs:
           FLAGS=""
           # OpenCL by request; CUDA and Metal by the launcher's own detection.
           if [ "${{ matrix.backend }}" = opencl ]; then FLAGS="--opencl"; fi
-          # Metal has no verified FP16 key/value cache path (as in run-inference).
-          if [ "${{ matrix.backend }}" = metal ]; then FLAGS="$FLAGS --fp32-kv-cache"; fi
+          # The Mac's Apple GPU has no verified FP16 key/value cache path, on Metal or on OpenCL
+          # (only NVIDIA does), so jitllm refuses the default there (as in run-inference).
+          if [ "$RUNNER_OS" = macOS ]; then FLAGS="$FLAGS --fp32-kv-cache"; fi
           # shellcheck disable=SC2086 # FLAGS is a list of flags
           ./jitllm run --gpu -v $FLAGS \
             --model "$MODELS_DIR/Qwen3-0.6B-f16.gguf" --prompt "Tell me a joke" \
