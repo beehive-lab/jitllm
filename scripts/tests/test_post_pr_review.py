@@ -87,6 +87,12 @@ class PostPrReviewTest(unittest.TestCase):
         self.assertTrue(md.startswith("## Summary"))
         self.assertIn("## Verdict", md)
 
+    def test_review_that_starts_on_the_reasoning_s_last_line(self):
+        # Run 49319583395: "Let me write it.</think>## Summary" on one line.
+        md = p.extract_review("Thinking\n--------\nLet me write it.</think>" + LOG[LOG.index("## Summary"):])
+        self.assertTrue(md.startswith("## Summary"))
+        self.assertIn("## Verdict", md)
+
     def test_failure_names_the_token_counts(self):
         import contextlib, io, os, tempfile
         with tempfile.NamedTemporaryFile("w", suffix=".log", delete=False) as f:
