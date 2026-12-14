@@ -44,6 +44,16 @@ public final class Qwen4ExpPlanProvider implements TornadoPlanProvider {
         return ID;
     }
 
+    /**
+     * At most 128 registers a thread: the grouped K-quant expert GEMMs otherwise take 152 to 168,
+     * which leaves one 256-thread workgroup per SM; capped, they fit two. Measured on an A100,
+     * prefill and decode are each about 2.5% faster; caps of 96 and 80 slow prefill.
+     */
+    @Override
+    public String cudaCompilerFlags() {
+        return "--maxrregcount=128";
+    }
+
     @Override
     public Set<DataType> supportedDataTypes() {
         return Set.of(DataType.Q8_0, DataType.Q4_K, DataType.Q5_K, DataType.Q6_K, DataType.IQ4_XS);

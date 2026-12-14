@@ -123,6 +123,10 @@ record ServerOptions(
                             "false");
                     continue;
                 }
+                case "--no-metrics" -> {
+                    System.setProperty(MetricsEndpoint.ENABLE_PROPERTY, "false");
+                    continue;
+                }
                 case "--no-batch-prefill" -> {
                     System.setProperty("jitllm.withPrefillDecode", "false");
                     continue;

@@ -214,4 +214,14 @@ public class Gemma4 extends AbstractModel {
     public org.beehive.jitllm.runtime.model.ArchitectureId architectureId() {
         return org.beehive.jitllm.runtime.model.ArchitectureId.of("gemma4");
     }
+
+    /**
+     * Its own loops feed the prompt from the start position; only the shared prefill loop feeds a
+     * seed.
+     */
+    @Override
+    public boolean continuationFeedsSeed(
+            boolean gpu, org.beehive.jitllm.runtime.policy.ExecutionPolicy policy) {
+        return TokenGenerationLoop.qwen3StyleLoopFeedsSeed(this, gpu, policy);
+    }
 }

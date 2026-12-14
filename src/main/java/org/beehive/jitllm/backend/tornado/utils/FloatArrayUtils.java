@@ -17,6 +17,8 @@
  */
 package org.beehive.jitllm.backend.tornado.utils;
 
+import java.util.concurrent.ForkJoinPool;
+import java.util.stream.IntStream;
 import uk.ac.manchester.tornado.api.math.TornadoMath;
 import uk.ac.manchester.tornado.api.types.arrays.FloatArray;
 
@@ -107,26 +109,36 @@ public final class FloatArrayUtils {
     }
 
     /**
-     * {@link #softmaxInPlace(FloatArray, int, int)} over a heap copy of the scores: the same
-     * operations in the same order, so the probabilities are bit-for-bit those of the device array.
+     * {@link #softmaxInPlace(FloatArray, int, int)} over a heap copy of the scores: every
+     * probability is bit-for-bit the one the device array's loop gives.
+     *
+     * <p>This runs once per sampled token over the whole vocabulary, on the thread that waits to
+     * launch the next token, so its cost is decode time. It is faster in two ways that leave each
+     * value as it was:
+     *
+     * <ul>
+     *   <li>A score more than {@value #EXP_UNDERFLOW_ABS} below the maximum is set to 0 without
+     *       calling {@code exp}: its exponential is below half the smallest float, which rounds to
+     *       0 anyway. At low temperatures that is most of the vocabulary.
+     *   <li>The maximum, the exponentials and the division run in parallel chunks over a large
+     *       range. Each element's result does not depend on the order. The sum, which does, is
+     *       still taken in one pass from {@code start} to {@code end}.
+     * </ul>
      */
     public static float[] softmaxInPlace(float[] array, int start, int end) {
-        float maxVal = Float.NEGATIVE_INFINITY;
-        for (int i = start; i < end; i++) {
-            if (array[i] > maxVal) {
-                maxVal = array[i];
-            }
-        }
+        float maxVal = HostParallel.max(array, start, end);
+        HostParallel.forRange(
+                start,
+                end,
+                (from, to) -> {
+                    for (int i = from; i < to; i++) {
+                        float x = array[i] - maxVal;
+                        array[i] = x < -EXP_UNDERFLOW_ABS ? 0.0f : (float) Math.exp(x);
+                    }
+                });
         float sum = 0.0f;
         for (int i = start; i < end; i++) {
-            float exp;
-            if (TornadoVMSupport.isTornadoVMEnabled()) {
-                exp = TornadoMath.exp(array[i] - maxVal);
-            } else {
-                exp = (float) Math.exp(array[i] - maxVal);
-            }
-            array[i] = exp;
-            sum += exp;
+            sum += array[i];
         }
         if (sum == 0.0f) {
             float value = 1.0f / (end - start);
@@ -134,11 +146,99 @@ public final class FloatArrayUtils {
                 array[i] = value;
             }
         } else {
-            for (int i = start; i < end; i++) {
-                array[i] = array[i] / sum;
-            }
+            float total = sum;
+            HostParallel.forRange(
+                    start,
+                    end,
+                    (from, to) -> {
+                        for (int i = from; i < to; i++) {
+                            array[i] = array[i] / total;
+                        }
+                    });
         }
         return array;
+    }
+
+    /**
+     * Below {@code -EXP_UNDERFLOW_ABS}, {@code (float) Math.exp(x)} is 0: {@code exp(-104)} is
+     * about 6.8e-46, under 2^-150 (7.0e-46), half the smallest subnormal float, so it rounds to 0.
+     * {@link TornadoMath#exp(float)} on the host is that same expression, so either branch of the
+     * device array's loop gives these values.
+     */
+    static final float EXP_UNDERFLOW_ABS = 104.0f;
+
+    /** Splits a host loop over the vocabulary into chunks on a small pool of its own. */
+    static final class HostParallel {
+
+        /** Below this many elements one thread is faster than handing out chunks. */
+        static final int MIN_PARALLEL = 1 << 15;
+
+        private static final int CHUNK = 1 << 14;
+
+        private HostParallel() {}
+
+        interface Range {
+            void run(int from, int to);
+        }
+
+        /**
+         * Created on first use. Its own pool rather than the common one, which application code
+         * (Spring, Reactor) also runs on: a sampled token must not queue behind it.
+         */
+        private static final class Pool {
+            static final int PARALLELISM =
+                    Math.max(1, Math.min(8, Runtime.getRuntime().availableProcessors() / 2));
+            static final ForkJoinPool POOL = new ForkJoinPool(PARALLELISM);
+        }
+
+        static void forRange(int start, int end, Range body) {
+            int n = end - start;
+            if (n < MIN_PARALLEL || Pool.PARALLELISM == 1) {
+                body.run(start, end);
+                return;
+            }
+            int chunks = (n + CHUNK - 1) / CHUNK;
+            Pool.POOL
+                    .submit(
+                            () ->
+                                    IntStream.range(0, chunks)
+                                            .parallel()
+                                            .forEach(
+                                                    c -> {
+                                                        int from = start + c * CHUNK;
+                                                        body.run(from, Math.min(end, from + CHUNK));
+                                                    }))
+                    .join();
+        }
+
+        /** The largest value in {@code [start, end)}, ignoring NaN as the sequential loop does. */
+        static float max(float[] array, int start, int end) {
+            int n = end - start;
+            if (n < MIN_PARALLEL || Pool.PARALLELISM == 1) {
+                return maxOf(array, start, end);
+            }
+            int chunks = (n + CHUNK - 1) / CHUNK;
+            float[] partial = new float[chunks];
+            forRange(
+                    0,
+                    chunks * CHUNK,
+                    (from, to) -> {
+                        int c = from / CHUNK;
+                        int lo = start + from;
+                        partial[c] = maxOf(array, lo, Math.min(end, lo + CHUNK));
+                    });
+            return maxOf(partial, 0, chunks);
+        }
+
+        private static float maxOf(float[] array, int start, int end) {
+            float maxVal = Float.NEGATIVE_INFINITY;
+            for (int i = start; i < end; i++) {
+                if (array[i] > maxVal) {
+                    maxVal = array[i];
+                }
+            }
+            return maxVal;
+        }
     }
 
     /**
