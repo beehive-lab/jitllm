@@ -21,6 +21,7 @@ import java.util.ArrayList;
 import java.util.List;
 import org.beehive.jitllm.runtime.batch.BatchExecutor;
 import org.beehive.jitllm.runtime.batch.BatchSlots;
+import org.beehive.jitllm.runtime.batch.SlotSampling;
 
 /**
  * A backend that produces tokens without a device, so the engine's whole contract is testable.
@@ -39,6 +40,10 @@ final class FakeBatchExecutor implements BatchExecutor {
 
     final List<Integer> activeCountsPerStep = new ArrayList<>();
     final List<Integer> slotCountsPerStep = new ArrayList<>();
+    final List<SlotSampling[]> samplingPerStep = new ArrayList<>();
+
+    /** Whether this fake claims to honour non-greedy sampling. */
+    boolean samples;
 
     FakeBatchExecutor(int maxBatchSize, int tokensBeforeStop) {
         this.maxBatchSize = maxBatchSize;
@@ -64,7 +69,13 @@ final class FakeBatchExecutor implements BatchExecutor {
         }
         activeCountsPerStep.add(batch.activeCount());
         slotCountsPerStep.add(batch.width());
+        samplingPerStep.add(batch.sampling().clone());
         return tokens;
+    }
+
+    @Override
+    public boolean supportsSampling() {
+        return samples;
     }
 
     @Override

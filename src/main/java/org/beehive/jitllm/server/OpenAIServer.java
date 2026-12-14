@@ -80,6 +80,11 @@ public final class OpenAIServer implements AutoCloseable {
             return false;
         }
 
+        /** Whether the engine applies each request's sampling parameters on device. */
+        default boolean samplesOnDevice() {
+            return false;
+        }
+
         @Override
         void close();
     }
@@ -157,6 +162,11 @@ public final class OpenAIServer implements AutoCloseable {
 
             @Override
             public boolean greedyOnly() {
+                return true;
+            }
+
+            @Override
+            public boolean samplesOnDevice() {
                 return true;
             }
 
@@ -265,6 +275,26 @@ public final class OpenAIServer implements AutoCloseable {
                 id, object, created, model, promptTokens, completionTokens, cachedTokens);
     }
 
+    /**
+     * Why continuous batching cannot honour this request's sampling, or {@code null}. It samples on
+     * the device — temperature, top-p and the seed — and has no access to generated history, so a
+     * penalty is refused rather than silently dropped.
+     */
+    static String deviceSamplingError(Map<String, Object> body, float temperature) {
+        if (!(temperature >= 0f) || Float.isInfinite(temperature)) {
+            return "'temperature' must be 0 or positive";
+        }
+        for (String penalty : new String[] {"frequency_penalty", "presence_penalty"}) {
+            if (Json.num(body, penalty, 0.0) != 0.0) {
+                return "Continuous batching does not support '" + penalty + "'";
+            }
+        }
+        if (Json.num(body, "repetition_penalty", 1.0) != 1.0) {
+            return "Continuous batching does not support 'repetition_penalty'";
+        }
+        return null;
+    }
+
     public static void main(String[] args) throws IOException {
         org.beehive.jitllm.integration.cli.CliErrors.reportDiagnostics(() -> run(args));
     }
@@ -318,7 +348,7 @@ public final class OpenAIServer implements AutoCloseable {
                                     model,
                                     path,
                                     service.executionInfo(),
-                                    "greedy (continuous batching)",
+                                    "on-device sampling (continuous batching)",
                                     modelOptions,
                                     loadNs,
                                     startedNs));

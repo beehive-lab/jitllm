@@ -153,7 +153,9 @@ abstract class GenerationHandler<R extends GenerationRequest> implements HttpHan
                         request.maxTokens(),
                         promptChars,
                         context.contextLength());
-        if (rejection == null
+        if (rejection == null && context.generator().samplesOnDevice()) {
+            rejection = OpenAIServer.deviceSamplingError(request.raw(), request.temperature());
+        } else if (rejection == null
                 && context.generator().greedyOnly()
                 && request.temperature() != 0.0f) {
             rejection = "Continuous batching currently requires temperature=0 (greedy sampling)";

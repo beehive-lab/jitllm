@@ -25,6 +25,7 @@ import java.util.function.Consumer;
 import org.beehive.jitllm.backend.tornado.ExecutionPlanRelease;
 import org.beehive.jitllm.backend.tornado.TaskGraphChainPrinter;
 import org.beehive.jitllm.backend.tornado.TensorCoreSupport;
+import org.beehive.jitllm.backend.tornado.kernels.BatchedSamplingKernels;
 import org.beehive.jitllm.backend.tornado.kernels.TransformerBatchPrefillKernels;
 import org.beehive.jitllm.backend.tornado.kv.TornadoKvStore;
 import org.beehive.jitllm.backend.tornado.layers.BatchDecodeLayers;
@@ -32,6 +33,7 @@ import org.beehive.jitllm.backend.tornado.plan.BatchDecode;
 import org.beehive.jitllm.backend.tornado.plan.TornadoPlanRegistry;
 import org.beehive.jitllm.backend.tornado.plan.components.activation.BatchPrefillActivation;
 import org.beehive.jitllm.backend.tornado.plan.prepacking.WeightPrepackingTaskGraphs;
+import org.beehive.jitllm.backend.tornado.sampling.ThresholdSampler;
 import org.beehive.jitllm.inference.state.State;
 import org.beehive.jitllm.inference.weights.tornado.TornadoWeights;
 import org.beehive.jitllm.model.Configuration;
@@ -71,8 +73,14 @@ import uk.ac.manchester.tornado.api.types.arrays.IntArray;
  * the lease rather than allocating a second index, and this executor asserts the two agree rather
  * than trusting them to.
  *
- * <p>FP16 weights and greedy on-device sampling only, matching what #129 demonstrated. Q8_0 and
- * temperature sampling are extensions, not omissions to be papered over.
+ * <p><b>Sampling stays on the device.</b> Every slot's argmax is taken first; then a second kernel
+ * overwrites the token of each slot that samples (temperature, top-k, top-p, min-p, a seed) with a
+ * sort-free threshold search and a Philox-keyed draw — see {@code sampling.ThresholdSampler}. Its
+ * parameters live in {@link BatchSamplingParams}, rewritten every step, so one compiled plan serves
+ * any mix of greedy and sampled requests and only B token ids come back.
+ *
+ * <p>FP16 weights only, matching what #129 demonstrated; Q8_0 is an extension, not an omission to
+ * be papered over.
  */
 public final class TornadoBatchExecutor implements BatchExecutor, AutoCloseable {
 
@@ -95,6 +103,7 @@ public final class TornadoBatchExecutor implements BatchExecutor, AutoCloseable 
 
     private final IntArray seqPositions;
     private final IntArray sampledTokens;
+    private final BatchSamplingParams samplingParams;
     private final MemorySegment embeddingTable;
     private final MemorySegment embeddingBatch;
     private final long dimBytes;
@@ -159,6 +168,7 @@ public final class TornadoBatchExecutor implements BatchExecutor, AutoCloseable 
 
         this.seqPositions = new IntArray(batchSize);
         this.sampledTokens = new IntArray(paddedB);
+        this.samplingParams = new BatchSamplingParams(batchSize);
         FloatArray finalScaleBatch = new FloatArray(batchSize);
         HalfFloatArray normedFinalFP16 = new HalfFloatArray(paddedB * dim);
         FloatArray logitsBatch = new FloatArray(paddedB * vocab);
@@ -200,8 +210,10 @@ public final class TornadoBatchExecutor implements BatchExecutor, AutoCloseable 
         KernelContext logitsContext = new KernelContext();
         HalfFloatArray wclsHalf = weights.wclsByteArray.asHalfFloatArray();
         FloatArray rmsFinal = weights.rms_final_weight_as_floatArray.asFloatArray();
-        // Greedy on-device argmax: only B token ids cross to the host, not the whole logits
-        // tensor, which is tens of megabytes per step.
+        // On-device sampling: only B token ids cross to the host, not the whole logits tensor,
+        // which is tens of megabytes per step. The argmax runs for every slot; the sampler then
+        // replaces it where a slot samples, reading its parameters from two small arrays that are
+        // the only per-step upload.
         TaskGraph logits =
                 new TaskGraph("batchLogits")
                         .consumeFromDevice(lastLayerId, state.workspace.wrapXBatch)
@@ -213,6 +225,10 @@ public final class TornadoBatchExecutor implements BatchExecutor, AutoCloseable 
                                 wclsHalf,
                                 rmsFinal,
                                 sampledTokens)
+                        .transferToDevice(
+                                DataTransferMode.EVERY_EXECUTION,
+                                samplingParams.floats(),
+                                samplingParams.ints())
                         .task(
                                 "rms_reduce",
                                 TransformerBatchPrefillKernels::batchedRmsReduceParallel,
@@ -248,6 +264,16 @@ public final class TornadoBatchExecutor implements BatchExecutor, AutoCloseable 
                                 logitsBatch,
                                 sampledTokens,
                                 vocab)
+                        .task(
+                                "sample",
+                                BatchedSamplingKernels::batchedSampleLogits,
+                                logitsContext,
+                                logitsBatch,
+                                sampledTokens,
+                                samplingParams.floats(),
+                                samplingParams.ints(),
+                                vocab,
+                                ThresholdSampler.idDigits(vocab))
                         .transferToHost(DataTransferMode.EVERY_EXECUTION, sampledTokens);
 
         // Initialization, when the session uses weight prepacking: built now, after the layer
@@ -264,6 +290,11 @@ public final class TornadoBatchExecutor implements BatchExecutor, AutoCloseable 
         schedule.addWorkerGrid("batchLogits.rms_apply", worker(batchSize * dim, 256));
         schedule.addWorkerGrid("batchLogits.vocab", mmaGrid(paddedB, vocab));
         schedule.addWorkerGrid("batchLogits.argmax", worker(batchSize * 256, 256));
+        schedule.addWorkerGrid(
+                "batchLogits.sample",
+                worker(
+                        batchSize * BatchedSamplingKernels.LOCAL_SIZE,
+                        BatchedSamplingKernels.LOCAL_SIZE));
         this.gridScheduler = schedule;
 
         List<ImmutableTaskGraph> all = new ArrayList<>();
@@ -348,6 +379,7 @@ public final class TornadoBatchExecutor implements BatchExecutor, AutoCloseable 
             }
         }
 
+        samplingParams.stage(batch);
         plan.withGraph(activationGraphIndex).withGridScheduler(gridScheduler).execute();
         for (int layer = 0; layer < layerCount; layer++) {
             plan.withGraph(activationGraphIndex + 1 + layer)
@@ -361,6 +393,12 @@ public final class TornadoBatchExecutor implements BatchExecutor, AutoCloseable 
             tokens[slot] = sampledTokens.get(slot);
         }
         return tokens;
+    }
+
+    /** Temperature, top-k, top-p, min-p and seeds are honoured on the device. */
+    @Override
+    public boolean supportsSampling() {
+        return true;
     }
 
     @Override
