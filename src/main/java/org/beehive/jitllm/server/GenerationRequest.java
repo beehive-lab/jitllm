@@ -53,6 +53,11 @@ sealed interface GenerationRequest permits ChatCompletionRequest, CompletionRequ
 
     long seed();
 
+    /** vLLM-compatible ordering hint; lower values run sooner under PRIORITY scheduling. */
+    default int priority() {
+        return Json.intVal(raw(), "priority", 0);
+    }
+
     boolean stream();
 
     /** {@code stream_options.include_usage} on a streamed request; always false otherwise. */
@@ -63,6 +68,7 @@ sealed interface GenerationRequest permits ChatCompletionRequest, CompletionRequ
 
     /** The generator's view of this request. */
     default InferenceService.Request toInferenceRequest() {
-        return new InferenceService.Request(messages(), maxTokens(), temperature(), topP(), seed());
+        return new InferenceService.Request(
+                messages(), maxTokens(), temperature(), topP(), seed(), priority());
     }
 }

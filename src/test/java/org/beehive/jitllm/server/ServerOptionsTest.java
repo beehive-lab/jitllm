@@ -19,6 +19,7 @@ package org.beehive.jitllm.server;
 
 import static org.junit.Assert.*;
 
+import org.beehive.jitllm.engine.SchedulingPolicy;
 import org.junit.Test;
 
 public class ServerOptionsTest {
@@ -100,6 +101,30 @@ public class ServerOptionsTest {
         assertThrows(
                 IllegalArgumentException.class,
                 () -> ServerOptions.parse(with(base, "--prefix-cache-entries", "-1")));
+    }
+
+    @Test
+    public void schedulingPolicyDefaultsToFcfsAndPriorityNeedsContinuousBatching() {
+        String[] base = {"-m", "model.gguf", "--gpu", "--continuous-batching", "2"};
+        assertEquals(SchedulingPolicy.FCFS, ServerOptions.parse(base).schedulingPolicy());
+        assertEquals(
+                SchedulingPolicy.PRIORITY,
+                ServerOptions.parse(with(base, "--scheduling-policy", "priority"))
+                        .schedulingPolicy());
+        assertEquals(
+                SchedulingPolicy.FCFS,
+                ServerOptions.parse(with(base, "--scheduling-policy=fcfs")).schedulingPolicy());
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> ServerOptions.parse(with(base, "--scheduling-policy", "lifo")));
+        // The single-session server has nothing to order; refused rather than ignored.
+        assertThrows(
+                IllegalArgumentException.class,
+                () ->
+                        ServerOptions.parse(
+                                new String[] {
+                                    "-m", "model.gguf", "--scheduling-policy", "priority"
+                                }));
     }
 
     private static String[] with(String[] base, String... extra) {

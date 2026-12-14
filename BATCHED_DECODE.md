@@ -327,7 +327,9 @@ README). Then:
 `--max-queued-requests N` (default 64) bounds how many wait for a slot, and automatic prefix
 caching shares full KV blocks between requests with the same opening (on by default;
 `--no-prefix-caching` turns it off, and the deprecated `--prefix-cache-entries N` means off for 0
-and on otherwise). It
+and on otherwise). `--scheduling-policy priority` admits by each request's `priority` field
+(lower first, ties by arrival; default 0) and lets a better request preempt a worse running one;
+the default `fcfs` admits in arrival order. It
 is experimental and narrower than the regular path: CUDA tensor-core devices, FP16 Llama/Qwen3
 weights and greedy requests (temperature 0) only, and it refuses `--with-prefill-decode`,
 `--batch-prefill-size`, `--cuda-graphs` and `--with-native-libraries`.

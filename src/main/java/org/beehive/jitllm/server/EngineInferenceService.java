@@ -23,9 +23,11 @@ import java.util.function.Consumer;
 import org.beehive.jitllm.auxiliary.metrics.CompositeMetricsSink;
 import org.beehive.jitllm.auxiliary.metrics.PrometheusMetricsSink;
 import org.beehive.jitllm.backend.tornado.batch.TornadoBatchExecutor;
+import org.beehive.jitllm.engine.KvAllocation;
 import org.beehive.jitllm.engine.LLMEngine;
 import org.beehive.jitllm.engine.RequestHandle;
 import org.beehive.jitllm.engine.RequestState;
+import org.beehive.jitllm.engine.SchedulingPolicy;
 import org.beehive.jitllm.inference.state.State;
 import org.beehive.jitllm.model.Model;
 import org.beehive.jitllm.model.format.ChatFormat;
@@ -83,7 +85,14 @@ public final class EngineInferenceService implements AutoCloseable {
             int maxQueuedRequests,
             int contextLength,
             boolean prefixCaching) {
-        this(model, batchSize, maxQueuedRequests, contextLength, prefixCaching, null);
+        this(
+                model,
+                batchSize,
+                maxQueuedRequests,
+                contextLength,
+                prefixCaching,
+                SchedulingPolicy.FCFS,
+                null);
     }
 
     /**
@@ -97,6 +106,50 @@ public final class EngineInferenceService implements AutoCloseable {
             int maxQueuedRequests,
             int contextLength,
             boolean prefixCaching,
+            PrometheusMetricsSink metrics) {
+        this(
+                model,
+                batchSize,
+                maxQueuedRequests,
+                contextLength,
+                prefixCaching,
+                SchedulingPolicy.FCFS,
+                metrics);
+    }
+
+    /**
+     * @param schedulingPolicy arrival order, or {@code (priority, arrival)} with a request's
+     *     {@code priority} field honoured — {@code --scheduling-policy}
+     */
+    public EngineInferenceService(
+            Model model,
+            int batchSize,
+            int maxQueuedRequests,
+            int contextLength,
+            boolean prefixCaching,
+            SchedulingPolicy schedulingPolicy) {
+        this(
+                model,
+                batchSize,
+                maxQueuedRequests,
+                contextLength,
+                prefixCaching,
+                schedulingPolicy,
+                null);
+    }
+
+    /**
+     * @param schedulingPolicy arrival order, or {@code (priority, arrival)} with a request's
+     *     {@code priority} field honoured — {@code --scheduling-policy}
+     * @param metrics serving metrics, or {@code null} when disabled
+     */
+    public EngineInferenceService(
+            Model model,
+            int batchSize,
+            int maxQueuedRequests,
+            int contextLength,
+            boolean prefixCaching,
+            SchedulingPolicy schedulingPolicy,
             PrometheusMetricsSink metrics) {
         if (batchSize < 2) {
             throw new IllegalArgumentException(
@@ -146,7 +199,9 @@ public final class EngineInferenceService implements AutoCloseable {
                         CompositeMetricsSink.of(
                                 org.beehive.jitllm.auxiliary.metrics.RunMetricsSink
                                         .installedOrDisabled(),
-                                metrics));
+                                metrics),
+                        KvAllocation.LAZY,
+                        schedulingPolicy);
         if (metrics != null) {
             metrics.kvBlockTokens(blockTokens);
             metrics.requestGauges(engine::runningCount, engine::queueDepth);
@@ -197,7 +252,8 @@ public final class EngineInferenceService implements AutoCloseable {
                             if (onToken != null) {
                                 onToken.accept(piece);
                             }
-                        });
+                        },
+                        request.priority());
 
         if (handle.state() == RequestState.REJECTED) {
             throw new IllegalStateException("request refused: " + handle.rejectionReason());

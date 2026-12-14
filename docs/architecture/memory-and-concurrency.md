@@ -95,7 +95,7 @@ and re-feeds the rest of prompt and generated tokens through the same decode ste
 are discarded. The next sample is then taken from exactly the context
 an uninterrupted run would have had, so greedy output is bit-identical and no token is
 streamed twice. A step that preempted admits nothing. Victim choice is one method
-(`Scheduler.selectVictim`), so a priority policy replaces only that. If the only running
+(`Scheduler.selectVictim`), which the scheduling policy below decides. If the only running
 request cannot grow, because the pool is smaller than its sequence, it fails with
 `GPUL-MEM-003` instead of waiting forever or being truncated. Cached blocks nobody references
 count as free, so the prefix cache can never be what holds it. Preemptions are counted in
@@ -104,6 +104,34 @@ count as free, so the prefix cache can never be what holds it. Preemptions are c
 `KvAllocation.WHOLE_BUDGET` keeps the earlier behaviour: prompt plus `maxNewTokens` is reserved
 at admission and held to a terminal state, never preempted. There, exhaustion after admission is
 an invariant violation.
+
+### Scheduling policy
+
+`SchedulingPolicy` decides who is admitted next and who is preempted (vLLM's
+`--scheduling-policy`; `serve --continuous-batching --scheduling-policy fcfs|priority`).
+
+- **`FCFS`** (default). The queue is in arrival order, a preempted request goes back to the front,
+  and the victim is the latest-admitted running request. A request's `priority` is ignored, as
+  vLLM's `fcfs` ignores it.
+- **`PRIORITY`**. Each request carries an int `priority` (`LLMEngine.addRequest(..., priority)`,
+  the HTTP request's `priority` field), default 0. Lower runs sooner. The queue is kept sorted by
+  `(priority, arrival)`, and a preempted request is reinserted by the same key, so it goes ahead
+  of later arrivals with the same priority and behind any better one. When growth needs a block,
+  the victim is the running request with the **worst** key: highest priority value, then latest
+  arrival (vLLM's `max(running, key=(priority, arrival_time))`). Running requests grow best key
+  first, so the victim is always the requester or one not yet grown.
+
+Under `PRIORITY` with `LAZY` allocation, admission may also preempt. If the head of the queue does
+not fit (B is full, or the pool has no blocks for it) and its priority is **strictly** better than
+the worst running request's, that request is preempted in recompute mode and admission tries the
+head again. vLLM v1 does not do this. Its scheduler only preempts by priority when a running
+request needs blocks, so a better arrival waits for a slot. Here, a better arrival does not wait
+behind worse work. Three guards keep this from thrashing. Equal priorities never preempt each
+other. A request admitted in the same pass is never the victim. A request preempted in a pass is
+not readmitted in that pass, because admission stops when it reaches the head. The best-keyed
+request is never a victim while another one runs, so progress is guaranteed. A low priority can
+still wait for as long as better requests keep arriving. That is the policy, as it is in vLLM.
+Admission still looks only at the head, so head-of-line blocking holds under both policies.
 
 ### Automatic prefix caching
 
