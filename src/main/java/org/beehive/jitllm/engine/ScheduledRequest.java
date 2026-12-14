@@ -170,8 +170,8 @@ public final class ScheduledRequest {
 
     /**
      * The known tokens with their block hashes, built once per known-token set and kept until a
-     * preemption changes it — admission retries a blocked head every step, and neither the copy
-     * nor the hashing has to be repeated.
+     * preemption changes it — admission retries a blocked head every step, and neither the copy nor
+     * the hashing has to be repeated.
      */
     public PrefixHashes knownPrefix() {
         if (known == null) {

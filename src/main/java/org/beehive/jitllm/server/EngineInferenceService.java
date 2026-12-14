@@ -20,6 +20,8 @@ package org.beehive.jitllm.server;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.function.Consumer;
+import org.beehive.jitllm.auxiliary.metrics.CompositeMetricsSink;
+import org.beehive.jitllm.auxiliary.metrics.PrometheusMetricsSink;
 import org.beehive.jitllm.backend.tornado.batch.TornadoBatchExecutor;
 import org.beehive.jitllm.engine.KvAllocation;
 import org.beehive.jitllm.engine.LLMEngine;
@@ -61,6 +63,9 @@ public final class EngineInferenceService implements AutoCloseable {
 
     private volatile boolean running = true;
 
+    /** Serving metrics, or {@code null} when {@code /metrics} is off. */
+    private final PrometheusMetricsSink metrics;
+
     /**
      * @param model the loaded model, borrowed by the engine
      * @param batchSize B. Must be at least 2: the batched buffers on {@code State} exist only when
@@ -86,12 +91,35 @@ public final class EngineInferenceService implements AutoCloseable {
                 maxQueuedRequests,
                 contextLength,
                 prefixCaching,
-                SchedulingPolicy.FCFS);
+                SchedulingPolicy.FCFS,
+                null);
     }
 
     /**
-     * @param schedulingPolicy arrival order, or {@code (priority, arrival)} with a request's {@code
-     *     priority} field honoured — {@code --scheduling-policy}
+     * @param metrics where serving metrics go, or {@code null} for none. The engine records queue
+     *     wait, time to first token, KV usage and prefix reuse into it through the metrics seam;
+     *     this service adds what is per request
+     */
+    public EngineInferenceService(
+            Model model,
+            int batchSize,
+            int maxQueuedRequests,
+            int contextLength,
+            boolean prefixCaching,
+            PrometheusMetricsSink metrics) {
+        this(
+                model,
+                batchSize,
+                maxQueuedRequests,
+                contextLength,
+                prefixCaching,
+                SchedulingPolicy.FCFS,
+                metrics);
+    }
+
+    /**
+     * @param schedulingPolicy arrival order, or {@code (priority, arrival)} with a request's
+     *     {@code priority} field honoured — {@code --scheduling-policy}
      */
     public EngineInferenceService(
             Model model,
@@ -100,6 +128,29 @@ public final class EngineInferenceService implements AutoCloseable {
             int contextLength,
             boolean prefixCaching,
             SchedulingPolicy schedulingPolicy) {
+        this(
+                model,
+                batchSize,
+                maxQueuedRequests,
+                contextLength,
+                prefixCaching,
+                schedulingPolicy,
+                null);
+    }
+
+    /**
+     * @param schedulingPolicy arrival order, or {@code (priority, arrival)} with a request's
+     *     {@code priority} field honoured — {@code --scheduling-policy}
+     * @param metrics serving metrics, or {@code null} when disabled
+     */
+    public EngineInferenceService(
+            Model model,
+            int batchSize,
+            int maxQueuedRequests,
+            int contextLength,
+            boolean prefixCaching,
+            SchedulingPolicy schedulingPolicy,
+            PrometheusMetricsSink metrics) {
         if (batchSize < 2) {
             throw new IllegalArgumentException(
                     "the batched executor needs B >= 2, got "
@@ -108,6 +159,7 @@ public final class EngineInferenceService implements AutoCloseable {
                             + " for, so at B = 1 there is no batched plan to run");
         }
         this.model = model;
+        this.metrics = metrics;
 
         int blockTokens = State.KV_BLOCK_SIZE;
         int blocksPerSlot = (contextLength + blockTokens - 1) / blockTokens;
@@ -144,9 +196,16 @@ public final class EngineInferenceService implements AutoCloseable {
                         executor,
                         batchSize,
                         maxQueuedRequests,
-                        org.beehive.jitllm.auxiliary.metrics.RunMetricsSink.installedOrDisabled(),
+                        CompositeMetricsSink.of(
+                                org.beehive.jitllm.auxiliary.metrics.RunMetricsSink
+                                        .installedOrDisabled(),
+                                metrics),
                         KvAllocation.LAZY,
                         schedulingPolicy);
+        if (metrics != null) {
+            metrics.kvBlockTokens(blockTokens);
+            metrics.requestGauges(engine::runningCount, engine::queueDepth);
+        }
 
         this.driver = new Thread(this::drive, "engine-step");
         this.driver.setDaemon(true);
@@ -172,6 +231,8 @@ public final class EngineInferenceService implements AutoCloseable {
         int[] promptTokens = prepareTokens(request);
         int maxNewTokens = request.maxTokens() > 0 ? request.maxTokens() : 256;
 
+        // Time to first token and queue wait come from the engine; the timer adds the rest.
+        RequestTimer timer = metrics == null ? null : new RequestTimer(metrics, false);
         StringBuilder text = new StringBuilder();
         java.util.function.IntPredicate display =
                 model.chatFormat().displayFilter(model.tokenizer());
@@ -180,6 +241,9 @@ public final class EngineInferenceService implements AutoCloseable {
                         promptTokens,
                         maxNewTokens,
                         token -> {
+                            if (timer != null) {
+                                timer.token();
+                            }
                             if (!display.test(token)) {
                                 return;
                             }
@@ -201,6 +265,9 @@ public final class EngineInferenceService implements AutoCloseable {
             engine.cancel(handle);
         }
         if (handle.failure() != null) {
+            if (timer != null) {
+                timer.failed(handle.failure());
+            }
             throw new IllegalStateException("request failed", handle.failure());
         }
 
@@ -211,6 +278,10 @@ public final class EngineInferenceService implements AutoCloseable {
                                 .getStopTokens()
                                 .contains(produced.get(produced.size() - 1));
         int completion = produced.size() - (stopped ? 1 : 0);
+        if (timer != null) {
+            // Prefix hits arrive from the engine as reused blocks, so none are counted here.
+            timer.finished(stopped, promptTokens.length, 0, Math.max(0, completion));
+        }
         return new InferenceService.Result(
                 text.toString(), promptTokens.length, Math.max(0, completion), stopped);
     }

@@ -305,12 +305,13 @@ public final class Scheduler {
      * Grows every running lease to cover the position it writes next, preempting when the pool is
      * dry. Called at a step boundary, before {@link #admit}.
      *
-     * <p>Running requests are visited oldest admission first (best {@code (priority, arrival)}
-     * first under {@link SchedulingPolicy#PRIORITY}), so the requests with the strongest claim get
-     * blocks first, and a victim is always one not yet visited or the one asking. A request that is
-     * the only one running and still cannot grow — the pool is smaller than its sequence — fails
-     * with {@code KV_POOL_EXHAUSTED} rather than waiting for blocks that no running request will
-     * ever give back.
+     * <p>Running requests are visited best {@code (priority, arrival)} first under {@link
+     * SchedulingPolicy#PRIORITY}, so the strongest claims get blocks first; under FCFS this is
+     * oldest admission first. A request first takes blocks held only by the prefix cache (evicting
+     * least recently used entries). A victim is always one not yet visited or the one asking. If
+     * the only running request still cannot grow — the rest of the pool is pinned by live leases or
+     * the pool is smaller than its sequence — it fails with {@code KV_POOL_EXHAUSTED} rather than
+     * waiting for blocks that no running request will ever give back.
      *
      * @param generatedSoFar the tokens a request has already delivered, which it replays if
      *     preempted

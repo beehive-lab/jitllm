@@ -349,8 +349,8 @@ public class PreemptionTest {
 
     /**
      * Blocks only the prefix cache holds are taken for a growing lease before anyone is preempted
-     * or failed. A and B run; B finishes and its prompt blocks stay cached; A, now alone, grows into
-     * them instead of failing with {@code KV_POOL_EXHAUSTED}. A's own cached prompt block is
+     * or failed. A and B run; B finishes and its prompt blocks stay cached; A, now alone, grows
+     * into them instead of failing with {@code KV_POOL_EXHAUSTED}. A's own cached prompt block is
      * referenced by A's lease, so it is not evicted.
      */
     @Test
