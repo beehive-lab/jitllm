@@ -209,7 +209,7 @@ public class Lfm2ModelLoader extends AbstractModelLoader<Lfm2, Lfm2Configuration
     @Override
     protected Pair<float[], float[]> precomputeRopeFrequencies(Lfm2Configuration config) {
         return RopeFrequencies.precomputeFreqsCis(
-                config.contextLength(), config.headSize(), config.ropeTheta(), false, 0, 0, 0, 0);
+                config.contextLength(), config.headSize(), config.ropeTheta());
     }
 
     @Override

@@ -60,6 +60,16 @@ public interface ChatFormat {
      * before passing tool specifications to avoid hitting the default {@link
      * UnsupportedOperationException} deep inside a format method.
      */
+    /**
+     * The system turn a conversation without tools opens with, when the template writes one that is
+     * more than the caller's system text: {@code systemContent} is the conversation's system
+     * message, or {@code null} when it has none (the template then still writes the turn). Empty
+     * for a format whose system turn is just the message, which is most of them.
+     */
+    default java.util.Optional<List<Integer>> encodePlainSystemTurn(String systemContent) {
+        return java.util.Optional.empty();
+    }
+
     default boolean supportsToolCalling() {
         return false;
     }

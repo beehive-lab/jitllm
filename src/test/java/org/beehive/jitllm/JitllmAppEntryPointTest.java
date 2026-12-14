@@ -43,6 +43,14 @@ public class JitllmAppEntryPointTest {
     }
 
     @Test
+    public void benchServeStartsTheLoadGenerator() {
+        assertEquals(
+                EntryPoint.BENCH_SERVE,
+                JitllmApp.entryPoint(new String[] {"bench", "serve", "--num-prompts", "4"}));
+        assertEquals(EntryPoint.BENCH_SERVE, JitllmApp.entryPoint(new String[] {"bench", "serve"}));
+    }
+
+    @Test
     public void everythingElseRunsTheApplication() {
         assertEquals(EntryPoint.RUN, JitllmApp.entryPoint(new String[] {}));
         assertEquals(

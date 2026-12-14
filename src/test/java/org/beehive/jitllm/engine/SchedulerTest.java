@@ -173,7 +173,7 @@ public class SchedulerTest {
         // 5 blocks, slots up to 4 blocks each, B = 2. Deliberately not a multiple: the scenario
         // needs a free slot and insufficient blocks at the same time.
         try (KvCacheManager manager = pool(5, 4, 2)) {
-            Scheduler scheduler = new Scheduler(manager, 2, 8);
+            Scheduler scheduler = new Scheduler(manager, 2, 8, KvAllocation.WHOLE_BUDGET);
 
             ScheduledRequest occupier = scheduler.submit(BLOCK_TOKENS * 4);
             scheduler.admit();
@@ -271,13 +271,13 @@ public class SchedulerTest {
     }
 
     /**
-     * The reservation is whole and durable: an admitted request keeps its blocks until it
-     * terminates, so nothing that arrives later can take them.
+     * Under whole-budget allocation the reservation is whole and durable: an admitted request keeps
+     * its blocks until it terminates, so nothing that arrives later can take them.
      */
     @Test
     public void anAdmittedRequestKeepsItsBlocksUntilItTerminates() {
         try (KvCacheManager manager = manager(2, 4)) {
-            Scheduler scheduler = new Scheduler(manager, 2, 8);
+            Scheduler scheduler = new Scheduler(manager, 2, 8, KvAllocation.WHOLE_BUDGET);
 
             ScheduledRequest running = scheduler.submit(BLOCK_TOKENS * 4);
             scheduler.admit();
@@ -300,11 +300,13 @@ public class SchedulerTest {
 
     // ── failure ─────────────────────────────────────────────────────────────────────────────────
 
-    /** Post-admission exhaustion is a broken invariant, and says so. */
+    /**
+     * Under whole-budget allocation post-admission exhaustion is a broken invariant, and says so.
+     */
     @Test
     public void exhaustionAfterAdmissionIsAnInvariantViolationNotATruncation() {
         try (KvCacheManager manager = manager(1, 4)) {
-            Scheduler scheduler = new Scheduler(manager, 1, 4);
+            Scheduler scheduler = new Scheduler(manager, 1, 4, KvAllocation.WHOLE_BUDGET);
             ScheduledRequest request = scheduler.submit(BLOCK_TOKENS * 4);
             scheduler.admit();
 

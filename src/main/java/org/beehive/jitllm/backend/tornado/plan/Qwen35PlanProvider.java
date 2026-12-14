@@ -20,11 +20,15 @@ package org.beehive.jitllm.backend.tornado.plan;
 import java.util.Optional;
 import java.util.Set;
 import org.beehive.jitllm.backend.tornado.Fp16KeyValueSupport.Combination;
+import org.beehive.jitllm.backend.tornado.layers.FP16Projections;
+import org.beehive.jitllm.backend.tornado.layers.PrefillFragments;
 import org.beehive.jitllm.backend.tornado.lowering.TornadoSupportSets;
+import org.beehive.jitllm.backend.tornado.memory.BatchPrefillWorkspace;
 import org.beehive.jitllm.backend.tornado.plan.components.Qwen35PlanComponents;
 import org.beehive.jitllm.backend.tornado.plan.components.SingleTokenForwardPlanComponents;
 import org.beehive.jitllm.inference.state.Qwen35State;
 import org.beehive.jitllm.inference.state.State;
+import org.beehive.jitllm.model.Configuration;
 import org.beehive.jitllm.model.Model;
 import org.beehive.jitllm.runtime.backend.BackendId;
 import org.beehive.jitllm.runtime.model.ArchitectureId;
@@ -130,6 +134,44 @@ public final class Qwen35PlanProvider implements TornadoPlanProvider {
     @Override
     public boolean metalBatchedPrefillDefault(DataType weights) {
         return true;
+    }
+
+    /**
+     * On HIP with matrix fragments, the Q8_0 projections decode to FP16 for the fragment GEMM: a
+     * resident copy of every one, decoded on the first chunk, or the shared scratch decoded again
+     * each chunk, as the residency resolves.
+     */
+    @Override
+    public Optional<BatchPrefillWorkspace> batchPrefillWorkspace(
+            DataType weights,
+            Configuration config,
+            int batchSize,
+            ExecutionPolicy policy,
+            boolean fp16Cache) {
+        if (weights != DataType.Q8_0 || !PrefillFragments.enabled() || batchSize % 128 != 0) {
+            return Optional.empty();
+        }
+        long projections = config.projectionWeights();
+        return Optional.of(
+                new BatchPrefillWorkspace(
+                        projections, FP16Projections.residentBytes(projections), 0));
+    }
+
+    /**
+     * On HIP with matrix fragments, chunks of 2048 for the weights the fragment GEMMs decode again
+     * for every chunk (K-quants and IQ4_XS): the decode is a fixed cost per chunk, and a wider
+     * chunk spreads it. R9700, Qwen3.8-27B UD-Q4_K_M: pp2048 924 to 1231 tok/s, pp512 932 to 919.
+     */
+    @Override
+    public int defaultPrefillBatch(DataType weights, BackendId backend, int fallback) {
+        boolean decodedPerChunk =
+                weights == DataType.Q4_K
+                        || weights == DataType.Q5_K
+                        || weights == DataType.Q6_K
+                        || weights == DataType.IQ4_XS;
+        return BackendId.of("hip").equals(backend) && PrefillFragments.enabled() && decodedPerChunk
+                ? 2048
+                : fallback;
     }
 
     @Override

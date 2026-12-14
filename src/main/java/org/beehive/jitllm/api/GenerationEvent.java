@@ -34,8 +34,9 @@ import java.util.Objects;
  * also empty for a token the tokenizer does not display.
  *
  * <p>The invariant a consumer can rely on: <b>concatenating every non-empty {@code text} in order
- * equals {@link GenerationResult#text()}</b>, subject only to stop-sequence truncation, which is
- * applied to the finished string after generation.
+ * equals {@link GenerationResult#text()}</b>, stop sequences included: text that might begin a stop
+ * sequence is held until it is known not to, so the stop sequence and anything after it are never
+ * published, and events after it carry empty text.
  *
  * @param tokenId the model's token id — never a terminal stop or control token, which are not
  *     emitted and are not counted in {@link GenerationResult#generatedTokens()}

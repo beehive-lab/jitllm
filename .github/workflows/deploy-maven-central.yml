@@ -21,6 +21,11 @@ on:
         default: all
         type: choice
         options: [all, jdk21, jdk22plus]
+      spring_ai_only:
+        description: 'Deploy only the Spring AI integration (spring-ai/), for a release whose jitllm is already on Maven Central'
+        required: false
+        default: false
+        type: boolean
   workflow_call:
     inputs:
       tag:
@@ -38,7 +43,7 @@ jobs:
       github.repository == 'beehive-lab/jitllm' &&
       (github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success')
     runs-on: [self-hosted, Linux, x64]
-    timeout-minutes: 15
+    timeout-minutes: 25
     strategy:
       fail-fast: false  # if one JDK fails, still attempt the other
       matrix:
@@ -115,23 +120,37 @@ jobs:
           VERSION=$(./mvnw -q -P release help:evaluate -Dexpression=project.version -DforceStdout)
           python3 scripts/check_library_jar.py "target/jitllm-${VERSION}.jar"
 
+      # The Spring AI integration (spring-ai/) is released with jitllm, at the same version and
+      # JDK line. Central publishes on upload and never replaces a version, so both builds are
+      # packaged, javadoc'd and signed before anything is uploaded: a failure in spring-ai/ then
+      # stops the release before jitllm is public. spring-ai/ compiles against the jitllm
+      # installed here, since Central takes a while to serve a new release. If an upload still
+      # fails after jitllm is public, rerun with spring_ai_only to publish only spring-ai/.
       - name: Deploy to Maven Central
         if: ${{ !inputs.dry_run }}
         run: |
-          ./mvnw clean deploy \
-            -P release \
-            -DskipTests \
-            --batch-mode
+          set -euo pipefail
+          ./mvnw clean install -P release -DskipTests --batch-mode
+          ./mvnw -f spring-ai/pom.xml clean verify -P release -DskipTests --batch-mode
+          if [[ "${{ inputs.spring_ai_only }}" != "true" ]]; then
+            ./mvnw deploy -P release -DskipTests --batch-mode
+          fi
+          ./mvnw -f spring-ai/pom.xml deploy -P release -DskipTests --batch-mode
         env:
           MAVEN_USERNAME: ${{ secrets.OSSRH_USERNAME }}
           MAVEN_PASSWORD: ${{ secrets.OSSRH_TOKEN }}
           GPG_KEYNAME: ${{ secrets.GPG_KEYNAME }}
           GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
 
+      # install, not just verify: the Spring AI integration builds against this jitllm.
       - name: Dry Run - Verify build only
         if: ${{ inputs.dry_run }}
         run: |
-          ./mvnw clean verify \
+          ./mvnw clean install \
+            -P release \
+            -DskipTests \
+            --batch-mode
+          ./mvnw -f spring-ai/pom.xml clean verify \
             -P release \
             -DskipTests \
             --batch-mode
@@ -151,6 +170,7 @@ jobs:
           echo "| Version | ${DEPLOYED_VERSION} |" >> $GITHUB_STEP_SUMMARY
           echo "| GroupId | io.github.beehive-lab |" >> $GITHUB_STEP_SUMMARY
           echo "| ArtifactId | jitllm |" >> $GITHUB_STEP_SUMMARY
+          echo "| Spring AI | jitllm-spring-ai, jitllm-spring-ai-autoconfigure, jitllm-spring-ai-spring-boot-starter |" >> $GITHUB_STEP_SUMMARY
           echo "| Status | ✅ Deployed |" >> $GITHUB_STEP_SUMMARY
           echo "" >> $GITHUB_STEP_SUMMARY
           echo "📍 [View on Maven Central](https://central.sonatype.com/artifact/io.github.beehive-lab/jitllm/${DEPLOYED_VERSION})" >> $GITHUB_STEP_SUMMARY

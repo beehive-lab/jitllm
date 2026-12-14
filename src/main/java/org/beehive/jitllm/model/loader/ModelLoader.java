@@ -20,6 +20,7 @@ package org.beehive.jitllm.model.loader;
 import java.io.IOException;
 import java.lang.foreign.MemorySegment;
 import java.nio.file.Path;
+import java.util.Map;
 import java.util.function.IntFunction;
 import org.beehive.jitllm.Options;
 import org.beehive.jitllm.auxiliary.RunMetrics;
@@ -85,6 +86,15 @@ public final class ModelLoader {
         Model model = loadThroughProvider(source, contextLength, useTornadovm);
         RunMetrics.setLoadDuration(System.nanoTime() - start);
         return model;
+    }
+
+    /**
+     * The file's metadata, for a caller outside the loader layer that needs a value no loader
+     * models (such as {@code tokenizer.chat_template} for rendering the file's own template). Reads
+     * the header only.
+     */
+    public static Map<String, Object> metadata(Path ggufPath) throws IOException {
+        return org.beehive.jitllm.format.GGUF.loadGGUFMetadata(ggufPath).getMetadata();
     }
 
     /** A model file's architecture identity and configuration. */
@@ -171,7 +181,7 @@ public final class ModelLoader {
                 Qwen4ExpModelLoader.hostOnlyTensors(gguf.getMetadata());
         for (GGUF.GGUFTensorInfo info : gguf.getTensorInfos().values()) {
             if (info.name().equals("rope_freqs.weight")) {
-                continue; // not materialized — every loader skips it
+                continue; // not materialized: folded into the host-built RoPE table
             }
             if (hostOnly.test(info.name())) {
                 continue; // read on the host, never uploaded

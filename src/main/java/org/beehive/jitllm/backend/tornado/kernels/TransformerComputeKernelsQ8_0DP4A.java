@@ -61,6 +61,15 @@ public final class TransformerComputeKernelsQ8_0DP4A {
         return dot;
     }
 
+    /** One weight block's contribution: both scales times its integer dot product. */
+    private static float blockPartial(
+            ByteArray w, int rowBlockOffset, int block, IntArray xQuants, FloatArray xScales) {
+        int blockByteOffset = (rowBlockOffset + block) * BLOCK_BYTES;
+        return w.getHalfFloat(blockByteOffset).getFloat32()
+                * xScales.get(block)
+                * blockDot(w, blockByteOffset, xQuants, block * (QK / 4));
+    }
+
     /** This lane's share of row {@code rowId}'s dot product. */
     private static float rowPartial(
             KernelContext context,
@@ -328,8 +337,16 @@ public final class TransformerComputeKernelsQ8_0DP4A {
         // Gate in the first warpCount entries, up in the second.
         float[] warpSums = context.allocateFloatLocalArray(warpCount * 2);
 
-        float gate = rowPartial(context, xQuants, xScales, w1, n, rowId, localWorkGroupSize);
-        float up = rowPartial(context, xQuants, xScales, w3, n, rowId, localWorkGroupSize);
+        // Gate and up block by block in one loop, so each lane has both rows' loads in flight
+        // at once rather than finishing the gate row before starting the up row.
+        int blocksPerRow = n / QK;
+        int rowBlockOffset = rowId * blocksPerRow;
+        float gate = 0.0f;
+        float up = 0.0f;
+        for (int block = localId; block < blocksPerRow; block += localWorkGroupSize) {
+            gate += blockPartial(w1, rowBlockOffset, block, xQuants, xScales);
+            up += blockPartial(w3, rowBlockOffset, block, xQuants, xScales);
+        }
         gate += context.simdShuffleDown(gate, 16);
         gate += context.simdShuffleDown(gate, 8);
         gate += context.simdShuffleDown(gate, 4);
@@ -381,8 +398,16 @@ public final class TransformerComputeKernelsQ8_0DP4A {
         // Gate in the first warpCount entries, up in the second.
         float[] warpSums = context.allocateFloatLocalArray(warpCount * 2);
 
-        float gate = rowPartial(context, xQuants, xScales, w1, n, rowId, localWorkGroupSize);
-        float up = rowPartial(context, xQuants, xScales, w3, n, rowId, localWorkGroupSize);
+        // Gate and up block by block in one loop, so each lane has both rows' loads in flight
+        // at once rather than finishing the gate row before starting the up row.
+        int blocksPerRow = n / QK;
+        int rowBlockOffset = rowId * blocksPerRow;
+        float gate = 0.0f;
+        float up = 0.0f;
+        for (int block = localId; block < blocksPerRow; block += localWorkGroupSize) {
+            gate += blockPartial(w1, rowBlockOffset, block, xQuants, xScales);
+            up += blockPartial(w3, rowBlockOffset, block, xQuants, xScales);
+        }
         gate += context.simdShuffleDown(gate, 16);
         gate += context.simdShuffleDown(gate, 8);
         gate += context.simdShuffleDown(gate, 4);

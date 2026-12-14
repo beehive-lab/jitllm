@@ -18,11 +18,14 @@
 package org.beehive.jitllm.backend.tornado.layers;
 
 import org.beehive.jitllm.backend.tornado.TensorCoreSupport;
+import org.beehive.jitllm.backend.tornado.device.TornadoDevices;
 import org.beehive.jitllm.backend.tornado.kernels.BatchMmaKernels;
+import org.beehive.jitllm.backend.tornado.kernels.FragmentAttentionKernels;
 import org.beehive.jitllm.backend.tornado.kernels.TensorCoreAttentionKernels;
 import org.beehive.jitllm.backend.tornado.scheduling.WorkerGridFactory;
 import org.beehive.jitllm.backend.tornado.workspace.TornadoWorkspaces;
 import org.beehive.jitllm.inference.state.State;
+import org.beehive.jitllm.runtime.backend.BackendId;
 import uk.ac.manchester.tornado.api.GridScheduler;
 import uk.ac.manchester.tornado.api.KernelContext;
 import uk.ac.manchester.tornado.api.TaskGraph;
@@ -53,6 +56,12 @@ import uk.ac.manchester.tornado.api.types.arrays.HalfFloatArray;
  * <p>A head 64, 96 or 128 wide instead runs {@link
  * TensorCoreAttentionKernels#flashAttentionHead128} or its 64- and 96-wide forms, which keep the
  * scores on chip: no scores, probabilities or FP32 output in memory.
+ *
+ * <p>Where the prefill GEMMs run on matrix fragments ({@link PrefillFragments}), a head 128 wide
+ * runs {@link FragmentAttentionKernels#flashHead128} (64 and 96 wide, {@code flashHead64} and
+ * {@code flashHead96}) instead, over the keys and values in plain
+ * order. Each query head's 64-row block is split over the key blocks into {@link #splits} parts,
+ * enough work-groups to fill the device, which {@link FragmentAttentionKernels#combine} merges.
  */
 // @formatter:on
 public final class TensorCoreBatchAttention {
@@ -61,6 +70,47 @@ public final class TensorCoreBatchAttention {
     private static final long SCORES_BUDGET = 64L << 20;
 
     private static final int TILE = 128;
+
+    /** The work-groups the fragment attention aims for, before splitting along the keys. */
+    private static final int TARGET_GROUPS =
+            Integer.getInteger("jitllm.prefill.attentionGroups", 512);
+
+    private static final int MAX_SPLITS = 16;
+
+    /**
+     * {@code -Djitllm.prefill.attentionSoftmax=local}: the fragment attention's softmax through local
+     * memory, one lane per row, instead of on the score fragments.
+     */
+    private static final boolean LOCAL_SOFTMAX =
+            "local".equals(System.getProperty("jitllm.prefill.attentionSoftmax"));
+
+    /**
+     * Whether the 128-wide fragment attention reads keys and values from the paged cache directly
+     * instead of gathering them first: on HIP, unless {@code -Djitllm.prefill.pagedAttention=false};
+     * {@code =true} turns it on elsewhere.
+     */
+    private static final boolean PAGED_DEFAULT = pagedDefault();
+
+    private static boolean pagedDefault() {
+        String v = System.getProperty("jitllm.prefill.pagedAttention");
+        if (v != null) {
+            return Boolean.parseBoolean(v);
+        }
+        try {
+            return BackendId.HIP.equals(TornadoDevices.target().backend());
+        } catch (RuntimeException | LinkageError e) {
+            return false;
+        }
+    }
+
+    /** Whether this layer's attention runs {@link FragmentAttentionKernels#flashHead128Paged}. */
+    private boolean paged() {
+        return fragments
+                && PAGED_DEFAULT
+                && headSize == 128
+                && !LOCAL_SOFTMAX
+                && (state.kvBlockCfg & 0xFFFF) % 16 == 0;
+    }
 
     private final State state;
     private final int qDim;
@@ -73,12 +123,24 @@ public final class TensorCoreBatchAttention {
     private final int headsPerPass;
     private final int wide;
     private final boolean flash;
+    private final boolean fragments;
+    private final int splits;
     private final HalfFloatArray queries;
     private final HalfFloatArray keys;
     private final HalfFloatArray valuesT;
     private final FloatArray scores;
     private final HalfFloatArray probs;
     private final FloatArray attn;
+    private final FloatArray partialO;
+    private final FloatArray partialML;
+
+    /** The FP32 query rows, {@link #queryStride} apart; null for the packed {@code qkvResultBatch}. */
+    private final FloatArray querySource;
+
+    private final int queryStride;
+
+    /** The FP16 output rows; null for {@code attnOutFP16}. */
+    private final HalfFloatArray output;
 
     /**
      * Whether a layer of this shape takes the tensor-core attention: an FP16 cache, a padded batch
@@ -105,6 +167,29 @@ public final class TensorCoreBatchAttention {
             int kvMul,
             int rows,
             int contextLength) {
+        this(state, qDim, kvDim, headSize, heads, kvMul, rows, contextLength, null, 0, null);
+    }
+
+    /**
+     * As {@link #TensorCoreBatchAttention(State, int, int, int, int, int, int, int)}, the queries
+     * read from {@code querySource} ({@code queryStride} floats apart) and the output written to
+     * {@code output} instead of the packed {@code qkvResultBatch} and {@code attnOutFP16}.
+     */
+    public TensorCoreBatchAttention(
+            State state,
+            int qDim,
+            int kvDim,
+            int headSize,
+            int heads,
+            int kvMul,
+            int rows,
+            int contextLength,
+            FloatArray querySource,
+            int queryStride,
+            HalfFloatArray output) {
+        this.querySource = querySource;
+        this.queryStride = queryStride;
+        this.output = output;
         this.state = state;
         this.qDim = qDim;
         this.kvDim = kvDim;
@@ -116,6 +201,8 @@ public final class TensorCoreBatchAttention {
         this.headsPerPass = headsPerPass(heads, rows, paddedPositions);
         this.wide = wide(headSize);
         this.flash = flash(headSize);
+        this.fragments = fragments(headSize);
+        this.splits = fragments ? splits(rows, heads) : 0;
         int scoreRows = rows * headsPerPass * paddedPositions;
         this.queries = TornadoWorkspaces.halfFloats(rows * qDim);
         this.keys = TornadoWorkspaces.halfFloats(kvDim * paddedPositions);
@@ -126,6 +213,10 @@ public final class TensorCoreBatchAttention {
         this.scores = flash ? null : TornadoWorkspaces.floats(scoreRows);
         this.probs = flash ? null : TornadoWorkspaces.halfFloats(scoreRows);
         this.attn = flash ? null : TornadoWorkspaces.floats(rows * heads * wide);
+        long partialRows = fragments ? partialRows(rows, heads) : 0;
+        this.partialO = fragments ? TornadoWorkspaces.floats((int) (partialRows * qDim)) : null;
+        this.partialML =
+                fragments ? TornadoWorkspaces.floats((int) (partialRows * heads * 2)) : null;
     }
 
     /**
@@ -134,6 +225,9 @@ public final class TensorCoreBatchAttention {
      * the leading rows. The passes keep {@code wider}'s heads, so the score arrays fit.
      */
     private TensorCoreBatchAttention(TensorCoreBatchAttention wider, int rows) {
+        this.querySource = wider.querySource;
+        this.queryStride = wider.queryStride;
+        this.output = wider.output;
         this.state = wider.state;
         this.qDim = wider.qDim;
         this.kvDim = wider.kvDim;
@@ -145,12 +239,16 @@ public final class TensorCoreBatchAttention {
         this.headsPerPass = wider.headsPerPass;
         this.wide = wider.wide;
         this.flash = wider.flash;
+        this.fragments = wider.fragments;
+        this.splits = fragments ? splits(rows, heads) : 0;
         this.queries = wider.queries;
         this.keys = wider.keys;
         this.valuesT = wider.valuesT;
         this.scores = wider.scores;
         this.probs = wider.probs;
         this.attn = wider.attn;
+        this.partialO = wider.partialO;
+        this.partialML = wider.partialML;
     }
 
     /**
@@ -174,12 +272,44 @@ public final class TensorCoreBatchAttention {
         return headSize == 64 || headSize == 96 || headSize == 128;
     }
 
+    /**
+     * Whether a head this wide runs the fragment attention: 128, 96 or 64 wide, on fragments, unless
+     * {@code -Djitllm.prefill.fragmentAttention=false}.
+     */
+    private static boolean fragments(int headSize) {
+        return (headSize == 128 || headSize == 96 || headSize == 64)
+                && PrefillFragments.enabled()
+                && !"false".equalsIgnoreCase(System.getProperty("jitllm.prefill.fragmentAttention"));
+    }
+
+    /** The parts the fragment attention splits each 64-row block's keys into, for {@code rows}. */
+    private static int splits(int rows, int heads) {
+        int groups = rows / FragmentAttentionKernels.ROWS * heads;
+        return Math.max(1, Math.min(MAX_SPLITS, (TARGET_GROUPS + groups - 1) / groups));
+    }
+
+    /**
+     * The partial rows ({@code splits x rows}) the fragment attention needs at its widest over
+     * {@code rows} and every narrower attention of whole tiles.
+     */
+    private static long partialRows(int rows, int heads) {
+        long most = 0;
+        for (int r = TILE; r <= rows; r += TILE) {
+            most = Math.max(most, (long) splits(r, heads) * r);
+        }
+        return most;
+    }
+
     /** The device bytes {@link #TensorCoreBatchAttention} allocates for this shape. */
     public static long bytes(
             int qDim, int kvDim, int headSize, int heads, int rows, int contextLength) {
         int positions = paddedPositions(contextLength);
         if (flash(headSize)) {
-            return ((long) rows * qDim + 2L * kvDim * positions) * Short.BYTES;
+            long total = ((long) rows * qDim + 2L * kvDim * positions) * Short.BYTES;
+            if (fragments(headSize)) {
+                total += partialRows(rows, heads) * (qDim + heads * 2L) * Float.BYTES;
+            }
+            return total;
         }
         long scoreRows = (long) rows * headsPerPass(heads, rows, positions) * positions;
         long halfs =
@@ -215,8 +345,19 @@ public final class TensorCoreBatchAttention {
         return 1;
     }
 
+    private FloatArray querySource() {
+        return querySource != null ? querySource : state.workspace.qkvResultBatch;
+    }
+
+    private HalfFloatArray output() {
+        return output != null ? output : state.workspace.attnOutFP16;
+    }
+
     /** The device buffers the tasks use, for the layer graphs' transfers. */
     public Object[] buffers() {
+        if (fragments) {
+            return new Object[] {queries, keys, valuesT, partialO, partialML};
+        }
         return flash
                 ? new Object[] {queries, keys, valuesT}
                 : new Object[] {queries, keys, valuesT, scores, probs, attn};
@@ -234,7 +375,11 @@ public final class TensorCoreBatchAttention {
 
     /** {@link #appendTasks(TaskGraph, KernelContext, int)} with task ids prefixed by {@code tp}. */
     public void appendTasks(TaskGraph layer, KernelContext context, int kvLayer, String tp) {
-        int qkvStride = qDim + 2 * kvDim;
+        int qkvStride = querySource != null ? queryStride : qDim + 2 * kvDim;
+        if (fragments) {
+            appendFragmentTasks(layer, context, kvLayer, tp, qkvStride);
+            return;
+        }
         if (flash) {
             appendFlashTasks(layer, context, kvLayer, tp, qkvStride);
             return;
@@ -259,7 +404,7 @@ public final class TensorCoreBatchAttention {
                 tp + "attn_q16",
                 TensorCoreAttentionKernels::queriesToHalf,
                 context,
-                state.workspace.qkvResultBatch,
+                querySource(),
                 queries,
                 qDim,
                 qkvStride,
@@ -331,7 +476,7 @@ public final class TensorCoreBatchAttention {
                     BatchMmaKernels::narrowHeadsToHalf,
                     context,
                     attn,
-                    state.workspace.attnOutFP16,
+                    output(),
                     heads,
                     headSize,
                     wide,
@@ -342,7 +487,7 @@ public final class TensorCoreBatchAttention {
                     BatchMmaKernels::toHalf,
                     context,
                     attn,
-                    state.workspace.attnOutFP16,
+                    output(),
                     rows * qDim);
         }
     }
@@ -369,7 +514,7 @@ public final class TensorCoreBatchAttention {
                 tp + "attn_q16",
                 TensorCoreAttentionKernels::queriesToHalf,
                 context,
-                state.workspace.qkvResultBatch,
+                querySource(),
                 queries,
                 qDim,
                 qkvStride,
@@ -386,13 +531,161 @@ public final class TensorCoreBatchAttention {
                 queries,
                 keys,
                 valuesT,
-                state.workspace.attnOutFP16,
+                output(),
                 heads,
                 kvMul,
                 qDim,
                 rows / TensorCoreAttentionKernels.FLASH_ROWS,
                 paddedPositions,
                 (float) (1.0 / Math.sqrt(headSize)));
+    }
+
+    private void appendFragmentTasks(
+            TaskGraph layer, KernelContext context, int kvLayer, String tp, int qkvStride) {
+        if (paged()) {
+            layer.task(
+                    tp + "attn_q16",
+                    TensorCoreAttentionKernels::queriesToHalf,
+                    context,
+                    querySource(),
+                    queries,
+                    qDim,
+                    qkvStride,
+                    rows * qDim);
+            layer.task(
+                    tp + "attn_vtail",
+                    FragmentAttentionKernels::zeroPagedValueTail,
+                    context,
+                    state.workspace.batchStartPosHolder,
+                    state.workspace.wrapValueCacheFP16,
+                    kvLayer,
+                    kvDim,
+                    state.workspace.wrapBlockTable,
+                    state.kvBlockCfg,
+                    state.kvBlockStride);
+            layer.task(
+                    tp + "attn_flash",
+                    FragmentAttentionKernels::flashHead128Paged,
+                    context,
+                    state.workspace.batchStartPosHolder,
+                    queries,
+                    state.workspace.wrapKeyCacheFP16,
+                    state.workspace.wrapValueCacheFP16,
+                    partialO,
+                    partialML,
+                    heads,
+                    kvMul,
+                    qDim,
+                    rows / FragmentAttentionKernels.ROWS,
+                    splits,
+                    (float) (1.0 / Math.sqrt(headSize)),
+                    kvLayer,
+                    kvDim,
+                    state.workspace.wrapBlockTable,
+                    state.kvBlockCfg,
+                    state.kvBlockStride);
+            appendCombine(layer, context, tp);
+            return;
+        }
+        layer.task(
+                tp + "attn_gather",
+                FragmentAttentionKernels::gatherPagedKeyValues,
+                context,
+                state.workspace.batchStartPosHolder,
+                state.workspace.wrapKeyCacheFP16,
+                state.workspace.wrapValueCacheFP16,
+                keys,
+                valuesT,
+                kvLayer,
+                kvDim,
+                headSize,
+                state.workspace.wrapBlockTable,
+                state.kvBlockCfg,
+                state.kvBlockStride,
+                paddedPositions);
+        layer.task(
+                tp + "attn_q16",
+                TensorCoreAttentionKernels::queriesToHalf,
+                context,
+                querySource(),
+                queries,
+                qDim,
+                qkvStride,
+                rows * qDim);
+        if (headSize == 64 || headSize == 96) {
+            layer.task(
+                    tp + "attn_flash",
+                    headSize == 64
+                            ? FragmentAttentionKernels::flashHead64
+                            : FragmentAttentionKernels::flashHead96,
+                    context,
+                    state.workspace.batchStartPosHolder,
+                    queries,
+                    keys,
+                    valuesT,
+                    partialO,
+                    partialML,
+                    heads,
+                    kvMul,
+                    qDim,
+                    rows / FragmentAttentionKernels.ROWS,
+                    paddedPositions,
+                    splits,
+                    (float) (1.0 / Math.sqrt(headSize)));
+        } else if (LOCAL_SOFTMAX) {
+            layer.task(
+                    tp + "attn_flash",
+                    FragmentAttentionKernels::flashHead128LocalSoftmax,
+                    context,
+                    state.workspace.batchStartPosHolder,
+                    queries,
+                    keys,
+                    valuesT,
+                    partialO,
+                    partialML,
+                    heads,
+                    kvMul,
+                    qDim,
+                    rows / FragmentAttentionKernels.ROWS,
+                    paddedPositions,
+                    splits,
+                    (float) (1.0 / Math.sqrt(headSize)));
+        } else {
+            layer.task(
+                    tp + "attn_flash",
+                    FragmentAttentionKernels::flashHead128,
+                    context,
+                    state.workspace.batchStartPosHolder,
+                    queries,
+                    keys,
+                    valuesT,
+                    partialO,
+                    partialML,
+                    heads,
+                    kvMul,
+                    qDim,
+                    rows / FragmentAttentionKernels.ROWS,
+                    paddedPositions,
+                    splits,
+                    (float) (1.0 / Math.sqrt(headSize)));
+        }
+        appendCombine(layer, context, tp);
+    }
+
+    private void appendCombine(TaskGraph layer, KernelContext context, String tp) {
+        layer.task(
+                tp + "attn_combine",
+                FragmentAttentionKernels::combine,
+                context,
+                state.workspace.batchStartPosHolder,
+                partialO,
+                partialML,
+                output(),
+                heads,
+                qDim,
+                rows,
+                splits,
+                headSize);
     }
 
     /** Registers the grids of {@link #appendTasks} for the layer graph named {@code graph}. */
@@ -403,8 +696,23 @@ public final class TensorCoreBatchAttention {
     /** {@link #addGrids(GridScheduler, String)} for task ids prefixed by {@code tp}. */
     public void addGrids(GridScheduler scheduler, String graph, String tp) {
         String p = graph + "." + tp;
-        scheduler.addWorkerGrid(p + "attn_gather", elementwise(paddedPositions * kvDim));
+        if (!paged()) {
+            scheduler.addWorkerGrid(p + "attn_gather", elementwise(paddedPositions * kvDim));
+        } else {
+            scheduler.addWorkerGrid(
+                    p + "attn_vtail", elementwise(FragmentAttentionKernels.TAIL_ROWS * kvDim));
+        }
         scheduler.addWorkerGrid(p + "attn_q16", elementwise(rows * qDim));
+        if (fragments) {
+            int threads = FragmentAttentionKernels.THREADS;
+            WorkerGrid1D grid =
+                    new WorkerGrid1D(
+                            rows / FragmentAttentionKernels.ROWS * heads * splits * threads);
+            grid.setLocalWork(threads, 1, 1);
+            scheduler.addWorkerGrid(p + "attn_flash", grid);
+            scheduler.addWorkerGrid(p + "attn_combine", elementwise(rows * qDim));
+            return;
+        }
         if (flash) {
             int threads = TensorCoreAttentionKernels.FLASH_THREADS;
             WorkerGrid1D grid =

@@ -18,8 +18,10 @@
 package org.beehive.jitllm.backend.tornado.ops;
 
 import java.util.List;
+import org.beehive.jitllm.backend.tornado.kernels.FragmentGemmKernels;
 import org.beehive.jitllm.backend.tornado.kernels.TransformerBatchPrefillKernels;
 import org.beehive.jitllm.backend.tornado.layers.FP16Projections;
+import org.beehive.jitllm.backend.tornado.layers.PrefillFragments;
 import org.beehive.jitllm.backend.tornado.layers.SplitKGemm;
 import org.beehive.jitllm.backend.tornado.memory.BatchPrefillWorkspace;
 import org.beehive.jitllm.backend.tornado.plan.WeightBindings;
@@ -37,7 +39,8 @@ import uk.ac.manchester.tornado.api.types.arrays.HalfFloatArray;
 /**
  * The batched prefill on a tensor-core GPU over F16 weights, which need no decode. The JIT GEMMs
  * read them where they are: q, k and v in one launch ({@code gemmMMAQKV}), gate and up likewise
- * ({@code gemmMMAGateUp}), every other projection through {@link SplitKGemm}. cuBLAS multiplies one
+ * ({@code gemmMMAGateUp}), every other projection through {@link SplitKGemm}. On HIP's matrix
+ * fragments q|k|v and gate|up run one fragment GEMM per weight into the packed rows instead. cuBLAS multiplies one
  * matrix per call, so under it q|k|v and gate|up are first copied into one contiguous buffer each
  * ({@link FP16Projections}), and the rest go to cuBLAS as they are. The subclass picks the GEMM.
  *
@@ -194,6 +197,29 @@ public abstract class Fp16MatMul implements Implementation {
             } else if (nativeLibContiguousProjections != null) {
                 nativeLibContiguousProjections.project(
                         graph, task, a, c, step.tokens(), first.columns(), w);
+            } else if (fragments(matMuls)) {
+                // One fragment GEMM per weight, each into its columns of the packed rows.
+                int width = step.outputWidth();
+                int offset = 0;
+                for (int i = 0; i < matMuls.size(); i++) {
+                    int n = matMuls.get(i).rows();
+                    String part = i == 0 ? task : task + "Part" + i;
+                    graph.task(
+                            part,
+                            FragmentGemmKernels::gemm,
+                            context,
+                            a,
+                            w[i].asHalfFloatArray(),
+                            c,
+                            first.batchSize(),
+                            n,
+                            first.columns(),
+                            1,
+                            width,
+                            offset);
+                    grid(graph, part, mmaGrid(first.batchSize(), n));
+                    offset += n;
+                }
             } else if (matMuls.size() == 3) {
                 graph.task(
                         task,
@@ -222,6 +248,23 @@ public abstract class Fp16MatMul implements Implementation {
                         first.columns());
             }
             return first;
+        }
+
+        /**
+         * Whether q|k|v or gate|up run as one fragment GEMM per weight: on HIP's matrix fragments
+         * ({@link PrefillFragments}), when every output is whole 128-column tiles and the depth
+         * whole 32-wide steps.
+         */
+        private static boolean fragments(List<MatMul> matMuls) {
+            if (!PrefillFragments.enabled() || matMuls.get(0).columns() % 32 != 0) {
+                return false;
+            }
+            for (MatMul m : matMuls) {
+                if (m.rows() % 128 != 0) {
+                    return false;
+                }
+            }
+            return true;
         }
 
         @Override

@@ -189,10 +189,12 @@ public class TornadoVMMasterPlanPrefillDecode implements TornadoVMMasterPlan {
         this.prefillDecodeForwardPlan =
                 ForwardPlanFactory.createPrefillDecode(weightType, state, model);
         this.taskGraphLayout = prefillDecodeForwardPlan.getTaskGraphLayout();
-        return new TornadoExecutionPlan(
-                prefillDecodeForwardPlan
-                        .getImmutableTaskGraphs()
-                        .toArray(new ImmutableTaskGraph[0]));
+        return ForwardPlanFactory.withFamilyCompilerFlags(
+                new TornadoExecutionPlan(
+                        prefillDecodeForwardPlan
+                                .getImmutableTaskGraphs()
+                                .toArray(new ImmutableTaskGraph[0])),
+                model);
     }
 
     // ── Initialisation ────────────────────────────────────────────────────────

@@ -52,6 +52,9 @@ public final class BackendId {
     /** TornadoVM's Metal backend. */
     public static final BackendId METAL = of("metal");
 
+    /** AMD GPUs through HIP. */
+    public static final BackendId HIP = of("hip");
+
     private final String id;
 
     private BackendId(String id) {

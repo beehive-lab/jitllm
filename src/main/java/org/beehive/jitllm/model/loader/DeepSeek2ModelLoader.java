@@ -147,7 +147,7 @@ public class DeepSeek2ModelLoader extends AbstractModelLoader<DeepSeek2, DeepSee
     @Override
     protected Pair<float[], float[]> precomputeRopeFrequencies(DeepSeek2Configuration config) {
         return RopeFrequencies.precomputeFreqsCis(
-                config.contextLength(), config.ropeDim(), config.ropeTheta(), false, 0, 0, 0, 0);
+                config.contextLength(), config.ropeDim(), config.ropeTheta());
     }
 
     @Override
@@ -156,7 +156,8 @@ public class DeepSeek2ModelLoader extends AbstractModelLoader<DeepSeek2, DeepSee
         if (config.qLoraRank() == 0) {
             throw new ModelLoadException(
                     DiagnosticCode.MODEL_MALFORMED.prefix()
-                            + "deepseek2 without a compressed query (the Lite form) is not supported");
+                            + "deepseek2 without a compressed query (the Lite form) is not"
+                            + " supported");
         }
         return new DeepSeek2(
                 config,

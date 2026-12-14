@@ -217,7 +217,7 @@ public class Qwen35CpuOperationEquivalenceTest {
         f.outputNorm = normWeights(DIM);
         f.output = noise(VOCAB * DIM, 0.2f);
 
-        var freqs = RopeFrequencies.precomputeFreqsCis(CONTEXT, ROPE_DIM, THETA, false, 0, 0, 0, 0);
+        var freqs = RopeFrequencies.precomputeFreqsCis(CONTEXT, ROPE_DIM, THETA);
         f.freqReal = freqs.first();
         f.freqImag = freqs.second();
         return f;
