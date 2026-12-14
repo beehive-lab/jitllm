@@ -111,6 +111,19 @@ public enum MetricKey {
     PREFIX_BLOCKS_REUSED(Unit.COUNT, Aggregation.SUM),
 
     /**
+     * Tokens offered to the automatic prefix cache: the known length of every request admitted or
+     * readmitted while caching is on. The denominator of the hit rate, as vLLM's {@code
+     * prefix_cache_queries}.
+     */
+    PREFIX_CACHE_QUERIES(Unit.COUNT, Aggregation.SUM),
+
+    /**
+     * Tokens whose KV came from the automatic prefix cache instead of being computed — vLLM's
+     * {@code prefix_cache_hits}. Over {@link #PREFIX_CACHE_QUERIES} it is the hit rate.
+     */
+    PREFIX_CACHE_HITS(Unit.COUNT, Aggregation.SUM),
+
+    /**
      * Running requests preempted because the KV pool could not grow them; each preemption counts.
      *
      * <p>Every one costs a recompute of the victim's prompt and generated tokens, so against {@link

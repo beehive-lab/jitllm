@@ -70,54 +70,106 @@ public class PrefixReuseTest {
         }
     }
 
+    /** Runs one request to completion and answers the positions it decoded. */
+    private static List<Integer> runOne(
+            LLMEngine engine, RecordingExecutor executor, int[] prompt, int maxNew) {
+        executor.decodedPositions.clear();
+        RequestHandle handle = engine.addRequest(prompt, maxNew, null);
+        while (!handle.isTerminal()) {
+            engine.step();
+        }
+        assertEquals(maxNew, handle.tokenCount());
+        return new ArrayList<>(executor.decodedPositions);
+    }
+
+    /**
+     * A second request with the same nine-token prompt skips both of its full blocks: eight
+     * positions are never fed again, and only the last prompt token and the decode are.
+     */
     @Test
     public void aSharedPrefixIsNeverDecodedTwice() {
         BlockPool pool = new BlockPool(4 * 4, 4, 4, BLOCK_TOKENS, 1024);
         try (KvCacheManager manager = new KvCacheManager(pool)) {
-            manager.enablePrefixCache(4);
+            manager.enablePrefixCaching();
             RecordingExecutor executor = new RecordingExecutor(1);
+            int[] prompt = {11, 12, 13, 14, 15, 16, 17, 18, 19};
 
-            // Eight prompt tokens: two whole blocks, so the whole prompt is shareable.
+            try (LLMEngine engine =
+                    new LLMEngine(TestModels.sharedKvCapable(), manager, executor, 1, 8)) {
+                List<Integer> first = runOne(engine, executor, prompt, 2);
+                List<Integer> second = runOne(engine, executor, prompt, 2);
+
+                assertEquals("the first fed every position", 0, (int) first.get(0));
+                assertEquals(
+                        "the second skipped exactly the two cached blocks",
+                        first.size() - 2 * BLOCK_TOKENS,
+                        second.size());
+                assertEquals(
+                        "and started at the first uncached position",
+                        2 * BLOCK_TOKENS,
+                        (int) second.get(0));
+                assertEquals(1, manager.prefixCache().hits());
+                assertEquals(2, manager.prefixCache().blocksReused());
+            }
+        }
+    }
+
+    /**
+     * A prompt that is exactly two blocks reuses only the first: its last token is always fed again
+     * — the cache holds its KV, not the logits the first generated token comes from — and feeding
+     * it must not write into a shared block, so the block holding it is recomputed.
+     */
+    @Test
+    public void theBlockHoldingTheLastPromptTokenIsRecomputed() {
+        BlockPool pool = new BlockPool(4 * 4, 4, 4, BLOCK_TOKENS, 1024);
+        try (KvCacheManager manager = new KvCacheManager(pool)) {
+            manager.enablePrefixCaching();
+            RecordingExecutor executor = new RecordingExecutor(1);
             int[] prompt = {11, 12, 13, 14, 15, 16, 17, 18};
 
             try (LLMEngine engine =
                     new LLMEngine(TestModels.sharedKvCapable(), manager, executor, 1, 8)) {
-                RequestHandle first = engine.addRequest(prompt, 2, null);
+                List<Integer> first = runOne(engine, executor, prompt, 2);
+                List<Integer> second = runOne(engine, executor, prompt, 2);
+
+                assertTrue("the second request ran fewer steps", second.size() < first.size());
+                assertEquals(first.size() - BLOCK_TOKENS, second.size());
+                assertEquals(BLOCK_TOKENS, (int) second.get(0));
+                assertEquals(1, manager.prefixCache().blocksReused());
+            }
+        }
+    }
+
+    /**
+     * Generated tokens fill blocks too, and those are cached: a follow-up whose prompt is the first
+     * request's prompt plus its answer — the next turn of a chat — reuses blocks the decode wrote.
+     */
+    @Test
+    public void blocksFilledByDecodeAreReusedByTheNextTurn() {
+        BlockPool pool = new BlockPool(4 * 4, 4, 4, BLOCK_TOKENS, 1024);
+        try (KvCacheManager manager = new KvCacheManager(pool)) {
+            manager.enablePrefixCaching();
+            RecordingExecutor executor = new RecordingExecutor(1);
+            int[] prompt = {11, 12, 13, 14, 15, 16};
+
+            try (LLMEngine engine =
+                    new LLMEngine(TestModels.sharedKvCapable(), manager, executor, 1, 8)) {
+                executor.decodedPositions.clear();
+                RequestHandle first = engine.addRequest(prompt, 6, null);
                 while (!first.isTerminal()) {
                     engine.step();
                 }
-                int decodedByFirst = executor.decodedPositions.size();
-                executor.decodedPositions.clear();
-
-                RequestHandle second = engine.addRequest(prompt, 2, null);
-                while (!second.isTerminal()) {
-                    engine.step();
+                // Prompt (6) + answer (6) = 12 tokens; positions 0..10 were fed, so blocks 0 and 1
+                // are full — block 1 holds two prompt and two generated tokens.
+                int[] nextTurn = new int[prompt.length + first.tokenCount() + 1];
+                System.arraycopy(prompt, 0, nextTurn, 0, prompt.length);
+                for (int i = 0; i < first.tokenCount(); i++) {
+                    nextTurn[prompt.length + i] = first.tokens().get(i);
                 }
-                int decodedBySecond = executor.decodedPositions.size();
+                nextTurn[nextTurn.length - 1] = 99;
 
-                assertTrue(
-                        "the second request ran fewer steps than the first",
-                        decodedBySecond < decodedByFirst);
-                // The prefix covers the whole prompt, but the last prompt token is always re-fed:
-                // the cache holds its KV, not the logits the first generated token comes from.
-                assertEquals(
-                        "it skipped every cached position but the last",
-                        decodedByFirst - (prompt.length - 1),
-                        decodedBySecond);
-                assertEquals(
-                        "and it started at the last prompt position, not at zero",
-                        prompt.length - 1,
-                        (int) executor.decodedPositions.get(0));
-                assertEquals(
-                        "both produced the tokens they were asked for",
-                        first.tokenCount(),
-                        second.tokenCount());
-
-                assertEquals(1, manager.prefixCache().hits());
-                assertEquals(
-                        "two blocks of prefill not repeated",
-                        2,
-                        manager.prefixCache().blocksReused());
+                List<Integer> second = runOne(engine, executor, nextTurn, 1);
+                assertEquals("it started past both blocks", 2 * BLOCK_TOKENS, (int) second.get(0));
             }
         }
     }

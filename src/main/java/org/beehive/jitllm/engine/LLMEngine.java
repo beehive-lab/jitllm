@@ -280,9 +280,13 @@ public final class LLMEngine implements AutoCloseable {
                 }
                 List<ScheduledRequest> admittedNow =
                         growth.preempted().isEmpty() ? scheduler.admit() : List.of();
+                boolean prefixCaching = manager.prefixCachingEnabled();
                 for (ScheduledRequest admitted : admittedNow) {
-                    if (metrics.isEnabled()) {
+                    if (metrics.isEnabled() && prefixCaching) {
+                        // Every (re)admission is one lookup, in tokens as vLLM counts them.
                         int prefilled = admitted.lease().prefilledTokens();
+                        metrics.record(MetricKey.PREFIX_CACHE_QUERIES, admitted.knownLength());
+                        metrics.record(MetricKey.PREFIX_CACHE_HITS, prefilled);
                         if (prefilled > 0) {
                             metrics.record(
                                     MetricKey.PREFIX_BLOCKS_REUSED,
@@ -320,6 +324,7 @@ public final class LLMEngine implements AutoCloseable {
                         metrics.record(MetricKey.KV_BLOCKS_TOTAL, capacity.totalBlocks());
                     }
                     int[] tokens = executor.decodeStep(compose(slots));
+                    int blockTokens = manager.capacity().blockSizeTokens();
                     for (int slot = 0; slot < slots.length; slot++) {
                         ScheduledRequest request = slots[slot];
                         if (request == null) {
@@ -331,15 +336,14 @@ public final class LLMEngine implements AutoCloseable {
                         request.consume();
                         advanced++;
 
-                        if (request.consumed() == request.promptTokens().length) {
-                            // The prompt is fully ingested, so its KV exists and can be shared.
-                            // Whole
-                            // blocks only — a partial block is not something the table can point
-                            // at.
-                            int blockTokens = manager.capacity().blockSizeTokens();
-                            int covered = request.promptTokens().length / blockTokens * blockTokens;
-                            manager.rememberPrefix(
-                                    request.lease(), request.promptTokens(), covered);
+                        if (prefixCaching && request.consumed() % blockTokens == 0) {
+                            // A block just filled: every position in it is written and none will
+                            // be again, so it can be registered and shared. Prompt and generated
+                            // blocks alike — a preempted request finds its own on readmission.
+                            manager.cacheFullBlocks(
+                                    request.lease(),
+                                    sequenceTokens(request, handle),
+                                    request.consumed());
                         }
 
                         if (!generating) {
@@ -387,6 +391,21 @@ public final class LLMEngine implements AutoCloseable {
             handle.signalTerminal();
         }
         return advanced;
+    }
+
+    /**
+     * The tokens a request has been fed, in position order: the prompt, then what it generated. A
+     * replayed token after a preemption is one it generated, so the replay needs no case of its
+     * own.
+     */
+    private static int[] sequenceTokens(ScheduledRequest request, RequestHandle handle) {
+        int[] prompt = request.promptTokens();
+        List<Integer> generated = handle.tokens();
+        int[] out = java.util.Arrays.copyOf(prompt, prompt.length + generated.size());
+        for (int i = 0; i < generated.size(); i++) {
+            out[prompt.length + i] = generated.get(i);
+        }
+        return out;
     }
 
     /** What a request has delivered so far — the tokens it replays if it is preempted. */

@@ -164,4 +164,111 @@ public class BatchedEngineAccelTest {
             }
         }
     }
+
+    /**
+     * Automatic prefix caching on the device: the same prompt run twice, the second time from the
+     * first's cached blocks, produces the same greedy tokens — and the second really did skip them.
+     * Both runs feed every token through the same decode kernels, so the cached KV is the KV the
+     * miss would have recomputed.
+     */
+    @Test
+    public void aCacheHitDecodesExactlyWhatTheMissDid() throws Exception {
+        Path modelPath = GoldenFixture.locate(Fixture.LLAMA_3_2_1B_F16);
+        assumeTrue("environment absent", modelPath != null);
+        assumeTrue(
+                "device lacks DeviceCapability.TENSOR_CORE_MMA",
+                TensorCoreSupport.isTensorCoreCapableBackend());
+
+        String previousBatch = System.getProperty("jitllm.prefillBatchSize");
+        System.setProperty("jitllm.prefillBatchSize", String.valueOf(BATCH));
+        try {
+            Model model = ModelLoader.loadModel(modelPath, CONTEXT_LENGTH, true, true);
+            int blocksPerSlot = (CONTEXT_LENGTH + BLOCK_TOKENS - 1) / BLOCK_TOKENS;
+            KvCacheManager manager =
+                    KvCacheManager.sizedFor(BATCH, CONTEXT_LENGTH, BLOCK_TOKENS, 4096);
+            KvStorage store =
+                    KvStorageFactories.single()
+                            .create(
+                                    new KvStorageRequest(
+                                            BATCH * blocksPerSlot,
+                                            blocksPerSlot,
+                                            BATCH,
+                                            BLOCK_TOKENS,
+                                            model.configuration().numberOfLayers(),
+                                            model.kvCacheDim(),
+                                            false));
+            manager.attach(store);
+            manager.enablePrefixCaching();
+            KvLease planLease = manager.acquire(BLOCK_TOKENS);
+            State state = model.createNewState(planLease);
+
+            try (TornadoBatchExecutor executor =
+                    new TornadoBatchExecutor(model, state, store, BATCH, blocksPerSlot)) {
+                planLease.close();
+                try (LLMEngine engine = new LLMEngine(model, manager, executor, BATCH, 8)) {
+                    List<Integer> encoded = new ArrayList<>();
+                    encoded.add(model.chatFormat().getBeginOfText());
+                    encoded.addAll(
+                            model.chatFormat()
+                                    .encodeMessage(
+                                            new ChatFormat.Message(
+                                                    ChatFormat.Role.SYSTEM,
+                                                    "You are a concise assistant for a hardware"
+                                                            + " store. Answer in one short"
+                                                            + " sentence, name the aisle when you"
+                                                            + " know it, and never invent prices"
+                                                            + " or stock levels.")));
+                    encoded.addAll(
+                            model.chatFormat()
+                                    .encodeMessage(
+                                            new ChatFormat.Message(
+                                                    ChatFormat.Role.USER,
+                                                    "Where are the screwdrivers?")));
+                    encoded.addAll(
+                            model.chatFormat()
+                                    .encodeHeader(
+                                            new ChatFormat.Message(ChatFormat.Role.ASSISTANT, "")));
+                    int[] prompt = encoded.stream().mapToInt(Integer::intValue).toArray();
+                    assertTrue(
+                            "the prompt spans at least two blocks (" + prompt.length + ")",
+                            prompt.length > 2 * BLOCK_TOKENS);
+
+                    RequestHandle miss = drive(engine, prompt);
+                    RequestHandle hit = drive(engine, prompt);
+
+                    long expectedHit = (long) (prompt.length - 1) / BLOCK_TOKENS * BLOCK_TOKENS;
+                    assertEquals(
+                            "the second run reused every full block but the last token's",
+                            expectedHit,
+                            manager.prefixCache().hitTokens());
+                    assertEquals("and decoded the same tokens", miss.tokens(), hit.tokens());
+                    System.out.println(
+                            "[PREFIX CACHE] prompt="
+                                    + prompt.length
+                                    + " hitTokens="
+                                    + manager.prefixCache().hitTokens()
+                                    + " tokens="
+                                    + hit.tokens());
+                }
+            }
+            assertEquals(0, manager.liveLeases());
+            manager.close();
+        } finally {
+            if (previousBatch == null) {
+                System.clearProperty("jitllm.prefillBatchSize");
+            } else {
+                System.setProperty("jitllm.prefillBatchSize", previousBatch);
+            }
+        }
+    }
+
+    private static RequestHandle drive(LLMEngine engine, int[] prompt) {
+        RequestHandle handle = engine.addRequest(prompt, 16, null);
+        int steps = 0;
+        while (!handle.isTerminal() && steps++ < 512) {
+            engine.step();
+        }
+        assertEquals(String.valueOf(handle.failure()), RequestState.COMPLETED, handle.state());
+        return handle;
+    }
 }

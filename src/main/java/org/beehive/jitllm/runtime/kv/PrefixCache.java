@@ -17,124 +17,158 @@
  */
 package org.beehive.jitllm.runtime.kv;
 
-import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.HashMap;
-import java.util.LinkedHashMap;
-import java.util.List;
-import java.util.Map;
 
 /**
- * Blocks of KV that several sequences can read, because they begin with the same tokens.
+ * Automatic prefix caching: full KV blocks found again by the hash of the tokens leading up to
+ * them, as in vLLM v1.
  *
- * <p>A system prompt, a few-shot preamble, a tool schema — served traffic repeats its openings, and
- * every repetition is prefill the device has already done. This remembers the blocks holding it so
- * the next sequence starting with the same tokens can point at them instead.
+ * <p>A system prompt, a few-shot preamble, a tool schema, the history a chat client re-sends every
+ * turn — served traffic repeats its openings, and every repetition is prefill the device has
+ * already done. Every full block a sequence writes is registered under a {@link BlockHash} chain
+ * hash, and a new sequence reuses the longest run of leading blocks whose hashes it finds.
  *
- * <h2>What identity means here</h2>
+ * <h2>What is shared, and when</h2>
  *
- * <p>A cached entry is keyed by the <b>exact token sequence of a whole number of blocks</b>. Not by
- * a hash of the text, not by a prefix of arbitrary length: a block is the unit the block table can
- * point at, so a partial block is not shareable, and the tokens must match exactly because the KV
- * is a function of them.
+ * <ul>
+ *   <li><b>Only full blocks.</b> A block is registered once every position in it has been written,
+ *       and nothing writes a position twice, so a cached block is immutable. A partial last block
+ *       stays private to its sequence; sharing it would let one sequence's decode write into KV
+ *       another is reading. No copy-on-write is needed because there is nothing to copy.
+ *   <li><b>Never the last known token.</b> A lookup covers at most {@code length - 1} tokens. The
+ *       cache holds KV, not the logits the next token is sampled from, so the last known token is
+ *       always fed again — and if it sat in a cached block, feeding it would write into a shared
+ *       block. vLLM makes the same cut ({@code max_cache_hit_length = num_tokens - 1}).
+ *   <li><b>Cached blocks outlive their sequences.</b> When the last lease referencing a cached
+ *       block closes, the block stays registered and goes to the pool's eviction queue. It counts
+ *       as free and is reclaimed — least recently freed first — only when the pool needs a block.
+ *       So the cache costs no capacity, has no entry limit of its own, and a preempted request
+ *       finds its own blocks again on readmission unless something needed them first.
+ * </ul>
  *
- * <p>A cached block is referenced by the cache itself, so it survives the lease that created it —
- * that is the whole point. It is released when the entry is evicted <b>and</b> no live lease still
- * names it, which the pool's reference counts decide. A block a lease holds is pinned and cannot be
- * evicted: re-pointing it would break replay of any captured graph reading it, and would do so as
- * wrong output rather than an error [C1].
+ * <p>The index itself lives on {@link BlockPool}, next to the reference counts it has to agree
+ * with. This class walks the hash chain and counts what it saved.
  *
  * <p>Not thread-safe on its own; {@link KvCacheManager} is the synchronizing owner.
  */
 public final class PrefixCache {
 
-    /** One remembered prefix: the tokens it covers, and the blocks holding their KV. */
-    private record Entry(int[] tokens, int[] blocks) {}
+    /**
+     * The longest cached run of leading blocks for a token sequence.
+     *
+     * @param blocks the cached blocks, in logical order; empty on a miss
+     * @param lastHash the hash of the last matched block, or {@link BlockHash#ROOT} on a miss
+     */
+    public record Match(int[] blocks, BlockHash lastHash) {
+        static final Match NONE = new Match(new int[0], BlockHash.ROOT);
+
+        public int tokens(int blockSizeTokens) {
+            return blocks.length * blockSizeTokens;
+        }
+    }
 
     private final BlockPool pool;
-    private final int maxEntries;
 
-    /** Access-ordered, so eviction takes the least recently useful entry. */
-    private final Map<Long, Entry> entries;
-
+    private long queries;
     private long hits;
-    private long misses;
+    private long queriedTokens;
+    private long hitTokens;
     private long blocksReused;
-    private long evictions;
 
-    public PrefixCache(BlockPool pool, int maxEntries) {
-        if (maxEntries <= 0) {
-            throw new IllegalArgumentException(
-                    "a prefix cache holds at least one entry, got " + maxEntries);
-        }
+    public PrefixCache(BlockPool pool) {
         this.pool = pool;
-        this.maxEntries = maxEntries;
-        this.entries = new LinkedHashMap<>(16, 0.75f, true);
     }
 
     /**
-     * The longest cached prefix of these tokens, or {@code null}.
-     *
-     * <p>Only whole blocks are considered, longest first: a longer match is always at least as good
-     * as a shorter one, because prefill saved is monotonic in the tokens matched.
+     * The longest run of leading full blocks of {@code tokens} that is cached, covering at most
+     * {@code tokens.length - 1} tokens and at most {@code maxBlocks} blocks. Takes no reference and
+     * counts nothing; a caller that uses the match shares the blocks and then calls {@link
+     * #recordQuery}.
      */
-    public int[] lookup(int[] tokens) {
+    public Match lookup(int[] tokens, int maxBlocks) {
+        return lookup(new PrefixHashes(tokens), maxBlocks);
+    }
+
+    /**
+     * {@link #lookup(int[], int)} over a sequence whose block hashes are kept between lookups, so
+     * looking up the same sequence again hashes nothing it has hashed before.
+     */
+    public Match lookup(PrefixHashes known, int maxBlocks) {
         int blockSize = pool.blockSizeTokens();
-        for (int blocks = Math.min(tokens.length / blockSize, pool.blocksPerSlot());
-                blocks > 0;
-                blocks--) {
-            int covered = blocks * blockSize;
-            Entry entry = entries.get(key(tokens, covered));
-            if (entry != null && Arrays.equals(entry.tokens, Arrays.copyOf(tokens, covered))) {
-                hits++;
-                blocksReused += entry.blocks.length;
-                return entry.blocks.clone();
+        int[] tokens = known.tokens();
+        int limit = lookupLimit(tokens.length, maxBlocks);
+        int[] found = new int[limit];
+        BlockHash hash = BlockHash.ROOT;
+        int matched = 0;
+        while (matched < limit) {
+            int from = matched * blockSize;
+            BlockHash next = known.hash(matched, blockSize);
+            int block = pool.cached(next, tokens, from);
+            if (block == BlockPool.UNMAPPED) {
+                break; // a chain is only reachable from its head: the first miss ends the match
             }
+            found[matched++] = block;
+            hash = next;
         }
-        misses++;
-        return null;
+        return matched == 0 ? Match.NONE : new Match(Arrays.copyOf(found, matched), hash);
+    }
+
+    /** The most blocks a lookup of {@code length} tokens may match: never the last token. */
+    int lookupLimit(int length, int maxBlocks) {
+        return Math.min(Math.max(0, length - 1) / pool.blockSizeTokens(), maxBlocks);
     }
 
     /**
-     * Remembers the blocks holding the KV for a whole number of blocks' worth of tokens.
+     * Registers the full blocks of a sequence that are not registered yet, continuing the hash
+     * chain from where {@code lease} left it.
      *
-     * <p>Takes a reference, so the entry outlives the lease that filled it. A prefix nobody is
-     * using still costs its blocks — which is why the cache is bounded and evicts.
+     * @param tokens the sequence's tokens; at least {@code filledTokens} of them
+     * @param filledTokens positions whose KV has been written
      */
-    public void remember(int[] tokens, int coveredTokens, int[] blocks) {
+    void registerFullBlocks(KvLease lease, int[] tokens, int filledTokens) {
         int blockSize = pool.blockSizeTokens();
-        if (coveredTokens < blockSize || coveredTokens % blockSize != 0) {
-            return; // partial blocks are not addressable, so not shareable
+        int full = Math.min(filledTokens / blockSize, lease.blockCount());
+        int[] blocks = lease.blocks();
+        BlockHash hash = lease.chainHash();
+        int next = lease.hashedBlocks();
+        while (next < full) {
+            int from = next * blockSize;
+            hash = BlockHash.chain(hash, tokens, from, from + blockSize);
+            pool.register(blocks[next], hash, tokens, from);
+            next++;
         }
-        int blockCount = coveredTokens / blockSize;
-        if (blockCount > blocks.length) {
-            return;
-        }
-        long key = key(tokens, coveredTokens);
-        if (entries.containsKey(key)) {
-            return;
-        }
-        int[] shared = Arrays.copyOf(blocks, blockCount);
-        for (int block : shared) {
-            pool.retain(block); // the cache is itself a holder
-        }
-        entries.put(key, new Entry(Arrays.copyOf(tokens, coveredTokens), shared));
-        evictIfNeeded();
+        lease.chain(next, hash);
     }
 
-    /** Hands the cached blocks to a slot, taking a reference for the new lease. */
-    public void attach(int slot, int[] blocks) {
-        for (int logical = 0; logical < blocks.length; logical++) {
-            pool.share(slot, logical, blocks[logical]);
+    /** Counts one lookup that was acted on, in tokens as vLLM reports them. */
+    void recordQuery(int queried, int hit) {
+        queries++;
+        queriedTokens += queried;
+        if (hit > 0) {
+            hits++;
+            hitTokens += hit;
+            blocksReused += hit / pool.blockSizeTokens();
         }
     }
 
+    /** Lookups that found at least one block. */
     public long hits() {
         return hits;
     }
 
+    /** Lookups that found nothing. */
     public long misses() {
-        return misses;
+        return queries - hits;
+    }
+
+    /** Tokens offered to the cache: the known length of every request admitted. */
+    public long queriedTokens() {
+        return queriedTokens;
+    }
+
+    /** Tokens whose KV came from the cache instead of being computed. */
+    public long hitTokens() {
+        return hitTokens;
     }
 
     /** Blocks handed out from the cache rather than filled — the saving, in the pool's own unit. */
@@ -142,119 +176,16 @@ public final class PrefixCache {
         return blocksReused;
     }
 
+    /** Blocks registered in the cache, referenced or not. */
     public int size() {
-        return entries.size();
+        return pool.cachedBlocks();
     }
 
-    /** Drops every entry, releasing the cache's own references. Live leases keep theirs. */
+    /**
+     * Forgets every cached block nobody references. Blocks a live lease holds keep their hash until
+     * it lets go, since that lease is still reading them.
+     */
     public void clear() {
-        for (Entry entry : List.copyOf(entries.values())) {
-            releaseEntry(entry);
-        }
-        entries.clear();
-    }
-
-    /**
-     * Evicts least recently used entries until the pool has {@code freeBlocks} free blocks, taking
-     * only entries that hold a block no live lease references — evicting any other entry frees
-     * nothing. This is how a growing sequence gets blocks that only the cache is keeping.
-     *
-     * <p>All or nothing: if evicting every such entry would still leave the pool short, nothing is
-     * evicted and the answer is {@code false}, so the caller's fallback (preempt or fail) does not
-     * also cost the cache. A block a live lease references is never released here — the lease keeps
-     * its own reference — so captured-graph replay is unaffected.
-     *
-     * @return {@code true} if the pool now has at least {@code freeBlocks} free blocks
-     */
-    public boolean evictUntilFree(int freeBlocks) {
-        int free = pool.capacity().freeBlocks();
-        if (free >= freeBlocks) {
-            return true;
-        }
-        Map<Integer, Integer> cacheRefs = cacheReferences();
-        int reclaimable = 0;
-        for (Map.Entry<Integer, Integer> block : cacheRefs.entrySet()) {
-            reclaimable += onlyCached(block.getKey(), cacheRefs) ? 1 : 0;
-        }
-        if (free + reclaimable < freeBlocks) {
-            return false;
-        }
-        var it = entries.entrySet().iterator();
-        while (pool.capacity().freeBlocks() < freeBlocks && it.hasNext()) {
-            Entry entry = it.next().getValue();
-            boolean frees = false;
-            for (int block : entry.blocks) {
-                frees |= onlyCached(block, cacheRefs);
-            }
-            if (!frees) {
-                continue; // every block is pinned by a live lease: keep the entry
-            }
-            releaseEntry(entry);
-            for (int block : entry.blocks) {
-                cacheRefs.merge(block, -1, Integer::sum);
-            }
-            it.remove();
-            evictions++;
-        }
-        return pool.capacity().freeBlocks() >= freeBlocks;
-    }
-
-    /** Entries evicted because the pool needed their blocks, not because of the entry bound. */
-    public long pressureEvictions() {
-        return evictions;
-    }
-
-    /** How many references the cache itself holds on each block it names. */
-    private Map<Integer, Integer> cacheReferences() {
-        Map<Integer, Integer> refs = new HashMap<>();
-        for (Entry entry : entries.values()) {
-            for (int block : entry.blocks) {
-                refs.merge(block, 1, Integer::sum);
-            }
-        }
-        return refs;
-    }
-
-    /** True when every reference on {@code block} is the cache's, so evicting frees it. */
-    private boolean onlyCached(int block, Map<Integer, Integer> cacheRefs) {
-        int held = cacheRefs.getOrDefault(block, 0);
-        return held > 0 && pool.references(block) == held;
-    }
-
-    private void evictIfNeeded() {
-        while (entries.size() > maxEntries) {
-            var oldest = entries.entrySet().iterator().next();
-            releaseEntry(oldest.getValue());
-            entries.remove(oldest.getKey());
-        }
-    }
-
-    /**
-     * Gives up the cache's references. A block a live lease still names stays leased — the pool's
-     * counts decide, which is what stops eviction pulling storage from under a running sequence.
-     */
-    private void releaseEntry(Entry entry) {
-        for (int block : entry.blocks) {
-            pool.releaseOne(block);
-        }
-    }
-
-    /** A content key over the covered tokens. Collisions are caught by the exact comparison. */
-    private static long key(int[] tokens, int covered) {
-        long h = 1125899906842597L;
-        h = h * 31 + covered;
-        for (int i = 0; i < covered; i++) {
-            h = h * 31 + tokens[i];
-        }
-        return h;
-    }
-
-    /** Snapshot of what the cache is holding, for metrics and tests. */
-    public List<int[]> cachedBlockSets() {
-        List<int[]> out = new ArrayList<>();
-        for (Entry entry : entries.values()) {
-            out.add(entry.blocks.clone());
-        }
-        return out;
+        pool.evictAllCached();
     }
 }

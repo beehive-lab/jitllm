@@ -19,6 +19,10 @@ package org.beehive.jitllm.runtime.kv;
 
 import java.util.Arrays;
 import java.util.BitSet;
+import java.util.HashMap;
+import java.util.Iterator;
+import java.util.LinkedHashSet;
+import java.util.Map;
 import org.beehive.jitllm.runtime.backend.KvCapacity;
 import org.beehive.jitllm.runtime.diagnostics.DiagnosticCode;
 
@@ -38,9 +42,26 @@ import org.beehive.jitllm.runtime.diagnostics.DiagnosticCode;
  * </pre>
  *
  * <p><b>Physical blocks and logical slots are separate scarce resources.</b> A slot is an address
- * range in the table; a block is storage. Two leases never share a slot, and never share a block
- * either until prefix sharing arrives — at which point the same physical block will legitimately
- * appear under two slots, which this layout already expresses.
+ * range in the table; a block is storage. Two leases never share a slot, but they may share a full
+ * block through the automatic prefix cache, in which case the same physical block appears under two
+ * slots and its reference count says how many.
+ *
+ * <p><b>Free blocks may still be cached</b> — vLLM v1's {@code BlockPool} with its {@code
+ * FreeKVCacheBlockQueue}. A full block that was registered under a {@link BlockHash} keeps its hash
+ * when the last lease lets go of it: it is free, counted as free, and handed out when the pool
+ * needs it, but until then a later sequence with the same prefix can take it back by hash instead
+ * of recomputing it. Allocation takes free blocks in this order:
+ *
+ * <ol>
+ *   <li>blocks with no hash, lowest index first — nothing is lost by using them;
+ *   <li>then cached free blocks, least recently freed first, dropping the hash as the block is
+ *       reused. A lease frees its blocks last-to-first, so a sequence's tail is evicted before its
+ *       head: a chain is only reachable from its first block, and the tail is the least likely to
+ *       be shared.
+ * </ol>
+ *
+ * <p>A block with any reference is never evicted, and a block is only ever registered once it is
+ * full, so a cached block is never written again: nothing that is being written is shared.
  *
  * <p>Not thread-safe on its own; {@link KvCacheManager} is the synchronizing owner.
  */
@@ -60,6 +81,27 @@ public final class BlockPool {
      * still answers "is this block spoken for"; the counts answer "by how many".
      */
     private final int[] references;
+
+    /** Free blocks that carry no hash: the first to be handed out. */
+    private final BitSet uncachedFree;
+
+    /**
+     * Free blocks that still carry a hash, least recently freed first: the eviction order. A block
+     * taken back by a cache hit leaves this queue; a block handed out for new KV is evicted from
+     * the head.
+     */
+    private final LinkedHashSet<Integer> cachedFree = new LinkedHashSet<>();
+
+    /** The hash a block was registered under, or {@code null}. Referenced and free blocks alike. */
+    private final BlockHash[] hashes;
+
+    /** The tokens a cached block holds, kept to verify a hit beyond the hash. */
+    private final int[][] cachedTokens;
+
+    /** The automatic prefix cache's index: one block per hash. */
+    private final Map<BlockHash, Integer> cachedByHash = new HashMap<>();
+
+    private long evictions;
 
     private final BitSet usedSlots;
     private final int totalBlocks;
@@ -136,6 +178,10 @@ public final class BlockPool {
         Arrays.fill(this.blockTable, UNMAPPED);
         this.leasedBlocks = new BitSet(totalBlocks);
         this.references = new int[totalBlocks];
+        this.uncachedFree = new BitSet(totalBlocks);
+        this.uncachedFree.set(0, totalBlocks);
+        this.hashes = new BlockHash[totalBlocks];
+        this.cachedTokens = new int[totalBlocks][];
         this.usedSlots = new BitSet(maxSlots);
         this.blockSizeTokens = blockSizeTokens;
         this.bytesPerBlock = bytesPerBlock;
@@ -168,11 +214,7 @@ public final class BlockPool {
     }
 
     public KvCapacity capacity() {
-        return new KvCapacity(
-                totalBlocks,
-                totalBlocks - leasedBlocks.cardinality(),
-                blockSizeTokens,
-                bytesPerBlock);
+        return new KvCapacity(totalBlocks, freeBlocks(), blockSizeTokens, bytesPerBlock);
     }
 
     public long bytesPerBlock() {
@@ -227,7 +269,7 @@ public final class BlockPool {
                             + ". The pool's slot length is fixed at"
                             + " construction, because changing it reshapes the table every graph captured");
         }
-        int free = totalBlocks - leasedBlocks.cardinality();
+        int free = freeBlocks();
         if (count > free) {
             throw new IllegalStateException(
                     DiagnosticCode.KV_POOL_EXHAUSTED.message(
@@ -238,25 +280,47 @@ public final class BlockPool {
                             + ". Growing the pool invalidates captured graphs, so it is not done here");
         }
         int[] blocks = new int[count];
-        int found = 0;
-        for (int block = leasedBlocks.nextClearBit(0);
-                found < count;
-                block = leasedBlocks.nextClearBit(block + 1)) {
+        for (int found = 0; found < count; found++) {
+            int block = takeFree();
             leasedBlocks.set(block);
             references[block] = 1;
             blockTable[slot * blocksPerSlot + firstLogical + found] = block;
-            blocks[found++] = block;
+            blocks[found] = block;
         }
         return blocks;
     }
 
-    /** Returns blocks to the pool, unmaps the slot's range, and frees the slot. */
+    /** Free blocks: uncached ones plus cached ones nobody references, which are evictable. */
+    int freeBlocks() {
+        return uncachedFree.cardinality() + cachedFree.size();
+    }
+
+    /**
+     * An uncached free block if there is one, else the least recently freed cached one, evicted.
+     */
+    private int takeFree() {
+        int block = uncachedFree.nextSetBit(0);
+        if (block >= 0) {
+            uncachedFree.clear(block);
+            return block;
+        }
+        Iterator<Integer> oldest = cachedFree.iterator();
+        block = oldest.next();
+        oldest.remove();
+        dropHash(block);
+        evictions++;
+        return block;
+    }
+
+    /**
+     * Returns blocks to the pool, unmaps the slot's range, and frees the slot.
+     *
+     * <p>Blocks are released last to first, so that among one sequence's cached blocks the tail is
+     * queued for eviction ahead of the head.
+     */
     void release(int slot, int[] blocks) {
-        for (int block : blocks) {
-            if (--references[block] <= 0) {
-                references[block] = 0;
-                leasedBlocks.clear(block);
-            }
+        for (int i = blocks.length - 1; i >= 0; i--) {
+            releaseOne(blocks[i]);
         }
         if (slot != NO_SLOT) {
             Arrays.fill(blockTable, slot * blocksPerSlot, (slot + 1) * blocksPerSlot, UNMAPPED);
@@ -312,8 +376,24 @@ public final class BlockPool {
                             + " cannot be evicted. Re-pointing it would break replay of any captured graph"
                             + " holding it — as wrong output, not an error");
         }
-        // Not leased: nothing to do. Eviction of a free block is a no-op rather than an error, so
-        // that a caller sweeping a set of blocks need not first ask which of them are live.
+        // Not leased: a cached free block loses its hash and becomes an ordinary free block. Any
+        // other free block is a no-op rather than an error, so that a caller sweeping a set of
+        // blocks need not first ask which of them are live.
+        if (cachedFree.remove(block)) {
+            dropHash(block);
+            uncachedFree.set(block);
+            evictions++;
+        }
+    }
+
+    /** Forgets every cached free block's hash; referenced blocks keep theirs until freed. */
+    void evictAllCached() {
+        for (int block : cachedFree) {
+            dropHash(block);
+            uncachedFree.set(block);
+            evictions++;
+        }
+        cachedFree.clear();
     }
 
     /** The physical block backing a slot's logical block, or {@link #UNMAPPED}. */
@@ -321,22 +401,21 @@ public final class BlockPool {
         return blockTable[slot * blocksPerSlot + logicalBlock];
     }
 
-    /** Takes a reference on a block that is already held — the prefix cache is a holder too. */
-    void retain(int block) {
-        if (!leasedBlocks.get(block)) {
-            throw new IllegalStateException("cannot retain free block " + block);
-        }
-        references[block]++;
-    }
-
-    /** Gives up one reference, freeing the block only when the last holder lets go. */
+    /**
+     * Gives up one reference, freeing the block only when the last holder lets go. A freed block
+     * that carries a hash joins the tail of the eviction queue rather than losing its contents.
+     */
     void releaseOne(int block) {
-        if (block < 0 || block >= totalBlocks) {
+        if (block < 0 || block >= totalBlocks || references[block] == 0) {
             return;
         }
-        if (--references[block] <= 0) {
-            references[block] = 0;
+        if (--references[block] == 0) {
             leasedBlocks.clear(block);
+            if (hashes[block] != null) {
+                cachedFree.add(block);
+            } else {
+                uncachedFree.set(block);
+            }
         }
     }
 
@@ -352,22 +431,111 @@ public final class BlockPool {
      * begin with the same tokens at the same positions. The block is not copied and not re-reserved
      * — the second lease simply names it too, and the pool remembers that two of them do.
      *
-     * @throws IllegalStateException if the block is not currently held by anyone; sharing a free
-     *     block would hand out storage whose contents nothing guarantees
+     * <p>A cached block nobody references is taken back out of the eviction queue — vLLM's {@code
+     * touch}. Its hash is what guarantees its contents.
+     *
+     * @throws IllegalStateException if the block is free and carries no hash; sharing it would hand
+     *     out storage whose contents nothing guarantees
      */
     void share(int slot, int logicalBlock, int block) {
         if (block < 0 || block >= totalBlocks) {
             throw new IllegalArgumentException("no such block: " + block);
         }
         if (!leasedBlocks.get(block)) {
-            throw new IllegalStateException(
-                    "block "
-                            + block
-                            + " is free, so its contents are not"
-                            + " anyone's to share. A prefix block stays referenced for as long as any lease"
-                            + " names it — that is what the reference count is for");
+            if (!cachedFree.remove(block)) {
+                throw new IllegalStateException(
+                        "block "
+                                + block
+                                + " is free and uncached, so its contents are not"
+                                + " anyone's to share. Only a block registered under a hash, and not"
+                                + " evicted since, holds KV that a hash can vouch for");
+            }
+            leasedBlocks.set(block);
         }
         references[block]++;
         blockTable[slot * blocksPerSlot + logicalBlock] = block;
+    }
+
+    // ── the automatic prefix cache's index ──────────────────────────────────────────────────
+
+    /**
+     * Registers a full, referenced block under its chain hash, so later sequences can find it.
+     *
+     * <p>Does nothing when the hash already names another block — two sequences that prefilled the
+     * same prefix at once each filled their own copy; the first registered wins, and the other
+     * stays an ordinary block that is reclaimed first. Also nothing when the block already carries
+     * a hash, which is the case for a block that was itself a cache hit.
+     *
+     * @param tokens the sequence, of which {@code [from, from + blockSizeTokens)} is this block
+     * @return whether the block is now registered under {@code hash}
+     */
+    boolean register(int block, BlockHash hash, int[] tokens, int from) {
+        if (!leasedBlocks.get(block)) {
+            throw new IllegalStateException(
+                    "block "
+                            + block
+                            + " is free; only a block a lease has just filled can be"
+                            + " registered");
+        }
+        if (hashes[block] != null) {
+            return hashes[block].equals(hash);
+        }
+        if (cachedByHash.containsKey(hash)) {
+            return false;
+        }
+        hashes[block] = hash;
+        cachedTokens[block] = Arrays.copyOfRange(tokens, from, from + blockSizeTokens);
+        cachedByHash.put(hash, block);
+        return true;
+    }
+
+    /**
+     * The block cached under {@code hash} whose tokens equal {@code tokens[from, from + block
+     * size)}, or {@link #UNMAPPED}. Does not take a reference; see {@link #share}.
+     */
+    int cached(BlockHash hash, int[] tokens, int from) {
+        Integer block = cachedByHash.get(hash);
+        if (block == null) {
+            return UNMAPPED;
+        }
+        int[] stored = cachedTokens[block];
+        if (!Arrays.equals(stored, 0, stored.length, tokens, from, from + blockSizeTokens)) {
+            return UNMAPPED; // a hash collision: report a miss rather than someone else's KV
+        }
+        return block;
+    }
+
+    /** The hash a block is registered under, or {@code null} if it is not cached. */
+    public BlockHash hashOf(int block) {
+        return block >= 0 && block < totalBlocks ? hashes[block] : null;
+    }
+
+    /** Blocks registered in the prefix cache, referenced or not. */
+    public int cachedBlocks() {
+        return cachedByHash.size();
+    }
+
+    /** Cached blocks nobody references: free, and evictable when the pool needs them. */
+    public int cachedFreeBlocks() {
+        return cachedFree.size();
+    }
+
+    /** Cached blocks evicted so their storage could hold something else. */
+    public long evictions() {
+        return evictions;
+    }
+
+    /** The cached free blocks in eviction order, the next to go first. For tests and metrics. */
+    public int[] evictionOrder() {
+        return cachedFree.stream().mapToInt(Integer::intValue).toArray();
+    }
+
+    private void dropHash(int block) {
+        BlockHash hash = hashes[block];
+        if (hash != null) {
+            cachedByHash.remove(hash, block);
+            hashes[block] = null;
+            cachedTokens[block] = null;
+        }
     }
 }

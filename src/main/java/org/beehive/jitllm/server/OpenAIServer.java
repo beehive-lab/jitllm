@@ -307,7 +307,7 @@ public final class OpenAIServer implements AutoCloseable {
                             options.batchSlots(),
                             options.maxQueuedRequests(),
                             contextLength,
-                            options.prefixCacheEntries(),
+                            options.prefixCaching(),
                             metrics);
             server = new OpenAIServer(service, served, config.gpu(), contextLength);
             server.metrics = metrics;

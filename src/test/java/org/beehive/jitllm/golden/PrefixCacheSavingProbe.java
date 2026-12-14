@@ -92,7 +92,7 @@ public final class PrefixCacheSavingProbe {
                                         false)); // the engine reads an FP32 pool only
         manager.attach(store);
         if (prefixEntries > 0) {
-            manager.enablePrefixCache(prefixEntries);
+            manager.enablePrefixCaching();
         }
 
         KvLease planLease = manager.acquire(blockTokens);
