@@ -643,6 +643,209 @@ public final class Qwen35BatchKernels {
         }
     }
 
+    /** Lanes that share one state column in {@link #deltaRuleScanSegmented}. */
+    public static final int DELTA_SEGMENT_LANES = 8;
+
+    /** Columns one 128-lane workgroup of {@link #deltaRuleScanSegmented} owns: four a warp. */
+    public static final int DELTA_SEGMENT_COLUMNS_PER_GROUP = 16;
+
+    /**
+     * The sum of {@code value} over the eight lanes of a column segment, folded with a xor
+     * butterfly (lane {@code l} adds lane {@code l ^ 4}, then {@code l ^ 2}, then {@code l ^ 1}).
+     * Every lane of the segment ends with the same bits: each step adds the same two values, in
+     * either order.
+     */
+    private static float segmentSum(KernelContext context, float value, int lane) {
+        float sum = value;
+        sum += context.simdShuffle(sum, lane ^ 4);
+        sum += context.simdShuffle(sum, lane ^ 2);
+        sum += context.simdShuffle(sum, lane ^ 1);
+        return sum;
+    }
+
+    // @formatter:off
+    /**
+     * The batched delta-rule scan with eight lanes a value column and four columns a warp, each
+     * lane holding sixteen of its column's 128 state rows in registers.
+     *
+     * <p>Lane {@code l} of segment {@code c} (lanes {@code 8c .. 8c + 7} of a warp) holds rows
+     * {@code r * 8 + (l % 8)}, {@code r = 0 .. 15}, loaded once from the persistent
+     * {@code [head][row][column]} layout and written back once. Per token: decay each element and
+     * fold its products with the key; a three-step butterfly gives every lane of the segment the
+     * prediction; then each element takes {@code key * correction} and its product with the query
+     * is folded in the same pass; a second butterfly gives the readout, which the segment's first
+     * lane stores. Against {@link #deltaRuleScanWarp} the reductions are sixteen-long chains and
+     * three shuffles instead of four-long chains, five shuffles and a broadcast, and a warp serves
+     * four columns, so each token's key and query are loaded by a quarter of the lanes.
+     *
+     * <p><b>Not bit-preserving</b> against the warp scan: the two reductions are reassociated. The
+     * decay is applied to each element before its product, as in the other scans.
+     *
+     * <p>Worker: {@code valueHeads * stateDim * 8} lanes in groups of 128. Requires a 128-wide
+     * state and 32-lane warps.
+     */
+    // @formatter:on
+    public static void deltaRuleScanSegmented(
+            KernelContext context,
+            FloatArray qBatch,
+            FloatArray kBatch,
+            FloatArray vBatch,
+            FloatArray decayBatch,
+            FloatArray betaBatch,
+            FloatArray state,
+            FloatArray outBatch,
+            int valueHeads,
+            int keyHeads,
+            int stateDim,
+            int stateOffset,
+            IntArray batchInfo) {
+        int local = context.localIdx;
+        int lane = local & 31;
+        int segment = local >> 3;
+        int laneInColumn = local & 7;
+        int column0 = context.groupIdx * DELTA_SEGMENT_COLUMNS_PER_GROUP + segment;
+        int head = column0 / stateDim;
+        int column = column0 - head * stateDim;
+        int activeRows = batchInfo.get(1);
+
+        int stateBase = stateOffset + head * stateDim * stateDim + laneInColumn * stateDim + column;
+        int rowStride = DELTA_SEGMENT_LANES * stateDim;
+        int keyBase = (head % keyHeads) * stateDim + laneInColumn;
+        int valueBase = head * stateDim;
+        int keyRowStride = keyHeads * stateDim;
+        int valueRowStride = valueHeads * stateDim;
+
+        float s0 = state.get(stateBase + 0 * rowStride);
+        float s1 = state.get(stateBase + 1 * rowStride);
+        float s2 = state.get(stateBase + 2 * rowStride);
+        float s3 = state.get(stateBase + 3 * rowStride);
+        float s4 = state.get(stateBase + 4 * rowStride);
+        float s5 = state.get(stateBase + 5 * rowStride);
+        float s6 = state.get(stateBase + 6 * rowStride);
+        float s7 = state.get(stateBase + 7 * rowStride);
+        float s8 = state.get(stateBase + 8 * rowStride);
+        float s9 = state.get(stateBase + 9 * rowStride);
+        float s10 = state.get(stateBase + 10 * rowStride);
+        float s11 = state.get(stateBase + 11 * rowStride);
+        float s12 = state.get(stateBase + 12 * rowStride);
+        float s13 = state.get(stateBase + 13 * rowStride);
+        float s14 = state.get(stateBase + 14 * rowStride);
+        float s15 = state.get(stateBase + 15 * rowStride);
+
+        for (int row = 0; row < activeRows; row++) {
+            float g = decayBatch.get(row * valueHeads + head);
+            float b = betaBatch.get(row * valueHeads + head);
+            int keyRow = row * keyRowStride + keyBase;
+            int valueRow = row * valueRowStride + valueBase;
+
+            float k0 = kBatch.get(keyRow + 0);
+            float k1 = kBatch.get(keyRow + 8);
+            float k2 = kBatch.get(keyRow + 16);
+            float k3 = kBatch.get(keyRow + 24);
+            float k4 = kBatch.get(keyRow + 32);
+            float k5 = kBatch.get(keyRow + 40);
+            float k6 = kBatch.get(keyRow + 48);
+            float k7 = kBatch.get(keyRow + 56);
+            float k8 = kBatch.get(keyRow + 64);
+            float k9 = kBatch.get(keyRow + 72);
+            float k10 = kBatch.get(keyRow + 80);
+            float k11 = kBatch.get(keyRow + 88);
+            float k12 = kBatch.get(keyRow + 96);
+            float k13 = kBatch.get(keyRow + 104);
+            float k14 = kBatch.get(keyRow + 112);
+            float k15 = kBatch.get(keyRow + 120);
+            s0 = s0 * g;
+            s1 = s1 * g;
+            s2 = s2 * g;
+            s3 = s3 * g;
+            s4 = s4 * g;
+            s5 = s5 * g;
+            s6 = s6 * g;
+            s7 = s7 * g;
+            s8 = s8 * g;
+            s9 = s9 * g;
+            s10 = s10 * g;
+            s11 = s11 * g;
+            s12 = s12 * g;
+            s13 = s13 * g;
+            s14 = s14 * g;
+            s15 = s15 * g;
+            float partial = s0 * k0;
+            partial += s1 * k1;
+            partial += s2 * k2;
+            partial += s3 * k3;
+            partial += s4 * k4;
+            partial += s5 * k5;
+            partial += s6 * k6;
+            partial += s7 * k7;
+            partial += s8 * k8;
+            partial += s9 * k9;
+            partial += s10 * k10;
+            partial += s11 * k11;
+            partial += s12 * k12;
+            partial += s13 * k13;
+            partial += s14 * k14;
+            partial += s15 * k15;
+            float prediction = segmentSum(context, partial, lane);
+
+            float correction = (vBatch.get(valueRow + column) - prediction) * b;
+
+            s0 = s0 + k0 * correction;
+            s1 = s1 + k1 * correction;
+            s2 = s2 + k2 * correction;
+            s3 = s3 + k3 * correction;
+            s4 = s4 + k4 * correction;
+            s5 = s5 + k5 * correction;
+            s6 = s6 + k6 * correction;
+            s7 = s7 + k7 * correction;
+            s8 = s8 + k8 * correction;
+            s9 = s9 + k9 * correction;
+            s10 = s10 + k10 * correction;
+            s11 = s11 + k11 * correction;
+            s12 = s12 + k12 * correction;
+            s13 = s13 + k13 * correction;
+            s14 = s14 + k14 * correction;
+            s15 = s15 + k15 * correction;
+            float readoutPartial = s0 * qBatch.get(keyRow);
+            readoutPartial += s1 * qBatch.get(keyRow + 8);
+            readoutPartial += s2 * qBatch.get(keyRow + 16);
+            readoutPartial += s3 * qBatch.get(keyRow + 24);
+            readoutPartial += s4 * qBatch.get(keyRow + 32);
+            readoutPartial += s5 * qBatch.get(keyRow + 40);
+            readoutPartial += s6 * qBatch.get(keyRow + 48);
+            readoutPartial += s7 * qBatch.get(keyRow + 56);
+            readoutPartial += s8 * qBatch.get(keyRow + 64);
+            readoutPartial += s9 * qBatch.get(keyRow + 72);
+            readoutPartial += s10 * qBatch.get(keyRow + 80);
+            readoutPartial += s11 * qBatch.get(keyRow + 88);
+            readoutPartial += s12 * qBatch.get(keyRow + 96);
+            readoutPartial += s13 * qBatch.get(keyRow + 104);
+            readoutPartial += s14 * qBatch.get(keyRow + 112);
+            readoutPartial += s15 * qBatch.get(keyRow + 120);
+            float readout = segmentSum(context, readoutPartial, lane);
+            if (laneInColumn == 0) {
+                outBatch.set(valueRow + column, readout);
+            }
+        }
+
+        state.set(stateBase + 0 * rowStride, s0);
+        state.set(stateBase + 1 * rowStride, s1);
+        state.set(stateBase + 2 * rowStride, s2);
+        state.set(stateBase + 3 * rowStride, s3);
+        state.set(stateBase + 4 * rowStride, s4);
+        state.set(stateBase + 5 * rowStride, s5);
+        state.set(stateBase + 6 * rowStride, s6);
+        state.set(stateBase + 7 * rowStride, s7);
+        state.set(stateBase + 8 * rowStride, s8);
+        state.set(stateBase + 9 * rowStride, s9);
+        state.set(stateBase + 10 * rowStride, s10);
+        state.set(stateBase + 11 * rowStride, s11);
+        state.set(stateBase + 12 * rowStride, s12);
+        state.set(stateBase + 13 * rowStride, s13);
+        state.set(stateBase + 14 * rowStride, s14);
+        state.set(stateBase + 15 * rowStride, s15);
+    }
+
     // ---- per-token kernels, with a row index ---------------------------------
 
     /** SiLU over a chunk, in place. One lane per element of the chunk. */
