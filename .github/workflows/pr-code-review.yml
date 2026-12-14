@@ -55,7 +55,7 @@ env:
   # keeps part of it in host memory. Pinned to a size tag rather than 'latest'.
   REVIEW_MODEL: qwen4:35b-a3b
   # The runner's Ollama model store, shared across runs so the model is pulled once.
-  OLLAMA_MODELS: /opt/models/ollama
+  OLLAMA_MODELS: /opt/models/gguf
   # A job-private Ollama server, on its own port, so this job controls its context length and
   # stops it when done, whatever else runs on the runner.
   OLLAMA_HOST: 127.0.0.1:11435
