@@ -142,6 +142,20 @@ final class LegacySessionRuntime implements SessionRuntime {
     }
 
     @Override
+    public int seedToken() {
+        return state.latestToken;
+    }
+
+    @Override
+    public boolean continuationFeedsSeed(
+            Model model,
+            boolean gpu,
+            org.beehive.jitllm.runtime.policy.ExecutionPolicy sessionPolicy) {
+        return model.continuationFeedsSeed(
+                gpu, state != null ? state.executionPolicy() : sessionPolicy);
+    }
+
+    @Override
     public void beginTurn() {}
 
     @Override

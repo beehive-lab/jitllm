@@ -229,8 +229,9 @@ public final class Scheduler {
      * longest get blocks first, and a victim is always one not yet visited or the one asking. A
      * request first takes blocks only the prefix cache holds (least recently used entries are
      * evicted); a request that is the only one running and still cannot grow — the rest of the pool
-     * is pinned by live leases, or the pool is smaller than the sequence — fails with {@code KV_POOL_EXHAUSTED} rather than waiting for blocks that
-     * no running request will ever give back.
+     * is pinned by live leases, or the pool is smaller than the sequence — fails with {@code
+     * KV_POOL_EXHAUSTED} rather than waiting for blocks that no running request will ever give
+     * back.
      *
      * @param generatedSoFar the tokens a request has already delivered, which it replays if
      *     preempted
