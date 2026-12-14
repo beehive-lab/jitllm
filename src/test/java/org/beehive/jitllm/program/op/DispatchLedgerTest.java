@@ -59,8 +59,8 @@ public class DispatchLedgerTest {
      * Qwen2-MoE's, and {@code LlamaQ8_0TensorParallelLayers}.
      *
      * <p>The one exception so far: {@code LlamaQ8_0TensorParallelLayers} (72ad0f9d, #242, Llama
-     * {@code Q8_0} decode split by tensor across devices) raised {@code Q8_0} from 32 to 33. Fold it
-     * into {@code LlamaQ8_0FFNLayers}, or into the shared vocabulary, and lower this again.
+     * {@code Q8_0} decode split by tensor across devices) raised {@code Q8_0} from 32 to 33. Fold
+     * it into {@code LlamaQ8_0FFNLayers}, or into the shared vocabulary, and lower this again.
      */
     private static final Map<String, Integer> LEDGER = Map.of("fp16", 30, "q8_0", 33);
 
