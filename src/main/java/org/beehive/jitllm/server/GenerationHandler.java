@@ -90,6 +90,58 @@ abstract class GenerationHandler<R extends GenerationRequest> implements HttpHan
     /** The choice fields of the chunk that carries {@code finish_reason}. */
     abstract Map<String, Object> finishChoice();
 
+    /**
+     * A non-streamed choice: the fields between {@code index} and {@code finish_reason}, and the
+     * reason.
+     */
+    record Choice(Map<String, Object> fields, String finishReason) {}
+
+    /** The non-streamed choice for a finished generation. By default the text as it came. */
+    Choice fullChoice(R request, InferenceService.Result result) {
+        return new Choice(fullChoice(result.text()), finishReason(result.stopped()));
+    }
+
+    /**
+     * Turns one streamed generation's pieces into chunks. A shaper may hold text back (a tool call
+     * is not content) and release it later, so a piece can make no chunk or several.
+     */
+    interface StreamShaper {
+
+        /** Choice fields of the chunks this piece makes, in order. */
+        List<Map<String, Object>> piece(String piece);
+
+        /** Choice fields of the chunks for anything held back, once generation has ended. */
+        List<Map<String, Object>> end(boolean stopped);
+
+        /** The {@code finish_reason} of the final chunk. */
+        String finishReason(boolean stopped);
+    }
+
+    /** The shaper for one streamed request. By default one chunk per piece. */
+    StreamShaper streamShaper(R request) {
+        return new StreamShaper() {
+            @Override
+            public List<Map<String, Object>> piece(String piece) {
+                return List.of(pieceChoice(piece));
+            }
+
+            @Override
+            public List<Map<String, Object>> end(boolean stopped) {
+                return List.of();
+            }
+
+            @Override
+            public String finishReason(boolean stopped) {
+                return GenerationHandler.finishReason(stopped);
+            }
+        };
+    }
+
+    /** {@code stop} when the model ended the reply, {@code length} when the budget did. */
+    static String finishReason(boolean stopped) {
+        return stopped ? "stop" : "length";
+    }
+
     // ── The shared flow ───────────────────────────────────────────────────────
 
     @Override
@@ -172,11 +224,11 @@ abstract class GenerationHandler<R extends GenerationRequest> implements HttpHan
             HttpExchanges.sendError(ex, 500, "Generation failed: " + e);
             return;
         }
-        String finish = r.stopped() ? "stop" : "length";
+        Choice full = fullChoice(request, r);
         Map<String, Object> choice = new LinkedHashMap<>();
         choice.put("index", 0);
-        choice.putAll(fullChoice(r.text()));
-        choice.put("finish_reason", finish);
+        choice.putAll(full.fields());
+        choice.put("finish_reason", full.finishReason());
 
         Map<String, Object> resp = new LinkedHashMap<>();
         resp.put("id", id);
@@ -199,6 +251,7 @@ abstract class GenerationHandler<R extends GenerationRequest> implements HttpHan
         OutputStream os = ex.getResponseBody();
 
         boolean includeUsage = request.includeUsage();
+        StreamShaper shaper = streamShaper(request);
         try {
             Map<String, Object> opening = openingChoice();
             if (opening != null) {
@@ -210,20 +263,25 @@ abstract class GenerationHandler<R extends GenerationRequest> implements HttpHan
                                     request.toInferenceRequest(),
                                     piece -> {
                                         try {
-                                            writeSse(
-                                                    os,
-                                                    chunk(
-                                                            id,
-                                                            created,
-                                                            pieceChoice(piece),
-                                                            null,
-                                                            includeUsage));
+                                            for (Map<String, Object> fields : shaper.piece(piece)) {
+                                                writeSse(
+                                                        os,
+                                                        chunk(
+                                                                id,
+                                                                created,
+                                                                fields,
+                                                                null,
+                                                                includeUsage));
+                                            }
                                         } catch (IOException io) {
                                             throw new RuntimeException(
                                                     io); // client disconnected — abort generation
                                         }
                                     });
-            String finish = r.stopped() ? "stop" : "length";
+            for (Map<String, Object> fields : shaper.end(r.stopped())) {
+                writeSse(os, chunk(id, created, fields, null, includeUsage));
+            }
+            String finish = shaper.finishReason(r.stopped());
             writeSse(os, chunk(id, created, finishChoice(), finish, includeUsage));
             if (includeUsage) {
                 writeSse(

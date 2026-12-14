@@ -27,6 +27,7 @@ import java.nio.file.Path;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicLong;
 import org.beehive.jitllm.api.ChatMessage;
@@ -79,6 +80,19 @@ public final class OpenAIServer implements AutoCloseable {
             return false;
         }
 
+        /**
+         * How the served model writes tool calls, or empty when this generator cannot take {@code
+         * tools}: the model has no tool format, or this serving path does not render one.
+         */
+        default Optional<ToolCallParser> toolCallParser() {
+            return Optional.empty();
+        }
+
+        /** Why {@link #toolCallParser()} is empty, for the client's 400. */
+        default String noToolCallingReason() {
+            return "the served model does not support tool calling";
+        }
+
         @Override
         void close();
     }
@@ -129,11 +143,30 @@ public final class OpenAIServer implements AutoCloseable {
     }
 
     private static Generator wrap(InferenceService delegate) {
+        org.beehive.jitllm.api.ModelInfo info = delegate.model().info();
+        Optional<ToolCallParser> toolCalls =
+                info.capabilities().toolCalling()
+                        ? ToolCallParsers.forArchitecture(info.architecture())
+                        : Optional.empty();
         return new Generator() {
             @Override
             public InferenceService.Result generate(
                     InferenceService.Request request, java.util.function.Consumer<String> onToken) {
                 return delegate.generate(request, onToken);
+            }
+
+            @Override
+            public Optional<ToolCallParser> toolCallParser() {
+                return toolCalls;
+            }
+
+            @Override
+            public String noToolCallingReason() {
+                return info.capabilities().toolCalling()
+                        ? "the server has no tool-call parser for architecture '"
+                                + info.architecture()
+                                + "'"
+                        : Generator.super.noToolCallingReason();
             }
 
             @Override
@@ -154,6 +187,11 @@ public final class OpenAIServer implements AutoCloseable {
             @Override
             public boolean greedyOnly() {
                 return true;
+            }
+
+            @Override
+            public String noToolCallingReason() {
+                return "tool calling is not available with --continuous-batching yet";
             }
 
             @Override

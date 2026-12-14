@@ -13,6 +13,7 @@ properties are now `-Djitllm.*`.
 ### Other Changes
 
 - [refactor][server] Split OpenAIServer into request parsers and endpoint handlers
+- [feat][server] OpenAI tool calling: `tools`, `tool_choice` (`auto`, `none`), assistant `tool_calls` and `tool` messages in, `message.tool_calls` and streamed `delta.tool_calls` out, with `finish_reason: tool_calls`, for Qwen 2.5/3/3.5, Llama 3.x, Granite, Gemma 4 and LFM2
 
 ## [3.1.1] - 2026-12-10
 

@@ -117,6 +117,37 @@ output. Those are separate capabilities and are not claimed.
 A request with tools on a family whose format cannot call them fails with
 `[GPUL-REQ-003]`. Ask first instead: `model.info().capabilities().toolCalling()`.
 
+### Tool calling over HTTP
+
+`jitllm serve` takes OpenAI's `tools` and `tool_choice` on `/v1/chat/completions` and answers in
+OpenAI's shape, so OpenAI-compatible clients (LangChain4j, Spring AI, the OpenAI SDKs) can run
+agents against it.
+
+- **Request.** `tools` are function tools (`name`, `description`, `parameters` as JSON Schema) and
+  become `ToolSpec`s, rendered by the family's own chat format. An assistant message's `tool_calls`
+  become `ChatContent.ToolCall`s; a `tool` message (`tool_call_id` and string or text-part
+  content) becomes a `ChatContent.ToolResult` named after the call it answers.
+- **Reply.** `choices[].message.tool_calls` is `[{id, type: "function", function: {name,
+  arguments}}]` with `arguments` a JSON string, and `finish_reason` is `tool_calls`. Content beside
+  the calls is trimmed, and `null` when there is none. Streamed, text is sent as content until a
+  call's marker, and each call then arrives as two `delta.tool_calls` chunks: index, id, type and
+  name with empty arguments, then the arguments. A call is sent once its block is complete, so
+  arguments come whole rather than token by token.
+- **Parsing.** Each family's output is read with the same parser that fills
+  `GenerationResult.toolCalls()`; the server only adds the framing that keeps markers out of the
+  streamed content, including markers split across tokens. Families: Qwen 2.5 / Qwen 3
+  (`<tool_call>` JSON), Qwen 3.5 / 3.6 MoE (`<tool_call>` pseudo-XML), Llama 3.x (bare JSON or
+  `<|python_tag|>`), Granite 3.2 / 4.0, Gemma 4 and LFM2 — the families the models table marks
+  with tools. Tool-shaped output that does not parse, and a call cut off by `max_tokens`
+  (`finish_reason: length`), are returned as content.
+- **`tool_choice`.** `auto` (the default) and `none` (the tools are not shown to the model and the
+  reply is not parsed) are served. `required` and a named function are refused with a 400: both
+  promise a call, which needs constrained decoding the server does not have yet.
+- **Refusals.** `tools`, or messages carrying tool calls or results, on a model without tool
+  calling, or with `--continuous-batching`, are a 400 rather than being dropped from the prompt.
+- **Not yet.** `parallel_tool_calls` is not read. Reasoning (`<think>`) text is not split into
+  `reasoning_content`: the library does not separate it from the answer, so it stays in the content.
+
 ## Thinking control
 
 `ThinkingMode` is `DEFAULT`, `ENABLED` or `DISABLED`. An **explicit** mode on a family with

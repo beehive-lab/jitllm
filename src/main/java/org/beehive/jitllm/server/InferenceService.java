@@ -25,6 +25,7 @@ import org.beehive.jitllm.api.GenerationResult;
 import org.beehive.jitllm.api.GenerationSession;
 import org.beehive.jitllm.api.LocalModel;
 import org.beehive.jitllm.api.TextGenerationModel;
+import org.beehive.jitllm.api.ToolSpec;
 
 /**
  * Reusable, thread-safe inference wrapper over one loaded model.
@@ -66,9 +67,32 @@ public final class InferenceService {
     /**
      * A single generation request. {@code messages} are role/content turns (chat); a lone user turn
      * covers the completions endpoint.
+     *
+     * @param tools the tools the model may call, rendered by the family's chat format; empty for
+     *     none
      */
     public record Request(
-            List<ChatMessage> messages, int maxTokens, float temperature, float topP, long seed) {}
+            List<ChatMessage> messages,
+            int maxTokens,
+            float temperature,
+            float topP,
+            long seed,
+            List<ToolSpec> tools) {
+
+        public Request {
+            tools = tools == null ? List.of() : List.copyOf(tools);
+        }
+
+        /** A request without tools. */
+        public Request(
+                List<ChatMessage> messages,
+                int maxTokens,
+                float temperature,
+                float topP,
+                long seed) {
+            this(messages, maxTokens, temperature, topP, seed, List.of());
+        }
+    }
 
     /**
      * Result of a generation: the text and the token counts (for {@code usage}).
@@ -103,7 +127,8 @@ public final class InferenceService {
                             .maxNewTokens(req.maxTokens() > 0 ? req.maxTokens() : 256)
                             .temperature(req.temperature())
                             .topP(req.topP())
-                            .seed(req.seed());
+                            .seed(req.seed())
+                            .tools(req.tools());
             if (onToken != null) {
                 builder.onEvent(
                         event -> {
@@ -118,7 +143,9 @@ public final class InferenceService {
                     result.text(),
                     result.promptTokens() + cached,
                     result.generatedTokens(),
-                    result.finishReason() == FinishReason.STOP_TOKEN,
+                    // A tool call ends on a stop token too; the library reports it as TOOL_CALL.
+                    result.finishReason() == FinishReason.STOP_TOKEN
+                            || result.finishReason() == FinishReason.TOOL_CALL,
                     cached);
         }
     }

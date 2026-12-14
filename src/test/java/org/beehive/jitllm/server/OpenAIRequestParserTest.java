@@ -28,6 +28,7 @@ import java.util.Map;
 import org.beehive.jitllm.api.ChatContent;
 import org.beehive.jitllm.api.ChatMessage;
 import org.beehive.jitllm.api.ChatRole;
+import org.beehive.jitllm.api.ToolSpec;
 import org.junit.Test;
 
 /** Request bodies into typed requests, without a server: defaults, field rules, the 400s. */
@@ -113,15 +114,184 @@ public class OpenAIRequestParserTest {
     }
 
     /**
-     * A {@code tool} turn with plain text content is refused: the facade carries tool output only
-     * as a tool result, which this parser does not build yet. Pinned so tool support changes it on
-     * purpose.
+     * A {@code tool} turn with plain text content is a tool result, named after the assistant call
+     * its {@code tool_call_id} answers. Until tool calling, this was a 400 "Malformed request"; it
+     * changed on purpose.
      */
     @Test
-    public void aTextToolTurnIsMalformed() {
+    public void aToolTurnIsAToolResultForTheCallItAnswers() {
+        ChatCompletionRequest r =
+                chat(
+                        "{\"messages\":[{\"role\":\"user\",\"content\":\"weather?\"},"
+                                + "{\"role\":\"assistant\",\"content\":null,\"tool_calls\":["
+                                + "{\"id\":\"call_1\",\"type\":\"function\",\"function\":"
+                                + "{\"name\":\"get_weather\",\"arguments\":\"{\\\"city\\\":\\\"Paris\\\"}\"}}]},"
+                                + "{\"role\":\"tool\",\"tool_call_id\":\"call_1\",\"content\":\"sunny\"}]}");
+
+        ChatMessage assistant = r.messages().get(1);
+        assertEquals(ChatRole.ASSISTANT, assistant.role());
+        assertEquals(
+                List.of(new ChatContent.ToolCall("call_1", "get_weather", "{\"city\":\"Paris\"}")),
+                assistant.content());
+        ChatMessage tool = r.messages().get(2);
+        assertEquals(ChatRole.TOOL, tool.role());
+        assertEquals(
+                List.of(new ChatContent.ToolResult("call_1", "get_weather", "sunny")),
+                tool.content());
+    }
+
+    /** Text beside calls is kept, an object or empty argument string is accepted. */
+    @Test
+    public void assistantToolCallsKeepTheirTextAndNormaliseArguments() {
+        ChatCompletionRequest r =
+                chat(
+                        "{\"messages\":[{\"role\":\"assistant\",\"content\":\"Let me check.\","
+                                + "\"tool_calls\":[{\"id\":\"a\",\"type\":\"function\","
+                                + "\"function\":{\"name\":\"f\",\"arguments\":{\"x\":1}}},"
+                                + "{\"id\":\"b\",\"function\":{\"name\":\"g\",\"arguments\":\"\"}}]}]}");
+
+        assertEquals(
+                List.of(
+                        new ChatContent.Text("Let me check."),
+                        new ChatContent.ToolCall("a", "f", "{\"x\":1}"),
+                        new ChatContent.ToolCall("b", "g", "{}")),
+                r.messages().get(0).content());
+    }
+
+    /** A tool turn whose id matches no earlier call may name its tool itself (the legacy field). */
+    @Test
+    public void aToolTurnMayNameItsTool() {
+        ChatCompletionRequest r =
+                chat(
+                        "{\"messages\":[{\"role\":\"tool\",\"tool_call_id\":\"x\","
+                                + "\"name\":\"f\",\"content\":[{\"type\":\"text\",\"text\":\"o\"},"
+                                + "{\"type\":\"text\",\"text\":\"k\"}]}]}");
+        assertEquals(
+                List.of(new ChatContent.ToolResult("x", "f", "ok")), r.messages().get(0).content());
+    }
+
+    @Test
+    public void toolMessageErrors() {
+        assertEquals(
+                "messages[0].tool_call_id must be a non-empty string",
+                chatError("{\"messages\":[{\"role\":\"tool\",\"content\":\"t\"}]}"));
+        assertEquals(
+                "messages[0].tool_call_id 'nope' answers no tool call of an earlier assistant"
+                        + " message",
+                chatError(
+                        "{\"messages\":[{\"role\":\"tool\",\"tool_call_id\":\"nope\","
+                                + "\"content\":\"t\"}]}"));
+        assertEquals(
+                "messages[0].tool_calls[0].function.arguments must be a JSON object, as a string",
+                chatError(
+                        "{\"messages\":[{\"role\":\"assistant\",\"tool_calls\":[{\"id\":\"a\","
+                                + "\"function\":{\"name\":\"f\",\"arguments\":\"not json\"}}]}]}"));
+        assertEquals(
+                "messages[0].tool_calls[0].id must be a non-empty string",
+                chatError(
+                        "{\"messages\":[{\"role\":\"assistant\",\"tool_calls\":[{"
+                                + "\"function\":{\"name\":\"f\"}}]}]}"));
+        assertEquals(
+                "messages[0].content: only text parts are supported",
+                chatError(
+                        "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":"
+                                + "\"image_url\",\"image_url\":{\"url\":\"x\"}}]}]}"));
+    }
+
+    // ---- tools and tool_choice -----------------------------------------------------------
+
+    private static final String WEATHER_TOOL =
+            "{\"type\":\"function\",\"function\":{\"name\":\"get_weather\","
+                    + "\"description\":\"Weather in a city\",\"parameters\":{\"type\":\"object\","
+                    + "\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"]}}}";
+
+    @Test
+    public void toolsMapToToolSpecs() {
+        ChatCompletionRequest r =
+                chat(
+                        HI
+                                + ",\"tools\":["
+                                + WEATHER_TOOL
+                                + ",{\"type\":\"function\",\"function\":{\"name\":\"now\"}}]}");
+
+        assertEquals(2, r.tools().size());
+        ToolSpec weather = r.tools().get(0);
+        assertEquals("get_weather", weather.name());
+        assertEquals("Weather in a city", weather.description());
+        assertEquals(
+                Json.parseObject(
+                        "{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},"
+                                + "\"required\":[\"city\"]}"),
+                Json.parseObject(weather.parametersJsonSchema()));
+        assertEquals(
+                new ToolSpec("now", "", OpenAIRequestParser.EMPTY_PARAMETERS), r.tools().get(1));
+        assertEquals(ChatCompletionRequest.ToolChoice.AUTO, r.toolChoice());
+        assertTrue(r.callsTools());
+        assertEquals(r.tools(), r.toInferenceRequest().tools());
+    }
+
+    /** {@code none} keeps the tools away from the model and the reply unparsed. */
+    @Test
+    public void toolChoiceNoneOffersNoTools() {
+        ChatCompletionRequest r =
+                chat(HI + ",\"tools\":[" + WEATHER_TOOL + "],\"tool_choice\":\"none\"}");
+        assertEquals(ChatCompletionRequest.ToolChoice.NONE, r.toolChoice());
+        assertFalse(r.callsTools());
+        assertEquals(List.of(), r.toInferenceRequest().tools());
+        assertEquals(
+                ChatCompletionRequest.ToolChoice.AUTO,
+                chat(HI + ",\"tools\":[" + WEATHER_TOOL + "],\"tool_choice\":\"auto\"}")
+                        .toolChoice());
+        assertFalse("no tools, nothing to call", chat(HI + "}").callsTools());
+    }
+
+    /** Settings that promise a call are refused until constrained decoding can keep the promise. */
+    @Test
+    public void forcedToolChoicesAreNotSupportedYet() {
+        String tools = ",\"tools\":[" + WEATHER_TOOL + "]";
+        assertEquals(
+                "tool_choice 'required' is not supported yet: forcing a tool call needs"
+                        + " constrained decoding, which this server does not do yet. Use 'auto'.",
+                chatError(HI + tools + ",\"tool_choice\":\"required\"}"));
+        assertEquals(
+                "tool_choice naming a function is not supported yet: forcing a call to"
+                        + " 'get_weather' needs constrained decoding, which this server does not"
+                        + " do yet. Use 'auto'.",
+                chatError(
+                        HI
+                                + tools
+                                + ",\"tool_choice\":{\"type\":\"function\","
+                                + "\"function\":{\"name\":\"get_weather\"}}}"));
+        assertEquals(
+                "tool_choice names 'other', which is not in 'tools'",
+                chatError(
+                        HI
+                                + tools
+                                + ",\"tool_choice\":{\"type\":\"function\","
+                                + "\"function\":{\"name\":\"other\"}}}"));
         assertTrue(
-                chatError("{\"messages\":[{\"role\":\"tool\",\"content\":\"t\"}]}")
-                        .startsWith("Malformed request: "));
+                chatError(HI + tools + ",\"tool_choice\":\"sometimes\"}")
+                        .startsWith("tool_choice must be 'none', 'auto', 'required' or"));
+    }
+
+    @Test
+    public void toolErrors() {
+        assertEquals("'tools' must be an array", chatError(HI + ",\"tools\":{}}"));
+        assertEquals(
+                "tools[0].type must be 'function'",
+                chatError(HI + ",\"tools\":[{\"type\":\"code_interpreter\"}]}"));
+        assertEquals(
+                "tools[0].function.name must be a non-empty string",
+                chatError(HI + ",\"tools\":[{\"type\":\"function\",\"function\":{}}]}"));
+        assertEquals(
+                "tools[0].function.parameters must be a JSON Schema object",
+                chatError(
+                        HI
+                                + ",\"tools\":[{\"type\":\"function\",\"function\":"
+                                + "{\"name\":\"f\",\"parameters\":[]}}]}"));
+        assertEquals(
+                "tools: 'get_weather' is declared twice",
+                chatError(HI + ",\"tools\":[" + WEATHER_TOOL + "," + WEATHER_TOOL + "]}"));
     }
 
     /** Mistyped scalars take their defaults rather than failing the request. */
