@@ -27,6 +27,10 @@ import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.stream.Stream;
 
 /**
@@ -101,20 +105,65 @@ final class OpenAiStreamClient {
                         .header("Accept", "text/event-stream")
                         .POST(HttpRequest.BodyPublishers.ofString(BenchJson.write(body(r))))
                         .build();
+        HttpResponse<Stream<String>> response = null;
+        FutureTask<RequestOutput> bodyTask = null;
         try {
-            HttpResponse<Stream<String>> response =
-                    http.send(request, HttpResponse.BodyHandlers.ofLines());
-            try (Stream<String> lines = response.body()) {
-                if (response.statusCode() != 200) {
-                    String text = String.join("\n", lines.limit(20).toList());
-                    return RequestOutput.failed(
-                            "HTTP " + response.statusCode() + ": " + text,
-                            r.estimatedPromptTokens(),
-                            startSeconds,
-                            seconds(start));
-                }
-                return read(lines.iterator(), r, start, startSeconds);
+            response = http.send(request, HttpResponse.BodyHandlers.ofLines());
+            HttpResponse<Stream<String>> received = response;
+            bodyTask =
+                    new FutureTask<>(
+                            () -> {
+                                try (Stream<String> lines = received.body()) {
+                                    if (received.statusCode() != 200) {
+                                        String text = String.join("\n", lines.limit(20).toList());
+                                        return RequestOutput.failed(
+                                                "HTTP " + received.statusCode() + ": " + text,
+                                                r.estimatedPromptTokens(),
+                                                startSeconds,
+                                                seconds(start));
+                                    }
+                                    return read(lines.iterator(), r, start, startSeconds);
+                                }
+                            });
+            Thread.ofVirtual().start(bodyTask);
+            long remainingNanos = timeout.toNanos() - (System.nanoTime() - start);
+            return bodyTask.get(Math.max(0, remainingNanos), TimeUnit.NANOSECONDS);
+        } catch (TimeoutException e) {
+            if (bodyTask != null) {
+                bodyTask.cancel(true);
             }
+            if (response != null) {
+                try {
+                    response.body().close();
+                } catch (RuntimeException ignored) {
+                    // Closing a timed-out body is best effort; the timeout is the request result.
+                }
+            }
+            return RequestOutput.failed(
+                    "request exceeded --timeout of " + timeout,
+                    r.estimatedPromptTokens(),
+                    startSeconds,
+                    seconds(start));
+        } catch (InterruptedException e) {
+            if (bodyTask != null) {
+                bodyTask.cancel(true);
+            }
+            if (response != null) {
+                response.body().close();
+            }
+            Thread.currentThread().interrupt();
+            return RequestOutput.failed(
+                    "interrupted while reading the response body",
+                    r.estimatedPromptTokens(),
+                    startSeconds,
+                    seconds(start));
+        } catch (ExecutionException e) {
+            Throwable cause = e.getCause();
+            return RequestOutput.failed(
+                    cause == null ? e.toString() : cause.toString(),
+                    r.estimatedPromptTokens(),
+                    startSeconds,
+                    seconds(start));
         } catch (Exception e) {
             return RequestOutput.failed(
                     e.getMessage() == null
@@ -224,9 +273,14 @@ final class OpenAiStreamClient {
                 && !choices.isEmpty()
                 && choices.get(0) instanceof Map<?, ?> choice) {
             if (chat) {
-                if (choice.get("delta") instanceof Map<?, ?> delta
-                        && delta.get("content") instanceof String s) {
-                    text = s;
+                if (choice.get("delta") instanceof Map<?, ?> delta) {
+                    StringBuilder content = new StringBuilder();
+                    appendString(content, delta.get("content"));
+                    appendString(content, delta.get("reasoning_content"));
+                    appendString(content, delta.get("reasoning"));
+                    if (!content.isEmpty()) {
+                        text = content.toString();
+                    }
                 }
             } else if (choice.get("text") instanceof String s) {
                 text = s;
@@ -243,6 +297,12 @@ final class OpenAiStreamClient {
             }
         }
         return new Chunk(text, prompt, completion, null);
+    }
+
+    private static void appendString(StringBuilder target, Object value) {
+        if (value instanceof String text && !text.isEmpty()) {
+            target.append(text);
+        }
     }
 
     private static double seconds(long start) {

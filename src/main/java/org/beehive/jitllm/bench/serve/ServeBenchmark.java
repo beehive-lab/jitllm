@@ -27,6 +27,7 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Random;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -78,7 +79,10 @@ public final class ServeBenchmark {
                         Duration.ofSeconds(config.timeoutSeconds()));
 
         for (int w = 0; w < config.warmupRequests(); w++) {
-            RequestOutput out = client.send(requests.get(0), System.nanoTime());
+            RequestOutput out =
+                    client.send(
+                            warmupRequest(config, requests.get(w % requests.size()), w),
+                            System.nanoTime());
             if (!out.success()) {
                 throw new IOException(
                         "warmup request to "
@@ -166,6 +170,14 @@ public final class ServeBenchmark {
         ServeMetrics metrics =
                 ServeMetrics.compute(outputs, duration, config.percentiles(), config.goodputMs());
         return new ServeResult(config, model, startedAt, metrics, outputs, server);
+    }
+
+    private static SampleRequest warmupRequest(
+            ServeConfig config, SampleRequest example, int warmupIndex) {
+        int promptTokens = Math.max(1, example.estimatedPromptTokens());
+        Random rng = new Random(config.seed() ^ 0x2f14_6ad7_49c3_8b21L ^ warmupIndex);
+        return new SampleRequest(
+                null, Datasets.words(rng, promptTokens), promptTokens, example.outputLen());
     }
 
     static List<SampleRequest> dataset(ServeConfig c) throws IOException {

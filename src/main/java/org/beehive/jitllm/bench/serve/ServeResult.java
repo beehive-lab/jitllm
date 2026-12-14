@@ -177,7 +177,7 @@ public final class ServeResult {
         if (parent != null) {
             Files.createDirectories(parent);
         }
-        Files.writeString(path, BenchJson.writePretty(json()), StandardCharsets.UTF_8);
+        Files.writeString(path, BenchJson.write(json()) + "\n", StandardCharsets.UTF_8);
     }
 
     private Map<String, Object> benchmark() {

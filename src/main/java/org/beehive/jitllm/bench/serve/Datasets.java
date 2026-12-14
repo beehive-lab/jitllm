@@ -279,8 +279,9 @@ final class Datasets {
      * A ShareGPT file (a JSON list of {@code {"conversations": [{"from", "value"}, ...]}}): the
      * first turn is the prompt and the second sets the output length, unless {@code
      * outputLenOverride} is positive. Shuffled with the seed, like vLLM; conversations with fewer
-     * than two turns, or a prompt or reply under 4 estimated tokens, are skipped; the rest repeat
-     * when the file has fewer than {@code numPrompts}.
+     * than two turns, a prompt or reply under 4 estimated tokens, a prompt over 1024 estimated
+     * tokens, or a prompt plus output over 2048 estimated tokens, are skipped; the rest repeat when
+     * the file has fewer than {@code numPrompts}.
      */
     static List<SampleRequest> shareGpt(
             Path path, int numPrompts, int outputLenOverride, int sharedPrefixLen, long seed)
@@ -308,13 +309,17 @@ final class Datasets {
             if (valid.size() >= numPrompts) {
                 break;
             }
-            int in = estimateTokens(pair[0]);
+            int promptIn = estimateTokens(pair[0]);
+            int in = promptIn + sharedPrefixLen;
             int replyLen = estimateTokens(pair[1]);
             int o = outputLenOverride > 0 ? outputLenOverride : replyLen;
-            if (in < 4 || (outputLenOverride <= 0 && replyLen < 4)) {
+            if (promptIn < 4
+                    || (outputLenOverride <= 0 && replyLen < 4)
+                    || in > 1024
+                    || in + o > 2048) {
                 continue;
             }
-            valid.add(new SampleRequest(prefix, pair[0], in + sharedPrefixLen, o));
+            valid.add(new SampleRequest(prefix, pair[0], in, o));
         }
         if (valid.isEmpty()) {
             throw new IllegalArgumentException(path + ": no usable conversations");

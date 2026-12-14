@@ -52,7 +52,7 @@ public final class BenchServeCommand {
         try {
             result =
                     ServeBenchmark.run(config, line -> System.err.println("[bench serve] " + line));
-        } catch (java.io.IOException e) {
+        } catch (java.io.IOException | IllegalArgumentException e) {
             System.err.println("jitllm bench serve: " + e.getMessage());
             return 1;
         }

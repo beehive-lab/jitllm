@@ -83,7 +83,8 @@ public record ServeConfig(
               --seed N                   seed for prompts and arrivals (0)
               --warmup-requests N        untimed requests sent first (1)
               --ignore-eos               send ignore_eos (vLLM honours it; other servers may not)
-              --timeout S                seconds to wait for response headers (600)
+              --timeout S                maximum seconds for the whole request, including the stream body
+                                         (600)
             Report:
               --percentiles P[,P...]     percentiles to report (99)
               --goodput KEY:MS ...       SLOs for goodput: ttft, tpot and/or e2el in ms
@@ -213,7 +214,7 @@ public record ServeConfig(
                                                 ? Double.POSITIVE_INFINITY
                                                 : number(a, v);
                         case "--max-concurrency" -> concurrency = positive(a, v, 1);
-                        case "--seed" -> seed = (long) number(a, v);
+                        case "--seed" -> seed = longInteger(a, v);
                         case "--warmup-requests" -> warmup = positive(a, v, 0);
                         case "--timeout" -> timeout = positive(a, v, 1);
                         case "--percentiles", "--metric-percentiles" ->
@@ -334,6 +335,14 @@ public record ServeConfig(
             return Double.parseDouble(v);
         } catch (NumberFormatException e) {
             throw new UsageException(option + " expects a number, got '" + v + "'");
+        }
+    }
+
+    private static long longInteger(String option, String v) {
+        try {
+            return Long.parseLong(v);
+        } catch (NumberFormatException e) {
+            throw new UsageException(option + " expects an integer, got '" + v + "'");
         }
     }
 
