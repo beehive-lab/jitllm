@@ -207,6 +207,28 @@ public class NativeLibrarySupportTest {
                         .isPresent());
     }
 
+    @Test
+    public void qwen3AndLlamaBatchedPrefillIsAdmittedOnHipOtherFamiliesAreNot() {
+        assertEquals(
+                Optional.empty(),
+                check("qwen3", DataType.F16, ExecutionMode.BATCH_PREFILL_DECODE, BackendId.HIP, true));
+        assertEquals(
+                Optional.empty(),
+                check("qwen3", DataType.Q8_0, ExecutionMode.BATCH_PREFILL_DECODE, BackendId.HIP, true));
+        assertTrue(
+                check("qwen3", DataType.F16, ExecutionMode.BATCH_PREFILL_DECODE, BackendId.HIP, false)
+                        .isPresent());
+        assertEquals(
+                Optional.empty(),
+                check("llama", DataType.F16, ExecutionMode.BATCH_PREFILL_DECODE, BackendId.HIP, true));
+        assertEquals(
+                Optional.empty(),
+                check("llama", DataType.Q8_0, ExecutionMode.BATCH_PREFILL_DECODE, BackendId.HIP, true));
+        assertTrue(
+                check("mistral", DataType.F16, ExecutionMode.BATCH_PREFILL_DECODE, BackendId.HIP, true)
+                        .isPresent());
+    }
+
     // ── Metal: each provider declares what its MLX prefill implements ──────────
 
     @Test

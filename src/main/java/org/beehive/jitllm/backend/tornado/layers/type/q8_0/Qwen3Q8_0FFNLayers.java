@@ -17,6 +17,7 @@
  */
 package org.beehive.jitllm.backend.tornado.layers.type.q8_0;
 
+import org.beehive.jitllm.backend.tornado.device.TornadoDevices;
 import org.beehive.jitllm.backend.tornado.kernels.Qwen3Kernels;
 import org.beehive.jitllm.backend.tornado.kernels.Qwen3PagedKvKernels;
 import org.beehive.jitllm.backend.tornado.kernels.TransformerComputeKernelsLayered;
@@ -37,6 +38,7 @@ import org.beehive.jitllm.inference.state.Qwen3State;
 import org.beehive.jitllm.inference.state.State;
 import org.beehive.jitllm.inference.weights.tornado.Qwen3TornadoWeights;
 import org.beehive.jitllm.model.qwen3.Qwen3Configuration;
+import org.beehive.jitllm.runtime.backend.BackendId;
 import org.beehive.jitllm.runtime.tensor.DataType;
 import uk.ac.manchester.tornado.api.GridScheduler;
 import uk.ac.manchester.tornado.api.TaskGraph;
@@ -83,10 +85,24 @@ public class Qwen3Q8_0FFNLayers
     private final boolean useWarpMatmul = SchedulerDetectionService.isWarpShuffleSupported();
 
     /**
-     * Lanes per output row for the packed projections: a multiple of 32. One warp covers a
-     * 1024-wide row with a block per lane.
+     * Lanes per output row for the packed projections: a multiple of 32, from {@code
+     * jitllm.q8_0.packedLocal}. One warp covers a 1024-wide row with a block per lane elsewhere; on
+     * HIP four warps share a row, which keeps more loads in flight on 2048-wide and wider rows
+     * (Qwen3-1.7B decode 184 to 201 tok/s and 4B 102 to 107 on an R9700, 0.6B unchanged).
      */
-    private static final int PACKED_LOCAL = 32;
+    private static final int PACKED_LOCAL = packedLocal();
+
+    private static int packedLocal() {
+        BackendId backend;
+        try {
+            backend = TornadoDevices.target().backend();
+        } catch (RuntimeException | LinkageError e) {
+            backend = null;
+        }
+        int fallback = BackendId.of("hip").equals(backend) ? 128 : 32;
+        int lanes = Integer.getInteger("jitllm.q8_0.packedLocal", fallback);
+        return Math.max(32, Math.min(256, lanes)) & ~31;
+    }
 
     /** The per-weight projections of a layer that is not entirely Q8_0. */
     private final QuantizedProjections projections;
@@ -525,7 +541,7 @@ public class Qwen3Q8_0FFNLayers
                         state.workspace.wrapBlockTable,
                         state.kvBlockCfg,
                         state.kvBlockStride, // context length
-                        attentionSplits); // number of KV splits per head
+                        laneAttention(nEmbdHead) ? LaneAttentionPolicy.splitsArgument(attentionSplits, nEmbdHead) : attentionSplits); // number of KV splits per head
             } else {
                 unifiedLayer.task(
                         tp + "attention",

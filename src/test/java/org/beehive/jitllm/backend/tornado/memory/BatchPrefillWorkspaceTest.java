@@ -161,6 +161,29 @@ public class BatchPrefillWorkspaceTest {
     }
 
     @Test
+    public void aKnownBudgetKeepsCopiesBeyondTheAllowanceResident() {
+        // A 4B Q8_0 model's projections: about 3.6 billion weights, 7.2 GB once decoded, past the
+        // backend's fixed allowance.
+        long weights = 3_600_000_000L;
+        assertTrue(FP16Projections.residentBytes(weights) > FP16Projections.RESIDENT_BYTES);
+        BatchPrefillWorkspace workspace =
+                new BatchPrefillWorkspace(weights, 2 * weights, 200L << 20);
+        ExecutionPolicy backend = batched(DecodedProjections.BACKEND);
+        long others = 6L << 30;
+        long budget = 28L << 30;
+        assertTrue(
+                TornadoMemoryModel.residentDecodedProjections(
+                        backend, workspace, others, budget, 1));
+        // Without a budget, the allowance decides.
+        assertFalse(
+                TornadoMemoryModel.residentDecodedProjections(backend, workspace, others, 0, 1));
+        // A budget without room for the copies keeps the per-chunk scratch.
+        assertFalse(
+                TornadoMemoryModel.residentDecodedProjections(
+                        backend, workspace, others, 12L << 30, 1));
+    }
+
+    @Test
     public void thePlanChargesTheWorkspaceOncePerSession() {
         ExecutionPolicy backend = batched(DecodedProjections.BACKEND);
         BatchPrefillWorkspace workspace = llamaQ8(backend);
