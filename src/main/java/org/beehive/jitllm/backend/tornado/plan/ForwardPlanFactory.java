@@ -23,6 +23,8 @@ import org.beehive.jitllm.inference.state.State;
 import org.beehive.jitllm.model.Model;
 import org.beehive.jitllm.model.ModelType;
 import org.beehive.jitllm.runtime.tensor.DataType;
+import uk.ac.manchester.tornado.api.TornadoExecutionPlan;
+import uk.ac.manchester.tornado.api.enums.TornadoVMBackendType;
 
 // @formatter:off
 /**
@@ -80,6 +82,22 @@ public class ForwardPlanFactory {
     }
 
     // ── Pipeline stages ───────────────────────────────────────────────────────
+
+    /**
+     * {@code plan} with the CUDA compiler options {@code model}'s family asks for, if any: see
+     * {@link TornadoPlanProvider#cudaCompilerFlags}. Other backends ignore them.
+     */
+    public static TornadoExecutionPlan withFamilyCompilerFlags(
+            TornadoExecutionPlan plan, Model model) {
+        String flags =
+                TornadoPlanRegistry.provider(model)
+                        .map(TornadoPlanProvider::cudaCompilerFlags)
+                        .orElse(null);
+        if (flags != null) {
+            plan.withCompilerFlags(TornadoVMBackendType.CUDA, flags);
+        }
+        return plan;
+    }
 
     /**
      * The multiple {@code model}'s inner stage boundaries fall on: see {@link TornadoPlanProvider}.
