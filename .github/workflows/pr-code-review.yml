@@ -133,7 +133,9 @@ jobs:
           ]
           open(props_path, "w").write("\n".join(props) + "\n")
           EOF
-          mvn -B -q package -DskipTests
+          # The runner has no Maven of its own: use jitllm's wrapper (from main), which reads its
+          # settings from its own directory, so it builds the sample from here.
+          "$GITHUB_WORKSPACE/mvnw" -B -q package -DskipTests
           compgen -G "target/quarkus-app/lib/main/io.quarkiverse.langchain4j.quarkus-langchain4j-ollama-*.jar" > /dev/null \
             || { echo "::error::the reviewer was not built on the Ollama provider"; ls target/quarkus-app/lib/main; exit 1; }
           echo "REVIEWER_JAR=$PWD/target/quarkus-app/quarkus-run.jar" >> "$GITHUB_ENV"
