@@ -77,7 +77,8 @@ runs:
         RESULTS="${RUNNER_TEMP}/standalone-results.tsv"
         RUN_LOG="$(mktemp)"
 
-        # Backend (opencl/cuda/metal) is auto-detected from $TORNADOVM_HOME/etc/tornado.backend
+        # The backend is asked for explicitly: with TornadoVM from Maven Central the launcher
+        # would otherwise pick CUDA on a machine that also has OpenCL.
         # Bounded, and bounded in Python rather than with `timeout`, which stock macOS does
         # not ship. A row that hangs used to consume the entire job: the Metal leg was
         # cancelled at its wall clock every time, so that backend produced no results table
@@ -90,7 +91,7 @@ runs:
         if [ "${{ inputs.backend }}" = "metal" ]; then KV_FLAGS="--fp32-kv-cache"; fi
         set +e
         python3 - "$RUN_LOG" ${{ inputs.timeout_minutes }} \
-          ./jitllm --gpu -v $KV_FLAGS \
+          ./jitllm --gpu -v --${{ inputs.backend }} $KV_FLAGS \
           --model $MODELS_DIR/${{ inputs.model_file }} \
           --prompt "${{ inputs.prompt }}" \
           -c ${{ inputs.max_tokens }} \
@@ -211,10 +212,11 @@ runs:
         fi
 
         # The requested backend is a matrix label, not evidence. Assert what actually executed:
-        # jitllm prints the backend it resolved from $TORNADOVM_HOME/etc/tornado.backend (under
-        # -v, which the run above passes), and RunMetrics records the execution path the run
-        # itself took.
-        if ! grep -qE "Detected TornadoVM backend: ${{ inputs.backend }}\b" "$RUN_LOG"; then
+        # jitllm prints the backend it resolved (under -v, which the run above passes) -- from
+        # target/tornadovm, "TornadoVM <v> from Maven Central (...) - using <backend> (...)", or
+        # from an SDK, "Detected TornadoVM backend: <backend>" -- and RunMetrics records the
+        # execution path the run itself took.
+        if ! grep -qE "(Detected TornadoVM backend: ${{ inputs.backend }}\b|from Maven Central .* - using ${{ inputs.backend }} \()" "$RUN_LOG"; then
           echo "::error::$ROW_LABEL requested backend '${{ inputs.backend }}' but the run did not report resolving it"
           record "WRONG-BACKEND" "requested ${{ inputs.backend }}"
           exit 0

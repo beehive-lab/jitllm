@@ -31,7 +31,8 @@ env:
 jobs:
   accel-tests:
     if: github.repository == 'beehive-lab/jitllm'
-    runs-on: [self-hosted, Linux]
+    # X64: caprica (Linux ARM64) runs the AI review only.
+    runs-on: [self-hosted, Linux, X64]
     timeout-minutes: 360
 
     steps:

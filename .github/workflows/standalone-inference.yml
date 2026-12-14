@@ -10,10 +10,6 @@ on:
       backend:
         required: true
         type: string
-      tornadovm_ref:
-        description: 'The exact TornadoVM commit the calling workflow resolved (40 hex)'
-        required: true
-        type: string
       runner_os:
         description: 'macOS or Linux, as the self-hosted runner label'
         required: true
@@ -30,8 +26,14 @@ env:
 
 jobs:
   run:
-    runs-on: ${{ fromJSON(format('["self-hosted","{0}"]', inputs.runner_os)) }}
+    # Linux asks for X64 too: caprica (Linux ARM64) runs the AI review only.
+    runs-on: ${{ fromJSON(format('["self-hosted","{0}","{1}"]', inputs.runner_os, inputs.runner_os == 'Linux' && 'X64' || 'ARM64')) }}
     timeout-minutes: ${{ inputs.timeout_minutes }}
+    # TornadoVM from Maven Central, staged by the build in target/tornadovm: no SDK, whatever the
+    # runner's own environment exports.
+    env:
+      TORNADOVM_HOME: ''
+      MAVEN_ARGS: ''
 
     steps:
       - name: Checkout jitllm
@@ -44,19 +46,16 @@ jobs:
         with:
           java_version: ${{ env.JAVA_VERSION }}
 
-      - name: Setup TornadoVM
-        uses: ./.github/actions/setup-tornadovm
-        with:
-          ref: ${{ inputs.tornadovm_ref }}
-          backend: ${{ inputs.backend }}
-          jdk: '21'
-
       # Built here rather than inherited from the build job's workspace. The build matrix
       # compiles both JDK lines on the same self-hosted runner, so whatever is left in
       # target/ belongs to whichever cell finished last -- and a JDK 25 target/ under a
       # JDK 21 run fails with UnsupportedClassVersionError halfway through the matrix.
       - name: Build jitllm
-        run: ./mvnw -q clean install -DskipTests
+        run: |
+          set -euo pipefail
+          ./mvnw -q clean install -DskipTests
+          # The TornadoVM the rows ran with, for their metrics (run-inference records it)
+          echo "TORNADOVM_RUNTIME_ID=$(sed -n 's/^tornadovm.artifact.version=//p' target/tornadovm/tornadovm.properties)" >> "$GITHUB_ENV"
 
       # RUNNER_TEMP survives between runs on a self-hosted runner, so the results file and the
       # metrics sidecars accumulate. A later run then judges rows recorded by an earlier one:

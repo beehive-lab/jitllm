@@ -66,8 +66,9 @@ public class SseParserTest {
         assertEquals(6, e.size());
         assertEquals("[DONE]", e.get(5));
 
+        // The opening role chunk carries no text: it must not count as the first token.
         OpenAiStreamClient.Chunk role = OpenAiStreamClient.parseChunk(e.get(0), true);
-        assertEquals("", role.text());
+        assertNull(role.text());
         OpenAiStreamClient.Chunk hel = OpenAiStreamClient.parseChunk(e.get(1), true);
         assertEquals("Hel", hel.text());
         assertEquals(-1, hel.completionTokens());
