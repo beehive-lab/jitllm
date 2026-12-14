@@ -124,6 +124,36 @@ public record Gemma4Configuration(
         return max;
     }
 
+    @Override
+    public int keyValueAddressingWidth() {
+        return maxKeyValueDim();
+    }
+
+    /** Each layer that owns a cache at its own width; the shared layers reuse one and add none. */
+    @Override
+    public long keyValueElementsPerPosition() {
+        long total = 0;
+        for (int l = 0; l < numberOfLayers; l++) {
+            if (hasOwnKv(l)) total += keyValueDim(l);
+        }
+        return total;
+    }
+
+    @Override
+    public int widestFeedForwardLength() {
+        return maxFeedForwardLength();
+    }
+
+    @Override
+    public int widestHeadSize() {
+        return maxHeadDim();
+    }
+
+    @Override
+    public int queryWidth() {
+        return numberOfHeads * maxHeadDim();
+    }
+
     /** Whether the model carries per-layer input embeddings (E2B does; the 31B does not). */
     public boolean hasPerLayerEmbeddings() {
         return embeddingLengthPerLayer > 0;
@@ -155,7 +185,8 @@ public record Gemma4Configuration(
     @Override
     public int kvDim() {
         throw new UnsupportedOperationException(
-                "Gemma4 has per-layer head dimensions; use headDim(layer) * numberOfKeyValueHeads().");
+                "Gemma4 has per-layer head dimensions; use headDim(layer) *"
+                        + " numberOfKeyValueHeads().");
     }
 
     @Override

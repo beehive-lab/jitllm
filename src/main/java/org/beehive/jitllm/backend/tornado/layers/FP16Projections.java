@@ -20,6 +20,7 @@ package org.beehive.jitllm.backend.tornado.layers;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import org.beehive.jitllm.backend.tornado.device.TornadoDevices;
 import org.beehive.jitllm.backend.tornado.kernels.Qwen35MMAKernels;
 import org.beehive.jitllm.backend.tornado.kernels.TransformerBatchPrefillKernels;
 import org.beehive.jitllm.backend.tornado.kernels.TransformerComputeKernelsIQ4_XS;
@@ -32,6 +33,7 @@ import org.beehive.jitllm.backend.tornado.kernels.TransformerComputeKernelsQ6_K;
 import org.beehive.jitllm.backend.tornado.plan.prepacking.WeightPrepacking;
 import org.beehive.jitllm.backend.tornado.scheduling.WorkerGridFactory;
 import org.beehive.jitllm.backend.tornado.tensor.TornadoTensor;
+import org.beehive.jitllm.runtime.backend.BackendId;
 import org.beehive.jitllm.runtime.policy.ExecutionPolicy;
 import org.beehive.jitllm.runtime.tensor.DataType;
 import uk.ac.manchester.tornado.api.GridScheduler;
@@ -89,8 +91,8 @@ public final class FP16Projections {
 
     /**
      * The FP16 bytes up to which the backend keeps every projection decoded when the policy leaves
-     * it the choice. A load that knows its budget resolves the choice against it first ({@code
-     * TornadoMemoryModel.resolveDecodedProjections}).
+     * it the choice and no budget is known. A load that knows its budget resolves the choice
+     * against the budget alone ({@code MemoryPreflight.resolveDecodedProjections}).
      */
     public static final long RESIDENT_BYTES = 6L << 30;
 
@@ -219,6 +221,57 @@ public final class FP16Projections {
             int m,
             int k,
             TornadoTensor... ws) {
+        if (perWeightNative(ws)) {
+            // F16 weights need no decode: each goes through the library as it is, into its own
+            // columns of c, instead of being copied into the scratch beside the others first.
+            int rows = 0;
+            for (TornadoTensor w : ws) {
+                rows += Math.toIntExact(elements(w) / k);
+            }
+            int column = 0;
+            for (int i = 0; i < ws.length; i++) {
+                int n = Math.toIntExact(elements(ws[i]) / k);
+                gemm.gemmInto(
+                        layer,
+                        i == 0 ? task : task + "Part" + i,
+                        a,
+                        ws[i].asHalfFloatArray(),
+                        c,
+                        m,
+                        n,
+                        k,
+                        rows,
+                        column);
+                column += n;
+            }
+            return;
+        }
+        // Q8_0 weights go to the fragment GEMM as they are, resident copies or not: reading the
+        // blocks costs less than reading a decoded copy, and no copy is made.
+        if (q8InKernel(ws, k)) {
+            int n0 = Math.toIntExact(elements(ws[0]) / k);
+            int n1 = ws.length > 1 ? Math.toIntExact(elements(ws[1]) / k) : 0;
+            int columns = 0;
+            for (TornadoTensor w : ws) {
+                columns += Math.toIntExact(elements(w) / k);
+            }
+            if (gemm.q8Fragments(m, columns, k)) {
+                gemm.gemmQ8(
+                        layer,
+                        task,
+                        a,
+                        ws[0].asByteArray(),
+                        ws[ws.length > 1 ? 1 : 0].asByteArray(),
+                        ws[ws.length - 1].asByteArray(),
+                        n0,
+                        n1,
+                        c,
+                        m,
+                        columns,
+                        k);
+                return;
+            }
+        }
         HalfFloatArray b = contiguousScratch;
         int flag = 0;
         if (resident) {
@@ -367,6 +420,64 @@ public final class FP16Projections {
             markTasks.add(layer.getTaskGraphName() + "." + mark);
         }
         gemm.gemm(layer, task, a, b, c, m, offset / k, k);
+    }
+
+    /**
+     * {@code -Djitllm.prefill.q8InKernel=false}: decode per-chunk Q8_0 weights into the scratch first
+     * instead of inside the fragment GEMM.
+     */
+    private static final boolean Q8_IN_KERNEL =
+            !"false".equalsIgnoreCase(System.getProperty("jitllm.prefill.q8InKernel"));
+
+    // @formatter:off
+    /**
+     * Whether the weights go to {@link SplitKGemm#gemmQ8} as they are: one to
+     * three Q8_0 tensors of whole 128-row tiles over whole Q8_0 blocks, none prepacked. The kernel
+     * reads 34 bytes per 32 weights where the FP16 GEMM reads 64 from a resident copy or from a
+     * scratch decoded per chunk (Mistral-7B Q8_0 pp2048 on an R9700: 4703 tok/s against 4455
+     * resident and 2908 per chunk).
+     */
+    // @formatter:on
+    private boolean q8InKernel(TornadoTensor[] ws, int k) {
+        if (!Q8_IN_KERNEL || ws.length > 3 || k % 32 != 0) {
+            return false;
+        }
+        for (TornadoTensor w : ws) {
+            if (w.dataType() != DataType.Q8_0
+                    || prepacking.prepacked(w)
+                    || (elements(w) / k) % 128 != 0) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * On HIP, F16 weights multiplied by the native GEMM without a resident copy go one GEMM per
+     * weight rather than through the per-chunk copy; {@code -Djitllm.prefill.f16PerWeightGemm=false}
+     * restores the copy.
+     */
+    private static final boolean PER_WEIGHT_F16 =
+            !"false".equals(System.getProperty("jitllm.prefill.f16PerWeightGemm"));
+
+    private boolean perWeightNative(TornadoTensor... ws) {
+        if (resident || !PER_WEIGHT_F16 || !gemm.nativeGemm() || !hip()) {
+            return false;
+        }
+        for (TornadoTensor w : ws) {
+            if (w.dataType() != DataType.F16 || prepacking.prepacked(w)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static boolean hip() {
+        try {
+            return BackendId.HIP.equals(TornadoDevices.target().backend());
+        } catch (RuntimeException | LinkageError e) {
+            return false;
+        }
     }
 
     /** Whether {@code w}'s type has only the decode-once FP16 decoder. */

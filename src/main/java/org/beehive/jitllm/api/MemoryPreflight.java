@@ -26,6 +26,9 @@ import org.beehive.jitllm.backend.tornado.plan.TornadoPlanRegistry;
 import org.beehive.jitllm.backend.tornado.plan.prepacking.WeightPrepacking;
 import org.beehive.jitllm.model.Configuration;
 import org.beehive.jitllm.model.loader.ModelLoader;
+import org.beehive.jitllm.runtime.memory.ContextFit;
+import org.beehive.jitllm.runtime.memory.KeyValueAddressing;
+import org.beehive.jitllm.runtime.memory.KeyValueReservation;
 import org.beehive.jitllm.runtime.memory.MemoryPlan;
 import org.beehive.jitllm.runtime.model.ArchitectureId;
 import org.beehive.jitllm.runtime.policy.ExecutionPolicy;
@@ -43,6 +46,48 @@ import org.beehive.jitllm.runtime.tensor.DataType;
 final class MemoryPreflight {
 
     private MemoryPreflight() {}
+
+    /**
+     * The longest context this file can be loaded with under {@code options}: the model's own
+     * window, unless one sequence's key/value array cannot address it, or the plan for it does not
+     * fit the configured memory budget. Metadata only, like the plan: nothing is loaded.
+     *
+     * <p>The budget bound is a search over whole key/value blocks for the longest context whose
+     * plan {@link #fits}; with no budget set every context fits and only the other two bounds
+     * apply. {@code options.maxConcurrentSessions()} counts: every session holds its own cache.
+     */
+    static ContextFit largestFittingContext(Path modelFile, ModelOptions options)
+            throws IOException {
+        Configuration config = ModelLoader.describe(modelFile, -1).configuration();
+        int block = KeyValueReservation.BLOCK_SIZE_TOKENS;
+        int own = config.contextLength();
+        int addressable =
+                KeyValueAddressing.largestPrivateContext(
+                        config.keyValueLayerCount(), config.keyValueAddressingWidth(), block);
+        int ceiling = Math.min(own, addressable);
+        var limit = ceiling < own ? ContextFit.Limit.ADDRESSING : ContextFit.Limit.MODEL;
+        ExecutionPolicy policy = options.executionPolicy();
+        if (configuredBudgetBytes() > 0 && !fits(modelFile, ceiling, options, policy)) {
+            // The largest whole number of blocks that fits; at least one block, so a model that
+            // cannot fit at all still loads and fails with the allocator's own message.
+            int lo = 1;
+            int hi = Math.max(1, ceiling / block);
+            while (lo < hi) {
+                int mid = lo + (hi - lo + 1) / 2;
+                if (fits(modelFile, mid * block, options, policy)) {
+                    lo = mid;
+                } else {
+                    hi = mid - 1;
+                }
+            }
+            ceiling = lo * block;
+            limit = ContextFit.Limit.MEMORY_BUDGET;
+        }
+        // Round long contexts down to whole thousands of tokens: 74,880 reads as 74k, and nothing
+        // is lost that a person would choose.
+        int chosen = ceiling >= 4096 && ceiling < own ? ceiling / 1024 * 1024 : ceiling;
+        return new ContextFit(chosen, own, addressable, limit);
+    }
 
     /** The predicted plan for this file and these options. Reads descriptors, not tensor data. */
     static MemoryPlan plan(Path modelFile, int contextLength, ModelOptions options)
@@ -98,9 +143,9 @@ final class MemoryPreflight {
         return ModelLoader.prepackedProjectionBytes(modelFile, prepacked);
     }
 
-    private static org.beehive.jitllm.runtime.memory.KeyValueReservation keyValueReservation(
+    private static KeyValueReservation keyValueReservation(
             ModelLoader.Description model, Path modelFile, ModelOptions options) {
-        return new org.beehive.jitllm.runtime.memory.KeyValueReservation(
+        return new KeyValueReservation(
                 options.maxConcurrentSessions(),
                 DelegatingModel.attachesSharedPool(
                         model.configuration().supportsSharedKvStorage(),
@@ -109,7 +154,7 @@ final class MemoryPreflight {
                                 model.architecture(),
                                 loadedWeightType(modelFile),
                                 options.executionPolicy())),
-                org.beehive.jitllm.runtime.memory.KeyValueReservation.BLOCK_SIZE_TOKENS,
+                KeyValueReservation.BLOCK_SIZE_TOKENS,
                 options.storageOptions().usesFp16KeyValueCache());
     }
 

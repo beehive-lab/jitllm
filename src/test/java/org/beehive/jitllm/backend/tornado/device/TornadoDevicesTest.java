@@ -138,6 +138,35 @@ public class TornadoDevicesTest {
     }
 
     @Test
+    public void hipGrantsNothingUntilAskedThenExactlyWhatIsAsked() {
+        uk.ac.manchester.tornado.api.enums.TornadoVMBackendType hip;
+        try {
+            hip = uk.ac.manchester.tornado.api.enums.TornadoVMBackendType.valueOf("HIP");
+        } catch (IllegalArgumentException noHipBackendInThisTornadoVM) {
+            return;
+        }
+        String saved = System.getProperty("jitllm.hip.capabilities");
+        try {
+            System.clearProperty("jitllm.hip.capabilities");
+            var plain = TornadoDevices.capabilitiesOf(hip, "AMD HIP", "gfx942");
+            assertFalse(plain.supports(DeviceCapability.TENSOR_CORE_MMA));
+            assertFalse(plain.supports(DeviceCapability.PACKED_INTEGER_DOT));
+            assertFalse(plain.supports(DeviceCapability.SHUFFLE_REDUCED_FP16_GEMV));
+            System.setProperty("jitllm.hip.capabilities", "tensor-core-mma, packed-integer-dot");
+            var granted = TornadoDevices.capabilitiesOf(hip, "AMD HIP", "gfx942");
+            assertTrue(granted.supports(DeviceCapability.TENSOR_CORE_MMA));
+            assertTrue(granted.supports(DeviceCapability.PACKED_INTEGER_DOT));
+            assertFalse(granted.supports(DeviceCapability.INT8_TENSOR_CORE_MMA));
+        } finally {
+            if (saved == null) {
+                System.clearProperty("jitllm.hip.capabilities");
+            } else {
+                System.setProperty("jitllm.hip.capabilities", saved);
+            }
+        }
+    }
+
+    @Test
     public void warpShuffleSupportAgreesWithTheResolvedCapability() {
         assertEquals(
                 TornadoDevices.current().capabilities().supports(DeviceCapability.WARP_SHUFFLE),

@@ -90,11 +90,11 @@ public class ConversationAccelTest {
     }
 
     /**
-     * Acceptance: an edited earlier turn diverges, resets transparently, and answers the
-     * conversation that was actually sent.
+     * Acceptance: an edited earlier turn diverges, rewinds transparently to the shared prefix, and
+     * answers the conversation that was actually sent.
      */
     @Test
-    public void divergenceResetsAndAnswersTheConversationThatWasSent() throws Exception {
+    public void divergenceRewindsAndAnswersTheConversationThatWasSent() throws Exception {
         Path modelPath = fixtureOrSkip();
         String previous = System.getProperty(GPU_PROPERTY);
         System.setProperty(GPU_PROPERTY, "false");
@@ -120,7 +120,8 @@ public class ConversationAccelTest {
             }
 
             assertEquals(
-                    "a diverged conversation is re-encoded, so it must equal a fresh session",
+                    "a diverged conversation keeps only the shared prefix, so it must equal a fresh"
+                            + " session",
                     fresh,
                     afterDivergence);
         } finally {
@@ -429,6 +430,159 @@ public class ConversationAccelTest {
                 assertTrue(
                         "no terminal stop token reaches the stream",
                         events.stream().map(GenerationEvent::tokenId).noneMatch(id -> id < 0));
+            }
+        } finally {
+            restore(previous);
+        }
+    }
+
+    /** A system prompt long enough that its shared prefix is worth rewinding to. */
+    private static final ChatMessage SYSTEM =
+            ChatMessage.of(
+                    ChatRole.SYSTEM,
+                    "You are a terse assistant for a paint shop. Answer every question with a"
+                            + " single word, never a sentence, and never explain the answer. If the"
+                            + " question is about colours, name a common colour.");
+
+    /**
+     * The next turn of a chat repeats the conversation so far, which the session already holds:
+     * only the new part is fed, the reuse is reported, and the answer equals a fresh session's, on
+     * the host and on the GPU. A request that diverges early (same system prompt, different
+     * question) rewinds to the shared prefix, reports that much reuse and no more, and also answers
+     * as a fresh session does.
+     */
+    @Test
+    public void theNextTurnReusesTheConversationOnTheHost() throws Exception {
+        nextTurnReuses(false);
+    }
+
+    @Test
+    public void theNextTurnReusesTheConversationOnTheGpu() throws Exception {
+        nextTurnReuses(true);
+    }
+
+    private void nextTurnReuses(boolean gpu) throws Exception {
+        Path modelPath = fixtureOrSkip();
+        String previous = System.getProperty(GPU_PROPERTY);
+        System.setProperty(GPU_PROPERTY, Boolean.toString(gpu));
+        try (LocalModel model = LocalModels.load(modelPath, options())) {
+            TextGenerationModel generation = (TextGenerationModel) model;
+            List<ChatMessage> whole = new ArrayList<>(List.of(SYSTEM, FIRST_USER));
+            GenerationResult second;
+            int firstPrompt;
+            try (GenerationSession session =
+                    generation.newSession(SessionOptions.builder().build())) {
+                GenerationResult first = session.generate(request(whole));
+                firstPrompt = first.promptTokens();
+                assertEquals(
+                        "a fresh session reuses nothing", 0, first.timings().reusedPromptTokens());
+                whole.add(ChatMessage.of(ChatRole.ASSISTANT, first.text()));
+                whole.add(SECOND_USER);
+                second = session.generate(request(whole));
+            }
+            assertTrue(
+                    "the whole first prompt is reused, got "
+                            + second.timings().reusedPromptTokens()
+                            + " of "
+                            + firstPrompt,
+                    second.timings().reusedPromptTokens() >= firstPrompt);
+
+            GenerationResult fresh;
+            try (GenerationSession session =
+                    generation.newSession(SessionOptions.builder().build())) {
+                fresh = session.generate(request(whole));
+            }
+            assertEquals(
+                    "the full prompt is the same however much was reused",
+                    fresh.promptTokens(),
+                    second.promptTokens() + second.timings().reusedPromptTokens());
+            assertEquals(
+                    "a reused prefix answers as a fresh session does", fresh.text(), second.text());
+
+            // A different question after the same system prompt diverges inside the cache.
+            List<ChatMessage> metal =
+                    List.of(SYSTEM, ChatMessage.of(ChatRole.USER, "Name a metal. Just the word."));
+            GenerationResult other;
+            int colourPrompt;
+            try (GenerationSession session =
+                    generation.newSession(SessionOptions.builder().build())) {
+                colourPrompt =
+                        session.generate(request(List.of(SYSTEM, FIRST_USER))).promptTokens();
+                other = session.generate(request(metal));
+            }
+            int kept = other.timings().reusedPromptTokens();
+            assertTrue(
+                    "a diverged request keeps the shared system prompt, got " + kept,
+                    kept > 0 && kept < colourPrompt);
+            try (GenerationSession clean =
+                    generation.newSession(SessionOptions.builder().build())) {
+                GenerationResult metalFresh = clean.generate(request(metal));
+                assertEquals(
+                        "only the tokens after the shared prefix are fed",
+                        metalFresh.promptTokens(),
+                        other.promptTokens() + kept);
+                assertEquals(
+                        "a rewound request answers as a fresh session does",
+                        metalFresh.text(),
+                        other.text());
+            }
+        } finally {
+            restore(previous);
+        }
+    }
+
+    /**
+     * A turn cut short by {@code maxNewTokens} ends with a token the model never consumed, so the
+     * next turn must not keep that token: it rewinds to before it, keeps the prompt, and answers as
+     * a fresh session. (Continuing from it used to resume one position off and change the answer.)
+     */
+    @Test
+    public void aTruncatedTurnKeepsOnlyWhatTheCacheHoldsOnTheHost() throws Exception {
+        truncatedTurnRewinds(false);
+    }
+
+    @Test
+    public void aTruncatedTurnKeepsOnlyWhatTheCacheHoldsOnTheGpu() throws Exception {
+        truncatedTurnRewinds(true);
+    }
+
+    private void truncatedTurnRewinds(boolean gpu) throws Exception {
+        Path modelPath = fixtureOrSkip();
+        String previous = System.getProperty(GPU_PROPERTY);
+        System.setProperty(GPU_PROPERTY, Boolean.toString(gpu));
+        try (LocalModel model = LocalModels.load(modelPath, options())) {
+            TextGenerationModel generation = (TextGenerationModel) model;
+            List<ChatMessage> whole =
+                    new ArrayList<>(
+                            List.of(
+                                    ChatMessage.of(
+                                            ChatRole.USER,
+                                            "Describe the colour of the sea in three sentences.")));
+            GenerationResult second;
+            GenerationResult cut;
+            try (GenerationSession session =
+                    generation.newSession(SessionOptions.builder().build())) {
+                cut =
+                        session.generate(
+                                GenerationRequest.builder()
+                                        .messages(whole)
+                                        .maxNewTokens(5)
+                                        .temperature(0.0f)
+                                        .seed(1234L)
+                                        .build());
+                assertEquals(FinishReason.MAX_TOKENS, cut.finishReason());
+                whole.add(ChatMessage.of(ChatRole.ASSISTANT, cut.text()));
+                whole.add(SECOND_USER);
+                second = session.generate(request(whole));
+            }
+            int kept = second.timings().reusedPromptTokens();
+            assertTrue(
+                    "the shared prefix is kept, but not the cut turn's unconsumed last token, got "
+                            + kept,
+                    kept > 0 && kept < cut.promptTokens() + cut.generatedTokens());
+            try (GenerationSession session =
+                    generation.newSession(SessionOptions.builder().build())) {
+                assertEquals(session.generate(request(whole)).text(), second.text());
             }
         } finally {
             restore(previous);

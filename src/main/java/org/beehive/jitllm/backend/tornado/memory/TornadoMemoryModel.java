@@ -227,12 +227,13 @@ public final class TornadoMemoryModel {
         // ── key/value cache ──────────────────────────────────────────────────
         // The layers that actually hold key/value entries, which is every layer for every family
         // but qwen35 — where it is one in four, and the layer count would predict four times the
-        // store that is allocated.
+        // store that is allocated. Gemma 4's layers differ in width and some share a cache, so the
+        // configuration states what one position stores across them.
         // Block-rounded, and for a shared pool sized for every session plus its scratch block:
         // the pool is what the device holds, and it is reserved whether or not the sessions open.
         long kvElements =
-                keyValue.elementsPerArray(
-                        config.contextLength(), config.keyValueLayerCount(), config.kvDim());
+                keyValue.elementsPerArray(config.contextLength(), 1, 1)
+                        * config.keyValueElementsPerPosition();
         // FP16 KV is a storage choice, so it must be read rather than assumed FP32 — assuming
         // FP32 would over-predict a configured FP16 cache by exactly its own size.
         int kvElementBytes = keyValue.bytesPerElement();
@@ -446,8 +447,9 @@ public final class TornadoMemoryModel {
      */
     private static long activationWorkspaceBytes(Configuration config) {
         long dim = config.dim();
-        long hidden = config.hiddenDim();
-        long kvDim = config.kvDim();
+        // The widest layer's sizes: these buffers are shared by every layer.
+        long hidden = config.widestFeedForwardLength();
+        long kvDim = config.keyValueAddressingWidth();
         // Two attention buffers where a family decodes with the split-KV decomposition: the
         // scalar scratch of heads x context, and the split scratch holding per head nSplits
         // partial numerators of headSize plus nSplits maxima and sums. The term below counted the
@@ -455,7 +457,7 @@ public final class TornadoMemoryModel {
         // scratch is the larger, so it is now sized from what is actually allocated.
         long scalarAttention = (long) config.numberOfHeads() * config.contextLength();
         long splitKvAttention =
-                (long) config.numberOfHeads() * State.SPLIT_KV * (config.headSize() + 2L);
+                (long) config.numberOfHeads() * State.SPLIT_KV * (config.widestHeadSize() + 2L);
         long floats =
                 dim * 6 // x, xb, xb2, q, and two spare dim-sized activations
                         + hidden * 2 // hb, hb2
@@ -483,9 +485,9 @@ public final class TornadoMemoryModel {
         // Llama-3.2-1B. The per-row inputs and scales are the requested width.
         long padded = (batchSize + 127L) & ~127L;
         long dim = config.dim();
-        long hidden = config.hiddenDim();
-        long kv = config.kvDim();
-        long q = kv * config.numberOfHeads() / config.numberOfKeyValueHeads();
+        long hidden = config.widestFeedForwardLength();
+        long kv = config.keyValueAddressingWidth();
+        long q = config.queryWidth();
         long paddedBytes =
                 padded
                         * (dim * Short.BYTES // xb (FP16)
@@ -506,8 +508,14 @@ public final class TornadoMemoryModel {
 
     /**
      * Whether a batched prefill keeps every decoded projection resident: what the policy pins, or
-     * where the backend decides, its allowance ({@code FP16Projections.resident}) and — with a
-     * known budget — room for one resident copy per session beside everything else predicted.
+     * where the backend decides, room for one resident copy per session beside everything else
+     * predicted. Only without a known budget does the backend's fixed allowance ({@code
+     * FP16Projections.resident}) decide: a model whose copies pass it, such as a 4B Q8_0 one, would
+     * otherwise decode every weight again on every prefill chunk on a device with room to spare.
+     *
+     * <p>Decoding a Q8_0 projection again on every chunk costs Qwen3-8B Q8_0 on an A100 (pp512,
+     * {@code --gpu-memory 60GB}) 42% of its prefill kernel time: 4450 tok/s per chunk against 6414
+     * resident.
      *
      * @param others the bytes predicted for everything but the workspace
      */
@@ -520,11 +528,10 @@ public final class TornadoMemoryModel {
         if (!workspace.hasResidencyChoice()) {
             return false;
         }
-        boolean allowed = FP16Projections.resident(policy, workspace.residentContiguousSize());
-        if (!allowed || policy.decodedProjections() != ExecutionPolicy.DecodedProjections.BACKEND) {
-            return allowed;
+        if (policy.decodedProjections() != ExecutionPolicy.DecodedProjections.BACKEND
+                || configuredBudgetBytes <= 0) {
+            return FP16Projections.resident(policy, workspace.residentContiguousSize());
         }
-        return configuredBudgetBytes <= 0
-                || others + workspace.residentBytes() * sessions <= configuredBudgetBytes;
+        return others + workspace.residentBytes() * sessions <= configuredBudgetBytes;
     }
 }

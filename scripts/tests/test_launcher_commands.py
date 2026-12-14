@@ -73,6 +73,11 @@ class Commands(unittest.TestCase):
         self.parse("serve", "-m", "stub.gguf", "--gpu", "--continuous-batching", "2")
         # Its options are refused on their own rather than silently doing nothing.
         self.reject("serve", "-m", "stub.gguf", "--gpu", "--prefix-cache-entries", "4")
+
+    def test_server_metrics_are_on_unless_turned_off(self):
+        self.assertNotIn("--no-metrics", self.java_args("serve", "-m", "stub.gguf"))
+        self.assertIn("--no-metrics", self.java_args("serve", "-m", "stub.gguf", "--no-metrics"))
+        self.reject("run", "-m", "stub.gguf", "--prompt", "hi", "--no-metrics")
         self.reject("serve", "-m", "stub.gguf", "--gpu", "--max-queued-requests", "4")
         self.reject("run", "-m", "stub.gguf", "--prompt", "hi", "--continuous-batching", "2")
         self.parse("serve", "-m", "stub.gguf", "--gpu", "--continuous-batching", "2", "--fp32-kv-cache")
@@ -209,6 +214,26 @@ class Commands(unittest.TestCase):
         self.assertNotIn("--cpu", args)
         self.assertIn("--cpu", self.java_args("bench", "-m", "stub.gguf"))
         self.reject("bench", "-m", "stub.gguf", "--depth", "-1")
+
+    def test_bench_serve_runs_the_load_generator_on_a_plain_jvm(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as root:
+            os.makedirs(os.path.join(root, "target"))
+            jar = os.path.join(root, "target", "jitllm-9.9.9-SNAPSHOT.jar")
+            open(jar, "w").close()
+            cmd = launcher.bench_serve_command(
+                ["--base-url", "http://localhost:8090", "--num-prompts", "4", "--goodput", "ttft:500"],
+                "/opt/jdk", root)
+        self.assertEqual(["/opt/jdk/bin/java", "-cp", jar,
+                          "org.beehive.jitllm.integration.cli.BenchServeCommand",
+                          "--base-url", "http://localhost:8090", "--num-prompts", "4",
+                          "--goodput", "ttft:500"], cmd)
+        # No TornadoVM argument file, heap sizing or model: it is an HTTP client.
+        self.assertFalse(any(arg.startswith("@") or arg.startswith("-Xm") for arg in cmd))
+        stdout = io.StringIO()
+        with redirect_stdout(stdout), self.assertRaises(SystemExit):
+            launcher.parse_cli_args(["--help"])
+        self.assertIn("bench serve", stdout.getvalue())
 
     def test_focused_help_and_global_help(self):
         for command in ("run", "chat", "serve", "bench"):

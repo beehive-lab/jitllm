@@ -60,7 +60,7 @@ public final class Qwen35MoeBatchKernels {
     /** Rows of one expert tile: four 16-row MMA sub-tiles sharing each staged weight tile. */
     public static final int TILE_ROWS = 64;
 
-    private static final int SUB_TILES = TILE_ROWS / 16;
+    static final int SUB_TILES = TILE_ROWS / 16;
 
     /** Output columns of one GEMM block. */
     public static final int TILE_COLS = 128;
@@ -72,10 +72,10 @@ public final class Qwen35MoeBatchKernels {
     private static final int BLOCK_BYTES = 34;
 
     /** Words of one round's activation tile per 32-block: 64 rows of 32 bytes. */
-    private static final int A_WORDS = 512;
+    static final int A_WORDS = 512;
 
     /** Words of one round's weight tile per 32-block: 128 columns of 32 bytes. */
-    private static final int B_WORDS = 1024;
+    static final int B_WORDS = 1024;
 
     /** The most tiles a chunk of {@code assignments} over {@code experts} experts can cut into. */
     public static int maxTiles(int assignments, int experts) {
@@ -355,7 +355,12 @@ public final class Qwen35MoeBatchKernels {
      * {@code row}, and {@code position[token * used + slot]} the sorted row of that assignment.
      * Which row of its expert's range an assignment gets depends on timing, and nothing computed
      * depends on it: every row of a tile is computed from its own token alone, and {@link #combine}
-     * reads each assignment back through {@code position}. Worker: one block of {@link
+     * reads each assignment back through {@code position}.
+     *
+     * <p>An assignment to an expert id of {@code experts} or more (a device of a tensor split sends
+     * there every assignment to an expert another device holds, with weight 0) is neither counted
+     * nor sorted: it takes row 0 as its position, which {@link #combine} weighs by 0, and does not
+     * queue on one counter with every other such assignment. Worker: one block of {@link
      * #GROUP_THREADS} lanes ({@code experts} at most that).
      */
     // @formatter:on
@@ -378,7 +383,10 @@ public final class Qwen35MoeBatchKernels {
         }
         context.localBarrier();
         for (int a = tid; a < total; a += GROUP_THREADS) {
-            context.atomicAdd(counts, ids.get(a), 1);
+            int e = ids.get(a);
+            if (e < experts) {
+                context.atomicAdd(counts, e, 1);
+            }
         }
         context.localBarrier();
         if (tid == 0) {
@@ -400,14 +408,18 @@ public final class Qwen35MoeBatchKernels {
         context.localBarrier();
         for (int a = tid; a < total; a += GROUP_THREADS) {
             int e = ids.get(a);
-            int expected = cursor[e];
-            int seen = context.atomicCAS(cursor, e, expected, expected + 1);
-            while (seen != expected) {
-                expected = seen;
-                seen = context.atomicCAS(cursor, e, expected, expected + 1);
+            if (e < experts) {
+                int expected = cursor[e];
+                int seen = context.atomicCAS(cursor, e, expected, expected + 1);
+                while (seen != expected) {
+                    expected = seen;
+                    seen = context.atomicCAS(cursor, e, expected, expected + 1);
+                }
+                sortedToken.set(expected, a / used);
+                position.set(a, expected);
+            } else {
+                position.set(a, 0);
             }
-            sortedToken.set(expected, a / used);
-            position.set(a, expected);
         }
     }
 
@@ -416,7 +428,7 @@ public final class Qwen35MoeBatchKernels {
     }
 
     /** Stages one round's activation tile and scales: 64 rows, two blocks, four words a lane. */
-    private static void stageA(
+    static void stageA(
             KernelContext ctx,
             int[] aTile,
             float[] sA,
@@ -458,7 +470,7 @@ public final class Qwen35MoeBatchKernels {
      * Stages one round's weight tile of one matrix — 128 columns starting at weight row {@code
      * firstRow}, two blocks — and its scales: eight words a lane, read with 16-bit loads.
      */
-    private static void stageB(
+    static void stageB(
             int[] bTile,
             float[] sW,
             ByteArray w,
@@ -764,7 +776,7 @@ public final class Qwen35MoeBatchKernels {
      * {@link #stageB} for Q4_0 weights: the same tile, each word the int8 quants of two columns at
      * one pair of k, decoded from Q4_0 blocks.
      */
-    private static void stageBQ4_0(
+    static void stageBQ4_0(
             int[] bTile,
             float[] sW,
             ByteArray w,
@@ -1434,6 +1446,13 @@ public final class Qwen35MoeBatchKernels {
             float[] sA = ctx.allocateFloatLocalArray(2 * 2 * TILE_ROWS);
             float[] sG = ctx.allocateFloatLocalArray(2 * 256);
             float[] sU = ctx.allocateFloatLocalArray(2 * 256);
+            // The minima of one round only: double-buffered beside the scales they would take the
+            // two tiles past 48 KB of shared memory. Each thread loads its next round's pair while
+            // the round runs and stores it once the round's last read is behind a barrier.
+            float[] sGm = ctx.allocateFloatLocalArray(256);
+            float[] sUm = ctx.allocateFloatLocalArray(256);
+            int minRow = (firstRow + (tid & 127)) * rowBytes;
+            int minB = tid >> 7;
             int[] ones = ctx.allocateIntLocalArray(64);
             if (tid < 64) {
                 ones[tid] = 0x01010101;
@@ -1452,6 +1471,8 @@ public final class Qwen35MoeBatchKernels {
             stageA(ctx, aTile, sA, a8, dA, sortedToken, 1, rowStart, rows, 0, 0, dim, tid);
             stageBQ4_K(gTile, sG, gateExperts, firstRow, rowBytes, 0, 0, tid);
             stageBQ4_K(uTile, sU, upExperts, firstRow, rowBytes, 0, 0, tid);
+            sGm[tid] = minQ4_K(gateExperts, minRow, minB);
+            sUm[tid] = minQ4_K(upExperts, minRow, minB);
             ctx.asyncCopyCommit();
             ctx.asyncCopyWaitGroup(0);
             ctx.localBarrier();
@@ -1460,6 +1481,8 @@ public final class Qwen35MoeBatchKernels {
             for (int round = 0; round < rounds; round++) {
                 int buf = round & 1;
                 int next = 1 - buf;
+                float nextGm = 0.0f;
+                float nextUm = 0.0f;
                 if (round + 1 < rounds) {
                     stageA(
                             ctx,
@@ -1478,55 +1501,72 @@ public final class Qwen35MoeBatchKernels {
                     ctx.asyncCopyCommit();
                     stageBQ4_K(gTile, sG, gateExperts, firstRow, rowBytes, round + 1, next, tid);
                     stageBQ4_K(uTile, sU, upExperts, firstRow, rowBytes, round + 1, next, tid);
+                    nextGm = minQ4_K(gateExperts, minRow, (round + 1) * 2 + minB);
+                    nextUm = minQ4_K(upExperts, minRow, (round + 1) * 2 + minB);
                 }
                 for (int b = 0; b < 2; b++) {
-                    for (int j = 0; j < 2; j++) {
-                        int bOff = (buf * 2 + b) * B_WORDS * 4 + (warp * 2 + j) * 256;
-                        int sCol = buf * 256 + b * 128 + warp * 16 + j * 8 + colInWarp;
-                        byte[] fg = ctx.mmaLoadBInt8(gTile, 32, bOff);
-                        byte[] fu = ctx.mmaLoadBInt8(uTile, 32, bOff);
-                        float g0 = sG[sCol];
-                        float g1 = sG[sCol + 1];
-                        float u0 = sU[sCol];
-                        float u1 = sU[sCol + 1];
-                        // The minima are read where they lie: staged beside the scales they
-                        // would take the two tiles past 48 KB of shared memory.
-                        int minCol = firstRow + warp * 16 + j * 8 + colInWarp;
-                        int minBlk = round * 2 + b;
-                        float gm0 = minQ4_K(gateExperts, minCol * rowBytes, minBlk);
-                        float gm1 = minQ4_K(gateExperts, (minCol + 1) * rowBytes, minBlk);
-                        float um0 = minQ4_K(upExperts, minCol * rowBytes, minBlk);
-                        float um1 = minQ4_K(upExperts, (minCol + 1) * rowBytes, minBlk);
-                        for (int t = 0; t < SUB_TILES; t++) {
-                            if (t < activeSub) {
-                                byte[] fa =
-                                        ctx.mmaLoadAInt8(
-                                                aTile, 32, (buf * 2 + b) * A_WORDS * 4 + t * 512);
-                                int sRow = buf * 2 * TILE_ROWS + b * TILE_ROWS + t * 16 + rowInWarp;
-                                float dA0 = sA[sRow];
-                                float dA1 = sA[sRow + 8];
-                                int[] dg =
-                                        ctx.mmaInt8(
-                                                fa, fg, ctx.mmaFragmentInt(0), MMAShape.M16N8K32);
-                                int[] du =
-                                        ctx.mmaInt8(
-                                                fa, fu, ctx.mmaFragmentInt(0), MMAShape.M16N8K32);
-                                int[] ds =
-                                        ctx.mmaInt8(
-                                                fa,
-                                                fOnes,
-                                                ctx.mmaFragmentInt(0),
-                                                MMAShape.M16N8K32);
-                                int o = t * 8 + j * 4;
-                                gate[o] += dA0 * ((float) dg[0] * g0 + (float) ds[0] * gm0);
-                                gate[o + 1] += dA0 * ((float) dg[1] * g1 + (float) ds[1] * gm1);
-                                gate[o + 2] += dA1 * ((float) dg[2] * g0 + (float) ds[2] * gm0);
-                                gate[o + 3] += dA1 * ((float) dg[3] * g1 + (float) ds[3] * gm1);
-                                up[o] += dA0 * ((float) du[0] * u0 + (float) ds[0] * um0);
-                                up[o + 1] += dA0 * ((float) du[1] * u1 + (float) ds[1] * um1);
-                                up[o + 2] += dA1 * ((float) du[2] * u0 + (float) ds[2] * um0);
-                                up[o + 3] += dA1 * ((float) du[3] * u1 + (float) ds[3] * um1);
-                            }
+                    int bOff = (buf * 2 + b) * B_WORDS * 4 + warp * 2 * 256;
+                    int mCol = b * 128 + warp * 16 + colInWarp;
+                    int sCol = buf * 256 + mCol;
+                    byte[] fg0 = ctx.mmaLoadBInt8(gTile, 32, bOff);
+                    byte[] fu0 = ctx.mmaLoadBInt8(uTile, 32, bOff);
+                    byte[] fg1 = ctx.mmaLoadBInt8(gTile, 32, bOff + 256);
+                    byte[] fu1 = ctx.mmaLoadBInt8(uTile, 32, bOff + 256);
+                    float g00 = sG[sCol];
+                    float g01 = sG[sCol + 1];
+                    float g10 = sG[sCol + 8];
+                    float g11 = sG[sCol + 9];
+                    float u00 = sU[sCol];
+                    float u01 = sU[sCol + 1];
+                    float u10 = sU[sCol + 8];
+                    float u11 = sU[sCol + 9];
+                    float gm00 = sGm[mCol];
+                    float gm01 = sGm[mCol + 1];
+                    float gm10 = sGm[mCol + 8];
+                    float gm11 = sGm[mCol + 9];
+                    float um00 = sUm[mCol];
+                    float um01 = sUm[mCol + 1];
+                    float um10 = sUm[mCol + 8];
+                    float um11 = sUm[mCol + 9];
+                    for (int t = 0; t < SUB_TILES; t++) {
+                        if (t < activeSub) {
+                            byte[] fa =
+                                    ctx.mmaLoadAInt8(
+                                            aTile, 32, (buf * 2 + b) * A_WORDS * 4 + t * 512);
+                            int sRow = buf * 2 * TILE_ROWS + b * TILE_ROWS + t * 16 + rowInWarp;
+                            float dA0 = sA[sRow];
+                            float dA1 = sA[sRow + 8];
+                            // Every column of the ones product is the row's quant sum.
+                            int[] ds =
+                                    ctx.mmaInt8(
+                                            fa, fOnes, ctx.mmaFragmentInt(0), MMAShape.M16N8K32);
+                            float s0 = dA0 * (float) ds[0];
+                            float s1 = dA1 * (float) ds[2];
+                            int[] dg0 =
+                                    ctx.mmaInt8(fa, fg0, ctx.mmaFragmentInt(0), MMAShape.M16N8K32);
+                            int[] du0 =
+                                    ctx.mmaInt8(fa, fu0, ctx.mmaFragmentInt(0), MMAShape.M16N8K32);
+                            int[] dg1 =
+                                    ctx.mmaInt8(fa, fg1, ctx.mmaFragmentInt(0), MMAShape.M16N8K32);
+                            int[] du1 =
+                                    ctx.mmaInt8(fa, fu1, ctx.mmaFragmentInt(0), MMAShape.M16N8K32);
+                            int o = t * 8;
+                            gate[o] += dA0 * (float) dg0[0] * g00 + s0 * gm00;
+                            gate[o + 1] += dA0 * (float) dg0[1] * g01 + s0 * gm01;
+                            gate[o + 2] += dA1 * (float) dg0[2] * g00 + s1 * gm00;
+                            gate[o + 3] += dA1 * (float) dg0[3] * g01 + s1 * gm01;
+                            gate[o + 4] += dA0 * (float) dg1[0] * g10 + s0 * gm10;
+                            gate[o + 5] += dA0 * (float) dg1[1] * g11 + s0 * gm11;
+                            gate[o + 6] += dA1 * (float) dg1[2] * g10 + s1 * gm10;
+                            gate[o + 7] += dA1 * (float) dg1[3] * g11 + s1 * gm11;
+                            up[o] += dA0 * (float) du0[0] * u00 + s0 * um00;
+                            up[o + 1] += dA0 * (float) du0[1] * u01 + s0 * um01;
+                            up[o + 2] += dA1 * (float) du0[2] * u00 + s1 * um00;
+                            up[o + 3] += dA1 * (float) du0[3] * u01 + s1 * um01;
+                            up[o + 4] += dA0 * (float) du1[0] * u10 + s0 * um10;
+                            up[o + 5] += dA0 * (float) du1[1] * u11 + s0 * um11;
+                            up[o + 6] += dA1 * (float) du1[2] * u10 + s1 * um10;
+                            up[o + 7] += dA1 * (float) du1[3] * u11 + s1 * um11;
                         }
                     }
                 }
@@ -1534,6 +1574,11 @@ public final class Qwen35MoeBatchKernels {
                     ctx.asyncCopyWaitGroup(0);
                 }
                 ctx.localBarrier();
+                if (round + 1 < rounds) {
+                    sGm[tid] = nextGm;
+                    sUm[tid] = nextUm;
+                    ctx.localBarrier();
+                }
             }
 
             for (int t = 0; t < SUB_TILES; t++) {
@@ -1971,6 +2016,13 @@ public final class Qwen35MoeBatchKernels {
             float[] sA = ctx.allocateFloatLocalArray(2 * 2 * TILE_ROWS);
             float[] sG = ctx.allocateFloatLocalArray(2 * 256);
             float[] sU = ctx.allocateFloatLocalArray(2 * 256);
+            // The minima of one round only: double-buffered beside the scales they would take the
+            // two tiles past 48 KB of shared memory. Each thread loads its next round's pair while
+            // the round runs and stores it once the round's last read is behind a barrier.
+            float[] sGm = ctx.allocateFloatLocalArray(256);
+            float[] sUm = ctx.allocateFloatLocalArray(256);
+            int minRow = (firstRow + (tid & 127)) * rowBytes;
+            int minB = tid >> 7;
             int[] ones = ctx.allocateIntLocalArray(64);
             if (tid < 64) {
                 ones[tid] = 0x01010101;
@@ -1989,6 +2041,8 @@ public final class Qwen35MoeBatchKernels {
             stageA(ctx, aTile, sA, a8, dA, sortedToken, 1, rowStart, rows, 0, 0, dim, tid);
             stageBQ5_K(gTile, sG, gateExperts, firstRow, rowBytes, 0, 0, tid);
             stageBQ5_K(uTile, sU, upExperts, firstRow, rowBytes, 0, 0, tid);
+            sGm[tid] = minQ5_K(gateExperts, minRow, minB);
+            sUm[tid] = minQ5_K(upExperts, minRow, minB);
             ctx.asyncCopyCommit();
             ctx.asyncCopyWaitGroup(0);
             ctx.localBarrier();
@@ -1997,6 +2051,8 @@ public final class Qwen35MoeBatchKernels {
             for (int round = 0; round < rounds; round++) {
                 int buf = round & 1;
                 int next = 1 - buf;
+                float nextGm = 0.0f;
+                float nextUm = 0.0f;
                 if (round + 1 < rounds) {
                     stageA(
                             ctx,
@@ -2015,55 +2071,72 @@ public final class Qwen35MoeBatchKernels {
                     ctx.asyncCopyCommit();
                     stageBQ5_K(gTile, sG, gateExperts, firstRow, rowBytes, round + 1, next, tid);
                     stageBQ5_K(uTile, sU, upExperts, firstRow, rowBytes, round + 1, next, tid);
+                    nextGm = minQ5_K(gateExperts, minRow, (round + 1) * 2 + minB);
+                    nextUm = minQ5_K(upExperts, minRow, (round + 1) * 2 + minB);
                 }
                 for (int b = 0; b < 2; b++) {
-                    for (int j = 0; j < 2; j++) {
-                        int bOff = (buf * 2 + b) * B_WORDS * 4 + (warp * 2 + j) * 256;
-                        int sCol = buf * 256 + b * 128 + warp * 16 + j * 8 + colInWarp;
-                        byte[] fg = ctx.mmaLoadBInt8(gTile, 32, bOff);
-                        byte[] fu = ctx.mmaLoadBInt8(uTile, 32, bOff);
-                        float g0 = sG[sCol];
-                        float g1 = sG[sCol + 1];
-                        float u0 = sU[sCol];
-                        float u1 = sU[sCol + 1];
-                        // The minima are read where they lie: staged beside the scales they
-                        // would take the two tiles past 48 KB of shared memory.
-                        int minCol = firstRow + warp * 16 + j * 8 + colInWarp;
-                        int minBlk = round * 2 + b;
-                        float gm0 = minQ5_K(gateExperts, minCol * rowBytes, minBlk);
-                        float gm1 = minQ5_K(gateExperts, (minCol + 1) * rowBytes, minBlk);
-                        float um0 = minQ5_K(upExperts, minCol * rowBytes, minBlk);
-                        float um1 = minQ5_K(upExperts, (minCol + 1) * rowBytes, minBlk);
-                        for (int t = 0; t < SUB_TILES; t++) {
-                            if (t < activeSub) {
-                                byte[] fa =
-                                        ctx.mmaLoadAInt8(
-                                                aTile, 32, (buf * 2 + b) * A_WORDS * 4 + t * 512);
-                                int sRow = buf * 2 * TILE_ROWS + b * TILE_ROWS + t * 16 + rowInWarp;
-                                float dA0 = sA[sRow];
-                                float dA1 = sA[sRow + 8];
-                                int[] dg =
-                                        ctx.mmaInt8(
-                                                fa, fg, ctx.mmaFragmentInt(0), MMAShape.M16N8K32);
-                                int[] du =
-                                        ctx.mmaInt8(
-                                                fa, fu, ctx.mmaFragmentInt(0), MMAShape.M16N8K32);
-                                int[] ds =
-                                        ctx.mmaInt8(
-                                                fa,
-                                                fOnes,
-                                                ctx.mmaFragmentInt(0),
-                                                MMAShape.M16N8K32);
-                                int o = t * 8 + j * 4;
-                                gate[o] += dA0 * ((float) dg[0] * g0 + (float) ds[0] * gm0);
-                                gate[o + 1] += dA0 * ((float) dg[1] * g1 + (float) ds[1] * gm1);
-                                gate[o + 2] += dA1 * ((float) dg[2] * g0 + (float) ds[2] * gm0);
-                                gate[o + 3] += dA1 * ((float) dg[3] * g1 + (float) ds[3] * gm1);
-                                up[o] += dA0 * ((float) du[0] * u0 + (float) ds[0] * um0);
-                                up[o + 1] += dA0 * ((float) du[1] * u1 + (float) ds[1] * um1);
-                                up[o + 2] += dA1 * ((float) du[2] * u0 + (float) ds[2] * um0);
-                                up[o + 3] += dA1 * ((float) du[3] * u1 + (float) ds[3] * um1);
-                            }
+                    int bOff = (buf * 2 + b) * B_WORDS * 4 + warp * 2 * 256;
+                    int mCol = b * 128 + warp * 16 + colInWarp;
+                    int sCol = buf * 256 + mCol;
+                    byte[] fg0 = ctx.mmaLoadBInt8(gTile, 32, bOff);
+                    byte[] fu0 = ctx.mmaLoadBInt8(uTile, 32, bOff);
+                    byte[] fg1 = ctx.mmaLoadBInt8(gTile, 32, bOff + 256);
+                    byte[] fu1 = ctx.mmaLoadBInt8(uTile, 32, bOff + 256);
+                    float g00 = sG[sCol];
+                    float g01 = sG[sCol + 1];
+                    float g10 = sG[sCol + 8];
+                    float g11 = sG[sCol + 9];
+                    float u00 = sU[sCol];
+                    float u01 = sU[sCol + 1];
+                    float u10 = sU[sCol + 8];
+                    float u11 = sU[sCol + 9];
+                    float gm00 = sGm[mCol];
+                    float gm01 = sGm[mCol + 1];
+                    float gm10 = sGm[mCol + 8];
+                    float gm11 = sGm[mCol + 9];
+                    float um00 = sUm[mCol];
+                    float um01 = sUm[mCol + 1];
+                    float um10 = sUm[mCol + 8];
+                    float um11 = sUm[mCol + 9];
+                    for (int t = 0; t < SUB_TILES; t++) {
+                        if (t < activeSub) {
+                            byte[] fa =
+                                    ctx.mmaLoadAInt8(
+                                            aTile, 32, (buf * 2 + b) * A_WORDS * 4 + t * 512);
+                            int sRow = buf * 2 * TILE_ROWS + b * TILE_ROWS + t * 16 + rowInWarp;
+                            float dA0 = sA[sRow];
+                            float dA1 = sA[sRow + 8];
+                            // Every column of the ones product is the row's quant sum.
+                            int[] ds =
+                                    ctx.mmaInt8(
+                                            fa, fOnes, ctx.mmaFragmentInt(0), MMAShape.M16N8K32);
+                            float s0 = dA0 * (float) ds[0];
+                            float s1 = dA1 * (float) ds[2];
+                            int[] dg0 =
+                                    ctx.mmaInt8(fa, fg0, ctx.mmaFragmentInt(0), MMAShape.M16N8K32);
+                            int[] du0 =
+                                    ctx.mmaInt8(fa, fu0, ctx.mmaFragmentInt(0), MMAShape.M16N8K32);
+                            int[] dg1 =
+                                    ctx.mmaInt8(fa, fg1, ctx.mmaFragmentInt(0), MMAShape.M16N8K32);
+                            int[] du1 =
+                                    ctx.mmaInt8(fa, fu1, ctx.mmaFragmentInt(0), MMAShape.M16N8K32);
+                            int o = t * 8;
+                            gate[o] += dA0 * (float) dg0[0] * g00 + s0 * gm00;
+                            gate[o + 1] += dA0 * (float) dg0[1] * g01 + s0 * gm01;
+                            gate[o + 2] += dA1 * (float) dg0[2] * g00 + s1 * gm00;
+                            gate[o + 3] += dA1 * (float) dg0[3] * g01 + s1 * gm01;
+                            gate[o + 4] += dA0 * (float) dg1[0] * g10 + s0 * gm10;
+                            gate[o + 5] += dA0 * (float) dg1[1] * g11 + s0 * gm11;
+                            gate[o + 6] += dA1 * (float) dg1[2] * g10 + s1 * gm10;
+                            gate[o + 7] += dA1 * (float) dg1[3] * g11 + s1 * gm11;
+                            up[o] += dA0 * (float) du0[0] * u00 + s0 * um00;
+                            up[o + 1] += dA0 * (float) du0[1] * u01 + s0 * um01;
+                            up[o + 2] += dA1 * (float) du0[2] * u00 + s1 * um00;
+                            up[o + 3] += dA1 * (float) du0[3] * u01 + s1 * um01;
+                            up[o + 4] += dA0 * (float) du1[0] * u10 + s0 * um10;
+                            up[o + 5] += dA0 * (float) du1[1] * u11 + s0 * um11;
+                            up[o + 6] += dA1 * (float) du1[2] * u10 + s1 * um10;
+                            up[o + 7] += dA1 * (float) du1[3] * u11 + s1 * um11;
                         }
                     }
                 }
@@ -2071,6 +2144,11 @@ public final class Qwen35MoeBatchKernels {
                     ctx.asyncCopyWaitGroup(0);
                 }
                 ctx.localBarrier();
+                if (round + 1 < rounds) {
+                    sGm[tid] = nextGm;
+                    sUm[tid] = nextUm;
+                    ctx.localBarrier();
+                }
             }
 
             for (int t = 0; t < SUB_TILES; t++) {

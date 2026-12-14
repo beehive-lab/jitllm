@@ -67,6 +67,16 @@ final class DelegatingModel implements TextGenerationModel {
 
     private final KvCacheManager sessions;
 
+    /** The loaded model this facade delegates to; the load's JFR event reads it. */
+    Model delegate() {
+        return delegate;
+    }
+
+    /** How this model's key/value storage is shaped; the performance-cliff check reads it. */
+    org.beehive.jitllm.runtime.policy.StorageOptions storageOptions() {
+        return storageOptions;
+    }
+
     /**
      * The handle's internal compiled-program cache, and the binding domains programs are keyed
      * against.

@@ -513,6 +513,195 @@ public final class Qwen35DeltaNetKernels {
         }
     }
 
+    /** Columns one workgroup of {@link #deltaRuleTiled} owns. */
+    public static final int DELTA_RULE_TILE_COLUMNS = 32;
+
+    /** The widest state {@link #deltaRuleTiled} holds in shared memory: 128 rows. */
+    public static final int DELTA_RULE_TILE_MAX_ROWS = 128;
+
+    // @formatter:off
+    /**
+     * {@link #deltaRuleSplit8} over a 32-column tile of a head instead of the whole head, with the
+     * tile's decayed state kept in shared memory between the two sweeps.
+     *
+     * <p>Columns of the delta rule are independent: a column's prediction, correction and readout
+     * read only that column of the state. So a head splits into {@code stateDim / 32} workgroups,
+     * which puts four times the workgroups on the device for a 128-wide head, and each workgroup
+     * reads its slice of the state from global memory once and writes it once, where the whole-head
+     * kernels read and write it twice.
+     *
+     * <p>Lane {@code (part, c)}, {@code tid = part * 32 + c}, owns rows {@code [part * rows, (part
+     * + 1) * rows)} of column {@code tile * 32 + c}, {@code rows = stateDim / 8}. The decayed value
+     * is stored to shared memory as a float and read back, the same rounding the eight-part kernel
+     * gets by storing it to global memory; both reductions are folded and combined in the same
+     * order, so the result is bit-identical to {@link #deltaRuleSplit8}.
+     *
+     * <p>Worker: {@code valueHeads * (stateDim / 32)} workgroups of 256 lanes. Requires {@code
+     * stateDim} a multiple of 32 and at most 128.
+     */
+    // @formatter:on
+    public static void deltaRuleTiled(
+            KernelContext context,
+            FloatArray q,
+            FloatArray k,
+            FloatArray v,
+            FloatArray decay,
+            FloatArray beta,
+            FloatArray state,
+            FloatArray out,
+            int keyHeads,
+            int stateDim,
+            int stateOffset) {
+        int tiles = stateDim / DELTA_RULE_TILE_COLUMNS;
+        int head = context.groupIdx / tiles;
+        int tile = context.groupIdx % tiles;
+        int tid = context.localIdx;
+        int c = tid % DELTA_RULE_TILE_COLUMNS;
+        int part = tid / DELTA_RULE_TILE_COLUMNS;
+        int column = tile * DELTA_RULE_TILE_COLUMNS + c;
+
+        float[] tileState =
+                context.allocateFloatLocalArray(DELTA_RULE_TILE_MAX_ROWS * DELTA_RULE_TILE_COLUMNS);
+        float[] shared =
+                context.allocateFloatLocalArray(DELTA_RULE_PARTS * DELTA_RULE_TILE_COLUMNS);
+
+        int stateBase = stateOffset + head * stateDim * stateDim;
+        int kvBase = (head % keyHeads) * stateDim;
+        int valueBase = head * stateDim;
+
+        float g = decay.get(head);
+        float b = beta.get(head);
+
+        int rows = stateDim / DELTA_RULE_PARTS;
+        int rowStart = part * rows;
+        int rowEnd = rowStart + rows;
+
+        float partial = 0.0f;
+        for (int i = rowStart; i < rowEnd; i++) {
+            float decayed = state.get(stateBase + i * stateDim + column) * g;
+            tileState[i * DELTA_RULE_TILE_COLUMNS + c] = decayed;
+            partial += decayed * k.get(kvBase + i);
+        }
+        shared[tid] = partial;
+        context.localBarrier();
+
+        float prediction = 0.0f;
+        for (int p = 0; p < DELTA_RULE_PARTS; p++) {
+            prediction += shared[p * DELTA_RULE_TILE_COLUMNS + c];
+        }
+        float correction = (v.get(valueBase + column) - prediction) * b;
+        context.localBarrier();
+
+        float partialReadout = 0.0f;
+        for (int i = rowStart; i < rowEnd; i++) {
+            float updated =
+                    tileState[i * DELTA_RULE_TILE_COLUMNS + c] + k.get(kvBase + i) * correction;
+            state.set(stateBase + i * stateDim + column, updated);
+            partialReadout += updated * q.get(kvBase + i);
+        }
+        shared[tid] = partialReadout;
+        context.localBarrier();
+
+        if (part == 0) {
+            float readout = 0.0f;
+            for (int p = 0; p < DELTA_RULE_PARTS; p++) {
+                readout += shared[p * DELTA_RULE_TILE_COLUMNS + c];
+            }
+            out.set(valueBase + column, readout);
+        }
+    }
+
+    /** Columns of a value head one workgroup of {@link #deltaRuleSplit8Columns} takes. */
+    public static final int DELTA_RULE_COLUMNS = 32;
+
+    // @formatter:off
+    /**
+     * {@link #deltaRuleSplit8} with a value head's columns spread over {@code stateDim / 32}
+     * workgroups: a column's reductions run over its rows only, so columns need no workgroup in
+     * common. Workgroup {@code head * (stateDim / 32) + block} takes columns {@code [32 block, 32
+     * block + 32)}; lane {@code tid} is part {@code tid >> 5} of column {@code 32 block + (tid &
+     * 31)}, so each warp reads 32 consecutive floats of a row. With one workgroup per head only as
+     * many multiprocessors as heads work; this gives each head {@code stateDim / 32} of them.
+     *
+     * <p>Arithmetic per element, and the order the eight parts are combined, are {@link
+     * #deltaRuleSplit8}'s, so the results are bit-identical to it.
+     *
+     * <p>Worker: {@code valueHeads * stateDim / 32} workgroups of {@code 8 * 32} lanes; {@code
+     * stateDim} a multiple of 32.
+     */
+    // @formatter:on
+    public static void deltaRuleSplit8Columns(
+            KernelContext context,
+            FloatArray q,
+            FloatArray k,
+            FloatArray v,
+            FloatArray decay,
+            FloatArray beta,
+            FloatArray state,
+            FloatArray out,
+            int valueHeads,
+            int keyHeads,
+            int stateDim,
+            int stateOffset) {
+        int blocksPerHead = stateDim / DELTA_RULE_COLUMNS;
+        int head = context.groupIdx / blocksPerHead;
+        int tid = context.localIdx;
+        float[] shared = context.allocateFloatLocalArray(DELTA_RULE_PARTS * DELTA_RULE_COLUMNS);
+        // Uniform across the workgroup, so every lane reaches the barriers inside or none does.
+        if (head < valueHeads) {
+            int block = context.groupIdx - head * blocksPerHead;
+            int lane = tid & (DELTA_RULE_COLUMNS - 1);
+            int part = tid / DELTA_RULE_COLUMNS;
+            int column = block * DELTA_RULE_COLUMNS + lane;
+
+            int stateBase = stateOffset + head * stateDim * stateDim;
+            int kvBase = (head % keyHeads) * stateDim;
+            int valueBase = head * stateDim;
+
+            float g = decay.get(head);
+            float b = beta.get(head);
+
+            int rows = stateDim / DELTA_RULE_PARTS;
+            int rowStart = part * rows;
+            int rowEnd = rowStart + rows;
+
+            float partial = 0.0f;
+            for (int i = rowStart; i < rowEnd; i++) {
+                int index = stateBase + i * stateDim + column;
+                float decayed = state.get(index) * g;
+                state.set(index, decayed);
+                partial += decayed * k.get(kvBase + i);
+            }
+            shared[tid] = partial;
+            context.localBarrier();
+
+            float prediction = 0.0f;
+            for (int p = 0; p < DELTA_RULE_PARTS; p++) {
+                prediction += shared[p * DELTA_RULE_COLUMNS + lane];
+            }
+            float correction = (v.get(valueBase + column) - prediction) * b;
+            context.localBarrier();
+
+            float partialReadout = 0.0f;
+            for (int i = rowStart; i < rowEnd; i++) {
+                int index = stateBase + i * stateDim + column;
+                float updated = state.get(index) + k.get(kvBase + i) * correction;
+                state.set(index, updated);
+                partialReadout += updated * q.get(kvBase + i);
+            }
+            shared[tid] = partialReadout;
+            context.localBarrier();
+
+            if (part == 0) {
+                float readout = 0.0f;
+                for (int p = 0; p < DELTA_RULE_PARTS; p++) {
+                    readout += shared[p * DELTA_RULE_COLUMNS + lane];
+                }
+                out.set(valueBase + column, readout);
+            }
+        }
+    }
+
     /** One lane per (value head, value column) — {@code valueHeads * stateDim} of them. */
     public static void deltaRule(
             KernelContext context,

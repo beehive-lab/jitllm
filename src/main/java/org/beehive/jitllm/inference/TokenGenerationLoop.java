@@ -111,6 +111,41 @@ public final class TokenGenerationLoop {
                 && consumer.cancellationRequested();
     }
 
+    /**
+     * Whether {@link #generateTokensGpu} feeds the seed token at a continuation's start position
+     * before the prompt.
+     *
+     * <p>Both of its loops do — the interleaved one and the prefill one — except the batched
+     * prefill of Qwen2-MoE, which treats the prompt's first token as the seed and feeds the prompt
+     * from the start position instead. A session continuing a sequence has to know which, because
+     * it decides what lands in the start position: see {@link
+     * org.beehive.jitllm.model.Model#continuationFeedsSeed}.
+     */
+    public static boolean gpuLoopFeedsSeed(
+            Model model, org.beehive.jitllm.runtime.policy.ExecutionPolicy policy) {
+        if (policy.phaseStrategy()
+                != org.beehive.jitllm.runtime.policy.ExecutionPolicy.PhaseStrategy.PREFILL_DECODE) {
+            return true;
+        }
+        return !(model.getModelType() == org.beehive.jitllm.model.ModelType.QWEN_2_MOE
+                && policy.prefillBatchSize() > 1);
+    }
+
+    /**
+     * Whether a family whose own loops are {@link #generateTokensQwen3} on the host and {@link
+     * #generateTokensGPUQwen3} on the device feeds the seed at a continuation's start. Neither of
+     * those loops reads the seed — they feed the prompt from the start position — so only the
+     * shared prefill loop the device takes under {@code PREFILL_DECODE} does.
+     */
+    public static boolean qwen3StyleLoopFeedsSeed(
+            Model model, boolean gpu, org.beehive.jitllm.runtime.policy.ExecutionPolicy policy) {
+        return gpu
+                && policy.phaseStrategy()
+                        == org.beehive.jitllm.runtime.policy.ExecutionPolicy.PhaseStrategy
+                                .PREFILL_DECODE
+                && gpuLoopFeedsSeed(model, policy);
+    }
+
     private TokenGenerationLoop() {
         // prevent instantiation
     }
@@ -248,7 +283,6 @@ public final class TokenGenerationLoop {
         List<Integer> generatedTokens = new ArrayList<>();
 
         PromptIngestion ingestion = PromptIngestion.of(state, promptTokens, startPosition);
-        state.recordContinuationFeed(ContinuationFeed.SEED_THEN_PROMPT);
         int currentToken = ingestion.firstToken(); // BOS
         int pos = startPosition;
         int N = promptTokens.size();
@@ -381,7 +415,6 @@ public final class TokenGenerationLoop {
         List<Integer> generatedTokens = new ArrayList<>();
 
         PromptIngestion ingestion = PromptIngestion.of(state, promptTokens, startPosition);
-        state.recordContinuationFeed(ContinuationFeed.SEED_THEN_PROMPT);
         int currentToken = ingestion.firstToken(); // BOS
         int pos = startPosition;
         int N = promptTokens.size();
@@ -471,7 +504,6 @@ public final class TokenGenerationLoop {
 
         // Initialize token variables
         PromptIngestion ingestion = PromptIngestion.of(state, promptTokens, startPosition);
-        state.recordContinuationFeed(ContinuationFeed.SEED_THEN_PROMPT);
         int currentToken = ingestion.firstToken();
         int nextToken;
         int promptIndex = ingestion.firstIndex();
@@ -577,7 +609,6 @@ public final class TokenGenerationLoop {
 
         // Initialize token variables
         PromptIngestion ingestion = PromptIngestion.of(state, promptTokens, startPosition);
-        state.recordContinuationFeed(ContinuationFeed.PROMPT_ONLY);
         int currentToken = ingestion.firstToken(); // BOS?
         int nextToken = 0;
         int promptIndex = 0;
@@ -712,7 +743,6 @@ public final class TokenGenerationLoop {
         int generatedTokenBudget = Math.max(0, maxTokens - startPosition - promptTokens.size());
 
         PromptIngestion ingestion = PromptIngestion.of(state, promptTokens, startPosition);
-        state.recordContinuationFeed(ContinuationFeed.PROMPT_ONLY);
         int position = startPosition;
         int promptConsumed = 0;
 
@@ -818,7 +848,6 @@ public final class TokenGenerationLoop {
         }
         List<Integer> generatedTokens = new ArrayList<>(maxTokens);
         int token = state.latestToken; // BOS?
-        state.recordContinuationFeed(ContinuationFeed.SEED_THEN_PROMPT);
         int nextToken;
         int promptIndex = 0;
         ByteArrayOutputStream baos = new ByteArrayOutputStream(5);
@@ -1037,11 +1066,6 @@ public final class TokenGenerationLoop {
         List<Integer> generatedTokens = new ArrayList<>();
 
         PromptIngestion ingestion = PromptIngestion.of(cursor.seed(), promptTokens, startPosition);
-        // Only the batched branch treats Qwen2-MoE's seed as the prompt's own head (below).
-        state.recordContinuationFeed(
-                batched && model.getModelType() == org.beehive.jitllm.model.ModelType.QWEN_2_MOE
-                        ? ContinuationFeed.PROMPT_ONLY
-                        : ContinuationFeed.SEED_THEN_PROMPT);
         int currentToken = ingestion.firstToken();
         int pos = startPosition;
         int promptSize = promptTokens.size();
@@ -1217,7 +1241,6 @@ public final class TokenGenerationLoop {
 
         // === Token Generation Loop ===
         PromptIngestion ingestion = PromptIngestion.of(cursor.seed(), promptTokens, startPosition);
-        state.recordContinuationFeed(ContinuationFeed.SEED_THEN_PROMPT);
         int currentToken = ingestion.firstToken();
         int nextToken;
         int promptIndex = ingestion.firstIndex();
@@ -1355,7 +1378,6 @@ public final class TokenGenerationLoop {
 
         // Initialize token variables
         PromptIngestion ingestion = PromptIngestion.of(state, promptTokens, startPosition);
-        state.recordContinuationFeed(ContinuationFeed.PROMPT_ONLY);
         int currentToken = ingestion.firstToken(); // BOS?
         int nextToken = 0;
         int promptIndex = 0;
@@ -1505,7 +1527,6 @@ public final class TokenGenerationLoop {
 
         // Initialize token variables
         PromptIngestion ingestion = PromptIngestion.of(state, promptTokens, startPosition);
-        state.recordContinuationFeed(ContinuationFeed.SEED_THEN_PROMPT);
         int currentToken = ingestion.firstToken();
         int nextToken;
         int promptIndex = ingestion.firstIndex();
@@ -1604,7 +1625,6 @@ public final class TokenGenerationLoop {
         List<Integer> generatedTokens = new ArrayList<>();
 
         PromptIngestion ingestion = PromptIngestion.of(state, promptTokens, startPosition);
-        state.recordContinuationFeed(ContinuationFeed.SEED_THEN_PROMPT);
         int currentToken = ingestion.firstToken();
         int nextToken;
         int promptIndex = ingestion.firstIndex();
@@ -1692,7 +1712,6 @@ public final class TokenGenerationLoop {
         List<Integer> generatedTokens = new ArrayList<>();
 
         PromptIngestion ingestion = PromptIngestion.of(state, promptTokens, startPosition);
-        state.recordContinuationFeed(ContinuationFeed.SEED_THEN_PROMPT);
         int currentToken = ingestion.firstToken();
         int nextToken;
         int promptIndex = ingestion.firstIndex();

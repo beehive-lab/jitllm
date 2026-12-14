@@ -23,8 +23,8 @@ import java.util.List;
 import java.util.Set;
 import java.util.function.IntConsumer;
 import org.beehive.jitllm.inference.CancellableTokenConsumer;
-import org.beehive.jitllm.inference.ContinuationFeed;
 import org.beehive.jitllm.inference.sampler.Sampler;
+import org.beehive.jitllm.inference.sampler.SamplingParams;
 import org.beehive.jitllm.model.Model;
 import org.beehive.jitllm.model.format.ChatFormat;
 import org.beehive.jitllm.runtime.diagnostics.DiagnosticCode;
@@ -91,11 +91,25 @@ final class DelegatingSession implements GenerationSession {
      */
     private List<Integer> carriedHistory = List.of();
 
+    /** Prompt tokens the current request found already in the cache; for the timings. */
+    private int reusedPromptTokens;
+
     /**
-     * Whether the last token of {@link #encodedContext} was sampled but never fed: the previous
-     * turn was cut by its budget or cancelled. A turn that ended on its stop token fed it.
+     * Whether the last turn ended on a stop token. Only then is every retained token in the
+     * key/value cache: a turn cut short by {@code maxNewTokens}, a stop sequence or a cancellation
+     * ends with a sampled token the model has not consumed, and continuing from it resumes one
+     * position off. A conversation request after such a turn keeps only the tokens before it.
      */
-    private boolean lastTokenPending;
+    private boolean lastTurnComplete = true;
+
+    /**
+     * Where the retained tokens sit in the key/value cache: token {@code i} is at position {@code i
+     * + seedSlot}. One when the first turn fed the state's initial seed ahead of a prompt that does
+     * not open with it — a loop that feeds seeds, on a family whose seed is a start-header token
+     * its prompts do not repeat — and zero otherwise. Fixed by the first turn, because every later
+     * turn continues from the next free position.
+     */
+    private int seedSlot;
 
     /**
      * How this session executes, resolved once at construction.
@@ -124,7 +138,12 @@ final class DelegatingSession implements GenerationSession {
         this.gpu = gpu;
         this.contextLength = contextLength;
         this.lease = lease;
-        this.encoder = new ConversationEncoder(model, thinkingMode, reasoningEffort);
+        this.encoder =
+                new ConversationEncoder(
+                        model,
+                        thinkingMode,
+                        reasoningEffort,
+                        EmbeddedTemplateEncoder.forSession(model, owner.info().source()));
         this.executionPolicy = executionPolicy;
         // The runtime decides what this session owns: its own state and plan, or a borrowed
         // workspace and a shared program.
@@ -191,9 +210,64 @@ final class DelegatingSession implements GenerationSession {
                 false);
     }
 
+    /** Whether this session has checked its plan for performance cliffs. */
+    private boolean cliffsChecked;
+
+    /**
+     * Reports the performance cliffs this session's plan falls into, the first time it is about to
+     * generate. Only after the early returns: a request that returns without generating must not
+     * build, or fail to build, a plan.
+     */
+    private void checkCliffsOnce() {
+        if (cliffsChecked) {
+            return;
+        }
+        cliffsChecked = true;
+        org.beehive.jitllm.runtime.diagnostics.PerformanceCliffs.report(
+                org.beehive.jitllm.runtime.diagnostics.PerformanceCliffs.detect(
+                        org.beehive.jitllm.runtime.diagnostics.PerformanceCliffs.factsOf(
+                                prepare(), gpu, owner.storageOptions())));
+    }
+
     @Override
     public GenerationResult generate(GenerationRequest request) {
         ensureUsable();
+        org.beehive.jitllm.runtime.diagnostics.JitllmEvents.Generation event =
+                new org.beehive.jitllm.runtime.diagnostics.JitllmEvents.Generation();
+        event.begin();
+        GenerationResult result = null;
+        Throwable failure = null;
+        try {
+            result = generateUnrecorded(request);
+            return result;
+        } catch (RuntimeException | Error thrown) {
+            failure = thrown;
+            throw thrown;
+        } finally {
+            // Committed whether the call returned or threw, so a failed generation still shows
+            // on the timeline, with how long it ran before it failed.
+            event.end();
+            if (event.shouldCommit()) {
+                event.architecture = model.getModelType().name();
+                event.gpu = gpu;
+                if (result != null) {
+                    event.promptTokens = result.promptTokens();
+                    event.generatedTokens = result.generatedTokens();
+                    GenerationTimings t = result.timings();
+                    event.prefillNanos = t.prefill().toNanos();
+                    event.decodeNanos = t.decode().toNanos();
+                    event.decodeTokensPerSecond = t.generatedTokensPerSecond();
+                    event.finishReason = result.finishReason().name();
+                } else {
+                    event.finishReason = org.beehive.jitllm.runtime.diagnostics.JitllmEvents.ERROR;
+                    event.failure = String.valueOf(failure);
+                }
+                event.commit();
+            }
+        }
+    }
+
+    private GenerationResult generateUnrecorded(GenerationRequest request) {
 
         // Cancelled before it started: return without touching the session's state.
         CancellationToken cancellation = request.cancellation();
@@ -206,45 +280,83 @@ final class DelegatingSession implements GenerationSession {
                     new GenerationTimings(Duration.ZERO, Duration.ZERO, 0, 0));
         }
 
+        // Checked before the prompt is encoded or any history is consumed, so a refused request
+        // leaves the session as it found it.
+        SamplingParams sampling =
+                new SamplingParams(
+                        request.temperature(),
+                        request.topP(),
+                        request.topK(),
+                        request.minP(),
+                        request.repeatPenalty(),
+                        request.presencePenalty(),
+                        request.frequencyPenalty(),
+                        request.seed() != null ? request.seed() : System.nanoTime());
+        // Device-side argmax returns a token id and never shows the host the scores, so a
+        // processor here would be skipped without a word. Refuse instead. The session's policy is
+        // the one the generation loops and logits layers read, after DeviceSamplingSupport has
+        // sent a family that cannot sample on the device back to the host; the system property
+        // is neither.
+        if (!sampling.isPlain()
+                && executionPolicy.samplingResidency()
+                        == org.beehive.jitllm.runtime.policy.ExecutionPolicy.SamplingResidency
+                                .DEVICE) {
+            throw new IllegalArgumentException(
+                    DiagnosticCode.REQUEST_INVALID.prefix()
+                            + "topK, minP and the penalties need host sampling, but this session"
+                            + " samples on the device (-Djitllm.deviceSample=true or"
+                            + " SamplingResidency.DEVICE)");
+        }
+
         boolean promptForm = request.messages() == null;
-        // Decided before anything changes, so a request refused below leaves the session as it was.
-        TurnPlan plan = promptForm ? planPrompt(request) : planConversation(request);
-        int newTokens = plan.full().size() - plan.reused();
-        if (plan.full().size() >= contextLength) {
+        boolean feedsSeed = runtime.continuationFeedsSeed(model, gpu, executionPolicy);
+        List<Integer> promptTokens =
+                promptForm ? encodePrompt(request) : encodeConversation(request, feedsSeed);
+        // Where this turn starts writing, and what the loop is handed. The first turn starts at
+        // zero with the whole prompt, and the loop decides whether the state's seed leads it. A
+        // continuation starts at the next free position. A loop that feeds the seed there is given
+        // the turn's first token as its seed and the rest as its prompt; one that does not is given
+        // the whole prompt. Either way the turn's tokens land in consecutive positions right after
+        // the retained ones, exactly once each, which a family with recurrent state depends on:
+        // feeding the last token of the previous turn again would add it to that state twice.
+        int start;
+        List<Integer> loopPrompt;
+        if (position == 0) {
+            start = 0;
+            loopPrompt = promptTokens;
+            seedSlot =
+                    feedsSeed
+                                    && org.beehive.jitllm.inference.PromptIngestion.of(
+                                                            runtime.seedToken(), promptTokens, 0)
+                                                    .firstIndex()
+                                            == 0
+                            ? 1
+                            : 0;
+        } else {
+            start = position + seedSlot;
+            if (feedsSeed) {
+                runtime.reseed(promptTokens.get(0));
+                loopPrompt = promptTokens.subList(1, promptTokens.size());
+            } else {
+                loopPrompt = promptTokens;
+            }
+        }
+        if (start + promptTokens.size() >= contextLength) {
             return new GenerationResult(
                     "",
-                    newTokens,
+                    promptTokens.size(),
                     0,
                     FinishReason.CONTEXT_FULL,
-                    new GenerationTimings(Duration.ZERO, Duration.ZERO, newTokens, 0));
+                    new GenerationTimings(Duration.ZERO, Duration.ZERO, promptTokens.size(), 0));
         }
+
+        // The first generation is where a plan gets built; that is when its cliffs are reported.
+        checkCliffsOnce();
 
         // Consumed by this turn's prompt, or superseded by a conversation-form request.
         carriedHistory = List.of();
 
-        if (plan.reset()) {
-            resetForDivergence();
-        } else {
-            // Rewound to the plan's start: everything from there on is fed again.
-            position = plan.start();
-            encodedContext.truncate(plan.start());
-        }
-        if (plan.seed() != null) {
-            runtime.reseed(plan.seed());
-        }
-        List<Integer> promptTokens =
-                new ArrayList<>(
-                        plan.full()
-                                .subList(
-                                        plan.seed() != null ? plan.start() + 1 : plan.start(),
-                                        plan.full().size()));
-
-        Sampler sampler =
-                Sampler.selectSampler(
-                        model.configuration().vocabularySize(),
-                        request.temperature(),
-                        request.topP(),
-                        request.seed() != null ? request.seed() : System.nanoTime());
+        Sampler sampler = Sampler.select(model.configuration().vocabularySize(), sampling);
 
         // Tool-aware stop handling is a consequence of attaching tools, never an independent
         // choice, and the facade never exposes a stop-token set [§6].
@@ -255,12 +367,16 @@ final class DelegatingSession implements GenerationSession {
                         model.tokenizer(),
                         model.chatFormat().displayFilter(model.tokenizer()),
                         stopTokens,
+                        request.stopSequences(),
                         request.onEvent(),
                         request.onToken());
-        // With a cancellation token, the loops can see it through the consumer they already take,
-        // and stop after the token being delivered (TokenGenerationLoop.cancellationRequested).
+        // With a cancellation token or stop sequences, the loops can see either through the
+        // consumer
+        // they already take, and stop after the token being delivered
+        // (TokenGenerationLoop.cancellationRequested). A completed stop sequence ends generation
+        // there instead of after maxNewTokens.
         var cancellable =
-                cancellation == null
+                cancellation == null && request.stopSequences().isEmpty()
                         ? null
                         : new CancellableTokenConsumer() {
                             private boolean cancelled;
@@ -272,7 +388,10 @@ final class DelegatingSession implements GenerationSession {
 
                             @Override
                             public boolean cancellationRequested() {
-                                cancelled = cancellation.isCancelled();
+                                if (events.stopSequenceHit()) {
+                                    return true;
+                                }
+                                cancelled = cancellation != null && cancellation.isCancelled();
                                 return cancelled;
                             }
 
@@ -291,26 +410,30 @@ final class DelegatingSession implements GenerationSession {
         // it would write past the key/value cache this session was sized for. A prompt that
         // opens with the token the state is seeded with occupies one position less (it is fed
         // once), so it is counted by what is ingested, not by its length; otherwise that position
-        // would become one more generated token than the request asked for.
+        // would become one more generated token than the request asked for. A continuation on a
+        // loop that feeds the seed has the same shape — the turn's first token is the seed — so it
+        // is counted the same way; counting its whole length generated one token too many.
         int ingested =
-                promptTokens.size()
-                        - org.beehive.jitllm.inference.PromptIngestion.of(
-                                        runtime.executionState(), promptTokens, position)
-                                .firstIndex();
-        int budget = Math.min(position + ingested + request.maxNewTokens(), contextLength);
+                start == 0
+                        ? promptTokens.size()
+                                - org.beehive.jitllm.inference.PromptIngestion.of(
+                                                runtime.seedToken(), promptTokens, 0)
+                                        .firstIndex()
+                        : feedsSeed ? promptTokens.size() - 1 : promptTokens.size();
+        int budget = Math.min(start + ingested + request.maxNewTokens(), contextLength);
         List<Integer> responseTokens;
         if (gpu) {
             // The runtime already decided what this session executes with — its own state and plan,
             // or a binding domain's workspace and shared program. No mode check here.
             responseTokens =
                     runtime.generateOnGpu(
-                            model, position, promptTokens, stopTokens, budget, sampler, onToken);
+                            model, start, loopPrompt, stopTokens, budget, sampler, onToken);
         } else {
             responseTokens =
                     model.generateTokens(
                             runtime.executionState(),
-                            position,
-                            promptTokens,
+                            start,
+                            loopPrompt,
                             stopTokens,
                             budget,
                             sampler,
@@ -322,21 +445,18 @@ final class DelegatingSession implements GenerationSession {
 
         boolean hitStopToken =
                 !responseTokens.isEmpty() && stopTokens.contains(responseTokens.getLast());
+        lastTurnComplete = hitStopToken;
         if (hitStopToken) {
             responseTokens.removeLast();
         }
 
-        int responseStart = plan.full().size();
-        position = responseStart + responseTokens.size();
+        int responseStart = position + promptTokens.size();
+        position += promptTokens.size() + responseTokens.size();
         // Exactly what the key/value cache now holds, so the next conversation can be compared
         // against it. The terminal stop token is not here for the same reason it is not in
         // position: it was removed above.
-        encodedContext.append(plan.full().subList(plan.start(), plan.full().size()));
+        encodedContext.append(promptTokens);
         encodedContext.append(responseTokens);
-        // A turn that ended on its stop token fed its last kept token before sampling the stop;
-        // one cut by the budget or cancelled sampled it and stopped. Only the first is in the
-        // cache.
-        lastTokenPending = !hitStopToken && !responseTokens.isEmpty();
         started = true;
         if (promptForm) {
             dropReasoningFromHistory(responseStart, responseTokens);
@@ -349,20 +469,19 @@ final class DelegatingSession implements GenerationSession {
         FinishReason reason =
                 hitStopToken
                         ? FinishReason.STOP_TOKEN
-                        : position >= contextLength
+                        : position + seedSlot >= contextLength
                                 ? FinishReason.CONTEXT_FULL
                                 : FinishReason.MAX_TOKENS;
-        // A stop token still wins: the model had finished. A stop sequence found below wins too,
-        // since the answer had already ended there. Use the loop's observation, not the live
-        // flag: events.finish() can cancel from its final callback after decoding has ended.
+        // A stop token still wins: the model had finished. A stop sequence wins too, since the
+        // answer had already ended there. Use the loop's observation, not the live flag:
+        // events.finish() can cancel from its final callback after decoding has ended.
         if (!hitStopToken && cancellable != null && cancellable.wasCancelled()) {
             reason = FinishReason.CANCELLED;
         }
-
-        String truncated = applyStopSequences(completion, request.stopSequences());
-        if (truncated.length() < completion.length()) {
+        // The stream already ended the text where the stop sequence began; nothing past it was
+        // published.
+        if (events.stopSequenceHit()) {
             reason = FinishReason.STOP_SEQUENCE;
-            completion = truncated;
         }
 
         // Tool calls are extracted only when tools were supplied: a response that happens to
@@ -376,31 +495,11 @@ final class DelegatingSession implements GenerationSession {
 
         return new GenerationResult(
                 completion,
-                newTokens,
+                promptTokens.size(),
                 responseTokens.size(),
                 reason,
-                timings(newTokens, responseTokens.size()),
+                timings(promptTokens.size(), responseTokens.size(), reusedPromptTokens),
                 toolCalls);
-    }
-
-    /**
-     * Stop sequences are applied to the produced text rather than used to halt generation. The
-     * result is the same text a caller would have got, at the cost of tokens that were generated
-     * and then discarded. (The loops can now stop early, through {@link CancellationToken};
-     * stopping on a sequence would additionally need the decoded text inside the loop.)
-     */
-    private static String applyStopSequences(String text, List<String> stopSequences) {
-        int cut = -1;
-        for (String stop : stopSequences) {
-            if (stop == null || stop.isEmpty()) {
-                continue;
-            }
-            int index = text.indexOf(stop);
-            if (index >= 0 && (cut < 0 || index < cut)) {
-                cut = index;
-            }
-        }
-        return cut < 0 ? text : text.substring(0, cut);
     }
 
     /**
@@ -409,13 +508,14 @@ final class DelegatingSession implements GenerationSession {
      * process-global, so a second session generating concurrently would overwrite these — one more
      * thing the engine tier fixes.
      */
-    private GenerationTimings timings(int promptTokens, int generatedTokens) {
+    private GenerationTimings timings(int promptTokens, int generatedTokens, int reused) {
         MetricsReport report = org.beehive.jitllm.auxiliary.RunMetrics.report();
         return new GenerationTimings(
                 Duration.ofNanos(report.valueOr(MetricKey.PREFILL_TIME, 0L)),
                 Duration.ofNanos(report.valueOr(MetricKey.DECODE_TIME, 0L)),
                 promptTokens,
-                generatedTokens);
+                generatedTokens,
+                reused);
     }
 
     /**
@@ -424,6 +524,8 @@ final class DelegatingSession implements GenerationSession {
      * and not per request.
      */
     private List<Integer> encodePrompt(GenerationRequest request) {
+        // A turn continues the session: everything it already holds is reused.
+        reusedPromptTokens = position;
         ChatFormat chatFormat = model.chatFormat();
         List<Integer> tokens = new ArrayList<>();
         tokens.addAll(carriedHistory);
@@ -469,20 +571,12 @@ final class DelegatingSession implements GenerationSession {
      * began; the answer is fed again with the next turn. One that also carries recurrent state
      * cannot rewind, because that state has already consumed the reasoning, so it is reset and the
      * whole history, answer included, is fed again.
-     *
-     * <p>The rewind leaves the generation seed alone, and that is only correct because the next
-     * turn never trusts it: {@link #planContinuation} always re-feeds the last retained token (here
-     * the last prompt token, at {@code responseStart - 1}) and, for a loop that feeds the seed,
-     * reseeds with exactly that token. Before it did, a Llama-style loop fed the seed it was left
-     * with — the last <i>reasoning</i> token — at {@code responseStart}, one slot ahead of the
-     * answer.
      */
     private void dropReasoningFromHistory(int responseStart, List<Integer> responseTokens) {
         List<Integer> answer = answerOf(responseTokens);
         if (answer == null) {
             return;
         }
-        lastTokenPending = false; // the last prompt token was fed: it produced the response
         if (canRewind()) {
             position = responseStart;
             encodedContext.truncate(responseStart);
@@ -537,128 +631,61 @@ final class DelegatingSession implements GenerationSession {
     }
 
     /**
-     * What one turn feeds, decided before anything about the session changes.
-     *
-     * @param full the complete model input this turn continues from: everything the cache should
-     *     hold before the response
-     * @param start the position the turn starts at, and how much of {@link #encodedContext} it
-     *     keeps; every token of {@code full} from here on is fed
-     * @param reused how many tokens of {@code full} were already in the cache — what the result
-     *     does not count as prompt tokens
-     * @param reset whether the sequence is reset first ({@code start} is then 0)
-     * @param seed for a loop that feeds the seed first: the token to reseed with, {@code
-     *     full[start]}, which the loop then writes at {@code start}; {@code null} to leave the seed
-     *     as the previous turn left it
-     */
-    private record TurnPlan(
-            List<Integer> full, int start, int reused, boolean reset, Integer seed) {}
-
-    /**
-     * The model's own chat template, continuing whatever the cache holds: the prompt form always
-     * extends the session's history, so the whole retained context is the common prefix.
-     */
-    private TurnPlan planPrompt(GenerationRequest request) {
-        List<Integer> full = new ArrayList<>(encodedContext.tokens());
-        full.addAll(encodePrompt(request));
-        return planContinuation(full, encodedContext.size());
-    }
-
-    /**
      * Encodes the whole conversation, and feeds the model only the part it does not already hold.
      *
      * <p>The session is a <b>cache, not a memory</b> [§2]: what it retains is derived from the
      * request and never added to it. So the encoded input is computed in full, every time, and the
      * only question is how much of it has to be sent again.
      *
-     * <p><b>What is reused is the longest common encoded-token prefix</b>, when the family's state
-     * is purely positional: an edited last user turn, or a reasoning model's previous answer
-     * replayed without its {@code <think>} block, keeps everything up to where the encodings part.
-     * A family that also carries recurrent state cannot rewind — that state has consumed every
-     * token — so it reuses only an exact prefix of everything retained, and any divergence resets
-     * and re-encodes from the start. Correctness does not depend on detecting <i>why</i> it
-     * diverged.
+     * <p><b>Reuse keeps the longest common encoded-token prefix.</b> When the input extends what
+     * the session holds, only the new part is fed. When it diverges — an edited earlier turn, an
+     * assistant turn the template renders differently from how it was generated, a different
+     * question after the same system prompt — the session rewinds to where the two part and feeds
+     * the rest (see {@link #rewindTo}). Correctness does not depend on detecting <i>why</i> it
+     * diverged, only on never keeping a token the input does not repeat.
+     *
+     * <p>A family that carries recurrent state cannot rewind, because that state has already
+     * consumed the tokens past the divergence; it starts over instead.
      */
-    private TurnPlan planConversation(GenerationRequest request) {
+    private List<Integer> encodeConversation(GenerationRequest request, boolean feedsSeed) {
         List<Integer> full = encoder.encode(request.messages(), request.tools());
-        return planContinuation(full, encodedContext.commonPrefixLength(full));
-    }
-
-    /**
-     * Where a turn whose input is {@code full} starts, given that the cache holds its first {@code
-     * common} tokens.
-     *
-     * <h2>The slot mapping</h2>
-     *
-     * <p>Slot {@code i} of the key/value cache holds {@code encodedContext[i]}, for every {@code i}
-     * below {@link #position} — except possibly the last, which is <b>pending</b> when the previous
-     * turn was cut by the budget or cancelled: the loops sample that token and stop without feeding
-     * it. A turn therefore never starts at {@code common}; it starts one earlier, at {@code R =
-     * common - 1}, and writes {@code full[R]} into slot {@code R} again. For a slot that was
-     * written, that recomputes the same entry from the same token and the same prefix; for a
-     * pending one, it is the write that was missing.
-     *
-     * <p>How {@code full[R]} reaches slot {@code R} depends on the generation loop (see {@link
-     * org.beehive.jitllm.inference.ContinuationFeed}):
-     *
-     * <ul>
-     *   <li><b>Seed first</b> (Llama, Mistral, Devstral, Phi3, Granite; every GPU prefill/decode
-     *       loop): at {@code startPosition > 0} the loop feeds the seed at the start position and
-     *       the prompt after it, so the seed is {@code full[R]} and the prompt {@code full[R+1..]}.
-     *       The loops leave the seed as the last token they sampled — already in the cache after a
-     *       stop, pending after a budget cut — so continuing at {@code position} with it, as this
-     *       session used to, wrote that token a second time at {@code position} (or left {@code
-     *       position - 1} unwritten) and shifted the whole new turn one slot to the right.
-     *   <li><b>Prompt only</b> (the Qwen 3 loops: Qwen2/3, Gemma 4, DeepSeek2, LFM2, gpt-oss): the
-     *       seed is never fed after position 0, so the prompt is {@code full[R..]} and the seed is
-     *       left alone.
-     * </ul>
-     *
-     * <p>The seed-is-BOS distinction ({@code PromptIngestion.firstIndex() == 1}) only matters at
-     * position 0, where both conventions feed a prompt that opens with its seed once. A rewind to
-     * {@code R >= 1} never sees it, which is why a common prefix shorter than two tokens resets
-     * instead.
-     */
-    private TurnPlan planContinuation(List<Integer> full, int common) {
+        reusedPromptTokens = 0;
         if (encodedContext.isEmpty()) {
             // Nothing retained: a fresh session, or one just reset. There is nothing to diverge
             // from and nothing to undo, so the sequence is left exactly as the model set it up.
-            return new TurnPlan(full, 0, 0, false, null);
+            return full;
         }
-        ContinuationFeed feed = continuationFeed();
-        if (canRewind()) {
-            boolean seedFirst = feed == ContinuationFeed.SEED_THEN_PROMPT;
-            // At least one token of full must be left for the prompt itself.
-            int start = Math.min(common - 1, full.size() - (seedFirst ? 2 : 1));
-            if (start < 1) {
-                return new TurnPlan(full, 0, 0, true, null);
-            }
-            return new TurnPlan(full, start, common, false, seedFirst ? full.get(start) : null);
+        // A loop that feeds a seed takes the turn's first token as one, so it needs two.
+        int keep = encodedContext.keepFor(full, lastTurnComplete, canRewind(), feedsSeed ? 2 : 1);
+        if (keep == 0) {
+            resetForDivergence();
+            return full;
         }
-        // Cannot rewind: reuse only an exact prefix of everything retained.
-        if (common < encodedContext.size()) {
-            return new TurnPlan(full, 0, 0, true, null);
+        if (keep < encodedContext.size()) {
+            rewindTo(keep);
         }
-        int start = encodedContext.size();
-        if (feed == ContinuationFeed.PROMPT_ONLY && lastTokenPending) {
-            // Never consumed — not by the cache, not by recurrent state — so feeding it now is not
-            // a rewind. It is the write the previous turn skipped.
-            start--;
-        }
-        return new TurnPlan(full, start, encodedContext.size(), false, null);
+        reusedPromptTokens = keep;
+        return new ArrayList<>(full.subList(keep, full.size()));
     }
 
-    /** The loop convention this session's state last ran with, or {@code null} if none yet. */
-    private ContinuationFeed continuationFeed() {
-        org.beehive.jitllm.inference.state.State state = runtime.executionState();
-        return state == null ? null : state.continuationFeed();
+    /** Whether this session can return its key/value cache to an earlier position. */
+    private boolean canRewind() {
+        return model.configuration().recurrentStateBytes() == 0;
     }
 
     /**
-     * Whether the cache can be rewound: the family's state is purely positional, and the loop has
-     * said where it puts a continuation's tokens.
+     * Rewinds the sequence so that the first {@code keep} retained tokens are its whole history.
+     *
+     * <p>Attention reads the cache only up to the current position, and every slot from the new
+     * position on is written again before it is read (see {@link #reset()}), so moving the position
+     * back is the whole rewind for a family whose only per-sequence memory is the key/value cache.
+     * The next turn then continues from there exactly as it would continue a history that had
+     * always ended after {@code keep} tokens.
      */
-    private boolean canRewind() {
-        return model.configuration().recurrentStateBytes() == 0 && continuationFeed() != null;
+    private void rewindTo(int keep) {
+        position -= encodedContext.size() - keep;
+        encodedContext.truncate(keep);
+        lastTurnComplete = true;
     }
 
     /**
@@ -672,7 +699,6 @@ final class DelegatingSession implements GenerationSession {
         position = 0;
         started = false;
         encodedContext.clear();
-        lastTokenPending = false;
         runtime.reset();
     }
 
@@ -702,7 +728,6 @@ final class DelegatingSession implements GenerationSession {
         position = 0;
         started = false;
         encodedContext.clear();
-        lastTokenPending = false;
         // Only this session's logical state. The lowered runtime deliberately does not reach into
         // the shared workspace here — that would be another session's turn.
         runtime.reset();

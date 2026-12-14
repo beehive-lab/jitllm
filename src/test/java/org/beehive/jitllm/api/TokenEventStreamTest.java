@@ -18,6 +18,7 @@
 package org.beehive.jitllm.api;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
@@ -195,5 +196,114 @@ public class TokenEventStreamTest {
         assertEquals(
                 List.of(1, 99, 2),
                 run(List.of(1, 99, 2)).events().stream().map(GenerationEvent::tokenId).toList());
+    }
+
+    // ---- stop sequences ----
+
+    private record StopRun(List<GenerationEvent> events, String text, boolean hit) {}
+
+    private static StopRun runWithStops(List<Integer> tokens, List<String> stops) {
+        List<GenerationEvent> events = new ArrayList<>();
+        List<String> texts = new ArrayList<>();
+        StubTokenizer tokenizer = new StubTokenizer();
+        TokenEventStream stream =
+                new TokenEventStream(
+                        tokenizer,
+                        tokenizer::shouldDisplayToken,
+                        STOP,
+                        stops,
+                        events::add,
+                        texts::add);
+        tokens.forEach(stream::accept);
+        String text = stream.finish();
+        assertEquals(
+                "concatenated event text must equal the response", String.join("", texts), text);
+        assertEquals(
+                String.join("", texts),
+                events.stream().map(GenerationEvent::text).reduce("", String::concat));
+        return new StopRun(events, text, stream.stopSequenceHit());
+    }
+
+    @Test
+    public void aStopSequenceEndsTheTextWhereItBegins() {
+        StopRun run = runWithStops(List.of(1, 2, 3, 1), List.of("bc"));
+        assertEquals("a", run.text());
+        assertTrue(run.hit());
+        assertEquals(
+                "every generated token is still one event",
+                List.of(1, 2, 3, 1),
+                run.events().stream().map(GenerationEvent::tokenId).toList());
+    }
+
+    @Test
+    public void theLoopIsToldAsSoonAsTheStopSequenceIsEmitted() {
+        StubTokenizer tokenizer = new StubTokenizer();
+        TokenEventStream stream =
+                new TokenEventStream(
+                        tokenizer,
+                        tokenizer::shouldDisplayToken,
+                        STOP,
+                        List.of("bc"),
+                        e -> {},
+                        t -> {});
+        stream.accept(1);
+        stream.accept(2);
+        stream.accept(3);
+        assertFalse("token 3 is still held", stream.stopSequenceHit());
+        stream.accept(1);
+        assertTrue(stream.stopSequenceHit());
+    }
+
+    @Test
+    public void aPossibleStartIsReleasedWhenGenerationEndsWithoutAMatch() {
+        StopRun run = runWithStops(List.of(1, 2, 3), List.of("cb"));
+        assertEquals("abc", run.text());
+        assertFalse(run.hit());
+    }
+
+    @Test
+    public void textThatCannotStartAStopIsPublishedWithoutDelay() {
+        List<GenerationEvent> events = new ArrayList<>();
+        StubTokenizer tokenizer = new StubTokenizer();
+        TokenEventStream stream =
+                new TokenEventStream(
+                        tokenizer,
+                        tokenizer::shouldDisplayToken,
+                        STOP,
+                        List.of("xyz"),
+                        events::add,
+                        t -> {});
+        stream.accept(1);
+        stream.accept(2);
+        assertEquals(1, events.size());
+        assertEquals("a", events.get(0).text());
+    }
+
+    @Test
+    public void aStopInsideAMultiByteCharacterSequenceMatchesOnceComplete() {
+        StopRun run = runWithStops(List.of(1, 90, 91, 2, 3), List.of("é"));
+        assertEquals("a", run.text());
+        assertTrue(run.hit());
+    }
+
+    @Test
+    public void theEarliestStopSequenceWins() {
+        StopRun run = runWithStops(List.of(1, 2, 3, 1, 1), List.of("c", "bc"));
+        assertEquals("a", run.text());
+    }
+
+    @Test
+    public void heldTextBeforeATerminalStopTokenIsKept() {
+        StopRun run = runWithStops(List.of(1, 2, 99), List.of("bx"));
+        assertEquals("ab", run.text());
+        assertFalse(run.hit());
+        assertEquals(List.of(1, 2), run.events().stream().map(GenerationEvent::tokenId).toList());
+    }
+
+    @Test
+    public void emptyStopSequencesAreIgnored() {
+        StopRun run = runWithStops(List.of(1, 2), List.of(""));
+        assertEquals("ab", run.text());
+        assertFalse(run.hit());
     }
 }

@@ -23,7 +23,6 @@ import org.beehive.jitllm.backend.tornado.kernels.Qwen35MoeBatchKernels;
 import org.beehive.jitllm.backend.tornado.scheduling.WorkerGridFactory;
 import org.beehive.jitllm.backend.tornado.tensor.TornadoTensor;
 import org.beehive.jitllm.backend.tornado.workspace.TornadoWorkspace;
-import org.beehive.jitllm.backend.tornado.workspace.TornadoWorkspaces;
 import org.beehive.jitllm.inference.weights.Qwen35ExpertWeights;
 import org.beehive.jitllm.model.qwen35moe.Qwen35Experts;
 import org.beehive.jitllm.runtime.tensor.DataType;
@@ -32,6 +31,7 @@ import uk.ac.manchester.tornado.api.KernelContext;
 import uk.ac.manchester.tornado.api.TaskGraph;
 import uk.ac.manchester.tornado.api.WorkerGrid;
 import uk.ac.manchester.tornado.api.WorkerGrid2D;
+import uk.ac.manchester.tornado.api.types.arrays.FloatArray;
 
 // @formatter:off
 /**
@@ -98,37 +98,122 @@ public final class Qwen35MoeBatchFeedForward implements Qwen35BatchFeedForward {
         this.tensors = tensors;
         this.dim = dim;
         this.batchSize = batchSize;
-        this.routerSplits =
-                experts.count() % Qwen35MoeBatchKernels.ROUTER_TILE == 0
-                        ? Qwen35BatchPrefillLayers.int8GemmSplits(
-                                (batchSize / Qwen35MoeBatchKernels.ROUTER_TILE)
-                                        * (experts.count() / Qwen35MoeBatchKernels.ROUTER_TILE),
-                                dim / Qwen35MoeBatchKernels.ROUTER_K)
-                        : 1;
-        if (routerSplits > 1) {
-            int partials = routerSplits * batchSize * experts.count();
-            if (workspace.wrapMoeLogitsBatch.getSize() < partials) {
-                workspace.wrapMoeLogitsBatch = TornadoWorkspaces.floats(partials);
-            }
+        int sms = Qwen35BatchPrefillLayers.smCount();
+        this.routerSplits = routerSplits(experts, dim, batchSize, sms);
+        this.sharedSplits = sharedSplits(experts, dim, batchSize, sms);
+        // The workspace sized these for every chunk width up to the plan's (allocateBatchExperts):
+        // a narrow family binds its twin's arrays, so none may be replaced here.
+        requireHolds("wrapMoeLogitsBatch", workspace.wrapMoeLogitsBatch, routerRows(batchSize));
+        requireHolds("wrapMoeSharedGateUp", workspace.wrapMoeSharedGateUp, sharedRows(batchSize));
+        requireHolds("wrapMoeSharedHidden", workspace.wrapMoeSharedHidden, sharedRows(batchSize));
+    }
+
+    private int routerRows(int rows) {
+        return routerSplits * rows * experts.count();
+    }
+
+    private int sharedRows(int rows) {
+        return sharedSplits * rows * experts.sharedHiddenDim();
+    }
+
+    private static void requireHolds(String name, FloatArray array, int elements) {
+        if (array == null || array.getSize() < elements) {
+            throw new IllegalStateException(
+                    name
+                            + " holds "
+                            + (array == null ? 0 : array.getSize())
+                            + " floats, the split GEMMs need "
+                            + elements);
         }
+    }
+
+    /**
+     * How many parts {@link Qwen35MoeBatchKernels#routerTiled} splits K into at a chunk of {@code
+     * rows} on a device of {@code sms} multiprocessors.
+     */
+    static int routerSplits(Qwen35Experts experts, int dim, int rows, int sms) {
+        return experts.count() % Qwen35MoeBatchKernels.ROUTER_TILE == 0
+                ? Qwen35BatchPrefillLayers.int8GemmSplits(
+                        (rows / Qwen35MoeBatchKernels.ROUTER_TILE)
+                                * (experts.count() / Qwen35MoeBatchKernels.ROUTER_TILE),
+                        dim / Qwen35MoeBatchKernels.ROUTER_K,
+                        sms)
+                : 1;
+    }
+
+    /**
+     * How many parts the shared expert's gate and up GEMMs split K into at a chunk of {@code rows}
+     * on a device of {@code sms} multiprocessors.
+     */
+    static int sharedSplits(Qwen35Experts experts, int dim, int rows, int sms) {
         int shared = experts.sharedHiddenDim();
-        this.sharedSplits =
-                shared > 0 && shared % GEMM_TILE == 0 && dim % Int8GemmKernels.I8_BK == 0
-                        ? Qwen35BatchPrefillLayers.int8GemmSplits(
-                                (batchSize / GEMM_TILE) * (shared / GEMM_TILE),
-                                dim / Int8GemmKernels.I8_BK)
-                        : 1;
-        if (sharedSplits > 1) {
-            // The gate's partial sums go to the gate buffer and the up's to the hidden buffer,
-            // which the reduce then overwrites in place with the SwiGLU product.
-            int partials = sharedSplits * batchSize * shared;
-            if (workspace.wrapMoeSharedGateUp.getSize() < partials) {
-                workspace.wrapMoeSharedGateUp = TornadoWorkspaces.floats(partials);
-            }
-            if (workspace.wrapMoeSharedHidden.getSize() < partials) {
-                workspace.wrapMoeSharedHidden = TornadoWorkspaces.floats(partials);
-            }
+        return shared > 0 && shared % GEMM_TILE == 0 && dim % Int8GemmKernels.I8_BK == 0
+                ? Qwen35BatchPrefillLayers.int8GemmSplits(
+                        (rows / GEMM_TILE) * (shared / GEMM_TILE), dim / Int8GemmKernels.I8_BK, sms)
+                : 1;
+    }
+
+    /**
+     * The floats {@code wrapMoeLogitsBatch} needs for a plan {@code batch} rows wide: the router's
+     * logits, or its split partial sums, at the widest any prefill family of that plan asks for.
+     */
+    public static int routerLogitsElements(Qwen35Experts experts, int dim, int batch) {
+        return routerLogitsElements(experts, dim, batch, Qwen35BatchPrefillLayers.smCount());
+    }
+
+    static int routerLogitsElements(Qwen35Experts experts, int dim, int batch, int sms) {
+        long most = (long) batch * experts.count();
+        for (int rows : familyWidths(batch)) {
+            most =
+                    Math.max(
+                            most,
+                            (long) routerSplits(experts, dim, rows, sms) * rows * experts.count());
         }
+        return Math.toIntExact(most);
+    }
+
+    /**
+     * The floats {@code wrapMoeSharedGateUp} and {@code wrapMoeSharedHidden} each need for a plan
+     * {@code batch} rows wide, at least {@code minimum}: the shared expert's activations, or the
+     * split partial sums of its gate and up GEMMs, at the widest any prefill family asks for. The
+     * gate's partial sums go to the gate buffer and the up's to the hidden buffer, which the reduce
+     * then overwrites in place with the SwiGLU product.
+     */
+    public static int sharedPartialsElements(
+            Qwen35Experts experts, int dim, int batch, int minimum) {
+        return sharedPartialsElements(
+                experts, dim, batch, minimum, Qwen35BatchPrefillLayers.smCount());
+    }
+
+    static int sharedPartialsElements(
+            Qwen35Experts experts, int dim, int batch, int minimum, int sms) {
+        long most = minimum;
+        for (int rows : familyWidths(batch)) {
+            most =
+                    Math.max(
+                            most,
+                            (long) sharedSplits(experts, dim, rows, sms)
+                                    * rows
+                                    * experts.sharedHiddenDim());
+        }
+        return Math.toIntExact(most);
+    }
+
+    /**
+     * Every chunk width a prefill family of a plan {@code batch} rows wide can have: the plan's own
+     * and each narrower multiple of {@link Qwen35MoeBatchKernels#ROUTER_TILE}, which is what the
+     * batched expert path accepts. A split count is not monotonic in the width, so the widest
+     * family does not bound the others.
+     */
+    private static int[] familyWidths(int batch) {
+        int tile = Qwen35MoeBatchKernels.ROUTER_TILE;
+        int narrower = (batch - 1) / tile;
+        int[] widths = new int[narrower + 1];
+        for (int i = 0; i < narrower; i++) {
+            widths[i] = (i + 1) * tile;
+        }
+        widths[narrower] = batch;
+        return widths;
     }
 
     /** Adds layer {@code layerIndex}'s feed-forward tasks. */

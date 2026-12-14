@@ -47,6 +47,7 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import org.beehive.jitllm.auxiliary.Pair;
 import org.beehive.jitllm.runtime.backend.Device;
+import org.beehive.jitllm.runtime.tensor.MappedFileRegions;
 
 public final class GGUF {
     private static FileChannel fileChannel;
@@ -225,7 +226,12 @@ public final class GGUF {
                     merged.put(
                             ti.name(),
                             new GGUFTensorInfo(
-                                    ti.name(), ti.dimensions(), ti.ggmlType(), ti.offset(), shard));
+                                    ti.name(),
+                                    ti.dimensions(),
+                                    GGMLRepack.loadedType(ti.fileType(), architecture()),
+                                    ti.offset(),
+                                    shard,
+                                    ti.fileType()));
                 }
             }
             int expected = intKey("split.tensors.count", merged.size());
@@ -291,7 +297,9 @@ public final class GGUF {
         for (Map.Entry<String, GGUFTensorInfo> entry : tensorInfos.entrySet()) {
             GGUFTensorInfo ti = entry.getValue();
 
-            // skip rope_freqs.weight (not needed for inference)
+            // rope_freqs.weight is not a weight the layers read: the loaders that need it (Llama
+            // 3.1/3.2 long-context scaling, Gemma4 partial RoPE) fold it into the RoPE table
+            // through AbstractModelLoader.ropeFrequencyFactors
             if (ti.name().equals("rope_freqs.weight")) {
                 continue;
             }
@@ -335,11 +343,19 @@ public final class GGUF {
 
             // per-tensor slice segment
             MemorySegment memorySegment = data.asSlice(offset, sizeInBytes);
+            MemorySegment mapped = data;
+            if (ti.fileType() != ti.ggmlType()) {
+                MemorySegment loaded =
+                        arena.allocate(GGMLRepack.byteSize(ti.ggmlType(), ti.elements()), 16);
+                GGMLRepack.repack(ti.fileType(), memorySegment, loaded, ti.elements());
+                memorySegment = loaded;
+                mapped = loaded;
+            }
 
             tensorEntries.put(
                     ti.name(),
                     new GGMLTensorEntry(
-                            data, ti.name(), ti.ggmlType(), ti.dimensions(), memorySegment));
+                            mapped, ti.name(), ti.ggmlType(), ti.dimensions(), memorySegment));
         }
         return tensorEntries;
     }
@@ -380,7 +396,7 @@ public final class GGUF {
         for (Map.Entry<String, GGUFTensorInfo> entry : tensorInfos.entrySet()) {
             GGUFTensorInfo ti = entry.getValue();
 
-            // skip rope_freqs.weight (not required for inference)
+            // rope_freqs.weight: folded into the RoPE table, see loadTensorsStandard
             if (ti.name().equals("rope_freqs.weight")) {
                 continue;
             }
@@ -420,6 +436,22 @@ public final class GGUF {
             for (int i = 0; i < headerBytes; i++) {
                 memorySegment.set(ValueLayout.JAVA_BYTE, i, (byte) 0);
             }
+            // a part of the values can be mapped again on its own (a tensor split's shards)
+            MappedFileRegions.record(
+                    memorySegment.asSlice(headerBytes), fileChannel, mappingOffset);
+
+            if (ti.fileType() != ti.ggmlType()) {
+                // The device array is built over header + data: the rewritten copy keeps that
+                // layout, its header zeroed by the allocation.
+                long loadedBytes = GGMLRepack.byteSize(ti.ggmlType(), ti.elements());
+                MemorySegment loaded = arena.allocate(loadedBytes + headerBytes, 16);
+                GGMLRepack.repack(
+                        ti.fileType(),
+                        memorySegment.asSlice(headerBytes, sizeInBytes),
+                        loaded.asSlice(headerBytes, loadedBytes),
+                        ti.elements());
+                memorySegment = loaded;
+            }
 
             // store the device-compatible segment
             tensorEntries.put(
@@ -439,18 +471,18 @@ public final class GGUF {
      * large tensors.
      */
     private static long tensorByteSize(GGUFTensorInfo ti) {
-        if (ti.ggmlType().getTypeSize() == Integer.MAX_VALUE) {
+        if (ti.fileType().getTypeSize() == Integer.MAX_VALUE) {
             // A type with no block layout here: its size would be nonsense, and mapping it would
             // run past the end of the file.
             throw new UnsupportedOperationException(
-                    "tensor " + ti.name() + " is " + ti.ggmlType() + ", which jitllm cannot read");
+                    "tensor " + ti.name() + " is " + ti.fileType() + ", which jitllm cannot read");
         }
         long numberOfElements = 1L;
         for (int dimension : ti.dimensions()) {
             numberOfElements *= dimension;
         }
-        long typeSize = ti.ggmlType().getTypeSize();
-        long blockSize = ti.ggmlType().getBlockSize();
+        long typeSize = ti.fileType().getTypeSize();
+        long blockSize = ti.fileType().getBlockSize();
         assert (numberOfElements * typeSize) % blockSize == 0;
         return numberOfElements * typeSize / blockSize;
     }
@@ -474,6 +506,11 @@ public final class GGUF {
     private GGMLType readGGMLType(FileChannel fileChannel) throws IOException {
         int ggmlTypeId = readInt(fileChannel); // ggml_type type;
         return GGMLType.fromId(ggmlTypeId);
+    }
+
+    /** The architecture this file declares; the later parts of a split model may not carry it. */
+    private String architecture() {
+        return metadata.get("general.architecture") instanceof String a ? a : null;
     }
 
     private GGUF.GGUFTensorInfo readTensorInfo(FileChannel fileChannel) throws IOException {
@@ -500,7 +537,13 @@ public final class GGUF {
         // Must be a multiple of `ALIGNMENT`.
         long offset = readLong(fileChannel); // uint64_t offset;
         assert offset % getAlignment() == 0;
-        return new GGUF.GGUFTensorInfo(name, dimensions, ggmlType, offset);
+        return new GGUF.GGUFTensorInfo(
+                name,
+                dimensions,
+                GGMLRepack.loadedType(ggmlType, architecture()),
+                offset,
+                null,
+                ggmlType);
     }
 
     private String readString(FileChannel fileChannel) throws IOException {
@@ -516,7 +559,7 @@ public final class GGUF {
         // The key of the metadata. It is a standard GGUF string, with the following caveats:
         // - It must be a valid ASCII string.
         // - It must be a hierarchical key, where each segment is `lower_snake_case` and separated
-        // by a `.`.
+        // by a `.`; llama.cpp's architecture prefixes may also hold a `-` (glm5-next, gpt-oss).
         // - It must be at most 2^16-1/65535 bytes long.
         // Any keys that do not follow these rules are invalid.
         String key = readString(fileChannel); // gguf_string_t key;
@@ -527,6 +570,7 @@ public final class GGUF {
                                 ('a' <= cp && cp <= 'z')
                                         || ('0' <= cp && cp <= '9')
                                         || cp == '_'
+                                        || cp == '-'
                                         || cp == '.');
         Object value = readMetadataValue(fileChannel);
         return new Pair<>(key, value);
@@ -715,12 +759,27 @@ public final class GGUF {
     /**
      * One tensor's table entry. {@code offset} is relative to the tensor data of the file that
      * holds it: this file when {@code shard} is null, otherwise that other part of a split model.
+     * {@code ggmlType} is the type it is loaded as, {@code fileType} the type the file stores; they
+     * differ only for the types {@link GGMLRepack} rewrites.
      */
     public record GGUFTensorInfo(
-            String name, int[] dimensions, GGMLType ggmlType, long offset, Shard shard) {
+            String name,
+            int[] dimensions,
+            GGMLType ggmlType,
+            long offset,
+            Shard shard,
+            GGMLType fileType) {
 
         public GGUFTensorInfo(String name, int[] dimensions, GGMLType ggmlType, long offset) {
-            this(name, dimensions, ggmlType, offset, null);
+            this(name, dimensions, ggmlType, offset, null, ggmlType);
+        }
+
+        long elements() {
+            long n = 1L;
+            for (int d : dimensions) {
+                n *= d;
+            }
+            return n;
         }
     }
 

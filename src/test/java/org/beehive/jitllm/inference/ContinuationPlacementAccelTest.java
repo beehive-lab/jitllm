@@ -44,10 +44,9 @@ import org.junit.Test;
  * rewound position. If any slot of the cache holds the wrong token, or a slot is left unwritten,
  * the logits move by whole units.
  *
- * <p>This pins the mapping {@code DelegatingSession.planContinuation} relies on: rewind to {@code
- * R}, and put {@code E[R]} in slot {@code R} again — as the seed for a {@link
- * ContinuationFeed#SEED_THEN_PROMPT} loop, as the prompt's first token for a {@link
- * ContinuationFeed#PROMPT_ONLY} one. It also pins the two shapes that were wrong: continuing at the
+ * <p>This pins the placement {@code DelegatingSession} relies on when it continues a sequence: the
+ * turn's first token goes into the next free slot — as the seed for a loop that feeds one ({@link
+ * Model#continuationFeedsSeed}), as the prompt's first token for one that does not. It also pins the two shapes that were wrong: continuing at the
  * session's position with the seed the loop left behind, which double-feeds a stop-ended turn's
  * last token (or skips a budget-cut one) on the seed-first loops; and the CPU batched prefill,
  * which fed the last prompt token twice.
@@ -62,13 +61,13 @@ public class ContinuationPlacementAccelTest {
     @Test
     public void llamaFeedsTheSeedFirstAndTheRewoundShapeIsExact() throws Exception {
         Model model = load(Fixture.LLAMA_3_2_1B_Q8_0);
-        assertRewindsExactly(model, ContinuationFeed.SEED_THEN_PROMPT);
+        assertRewindsExactly(model, true);
     }
 
     @Test
     public void qwen3FeedsThePromptOnlyAndTheRewoundShapeIsExact() throws Exception {
         Model model = load(Fixture.QWEN3_0_6B_Q8_0);
-        assertRewindsExactly(model, ContinuationFeed.PROMPT_ONLY);
+        assertRewindsExactly(model, false);
     }
 
     /**
@@ -100,14 +99,16 @@ public class ContinuationPlacementAccelTest {
         }
     }
 
-    private static void assertRewindsExactly(Model model, ContinuationFeed expected) {
+    private static void assertRewindsExactly(Model model, boolean expectedFeedsSeed) {
         List<Integer> e = sequence(model);
         int n = e.size();
         float[] reference = new float[model.configuration().vocabularySize()];
         State referenceState = singleToken(model);
         run(model, referenceState, 0, e, List.of(), reference, n + 4);
         assertEquals(
-                "the loop records its own convention", expected, referenceState.continuationFeed());
+                "the family reports its loop's convention",
+                expectedFeedsSeed,
+                feedsSeed(model, referenceState));
 
         for (boolean stopEnded : new boolean[] {true, false}) {
             String ending = stopEnded ? "stop" : "budget";
@@ -115,7 +116,7 @@ public class ContinuationPlacementAccelTest {
             {
                 State state = splitFirstTurn(model, e, stopEnded);
                 float[] got = new float[reference.length];
-                if (state.continuationFeed() == ContinuationFeed.SEED_THEN_PROMPT) {
+                if (expectedFeedsSeed) {
                     state.latestToken = e.get(SPLIT);
                     run(model, state, SPLIT, e.subList(SPLIT + 1, n), List.of(), got, n + 8);
                 } else {
@@ -123,7 +124,7 @@ public class ContinuationPlacementAccelTest {
                 }
                 float diff = maxDiff(reference, got);
                 System.out.printf(
-                        "[PLACEMENT] %s %s-ended, rewound: maxdiff=%.6f%n", expected, ending, diff);
+                        "[PLACEMENT] feedsSeed=%s %s-ended, rewound: maxdiff=%.6f%n", expectedFeedsSeed, ending, diff);
                 assertEquals(
                         "a rewound continuation must equal the sequence fed whole (" + ending + ")",
                         0f,
@@ -138,9 +139,9 @@ public class ContinuationPlacementAccelTest {
                 run(model, state, SPLIT + 1, e.subList(SPLIT + 1, n), List.of(), got, n + 8);
                 float diff = maxDiff(reference, got);
                 System.out.printf(
-                        "[PLACEMENT] %s %s-ended, continued at position: maxdiff=%.6f%n",
-                        expected, ending, diff);
-                boolean exact = expected == ContinuationFeed.PROMPT_ONLY && stopEnded;
+                        "[PLACEMENT] feedsSeed=%s %s-ended, continued at position: maxdiff=%.6f%n",
+                        expectedFeedsSeed, ending, diff);
+                boolean exact = !expectedFeedsSeed && stopEnded;
                 assertEquals("the old continuation shape (" + ending + ")", exact, diff == 0f);
             }
         }
@@ -163,9 +164,11 @@ public class ContinuationPlacementAccelTest {
     }
 
     private static boolean isSeedFirst(Model model) {
-        State probe = singleToken(model);
-        run(model, probe, 0, List.of(probe.latestToken, 1000), List.of(), null, 4);
-        return probe.continuationFeed() == ContinuationFeed.SEED_THEN_PROMPT;
+        return feedsSeed(model, singleToken(model));
+    }
+
+    private static boolean feedsSeed(Model model, State state) {
+        return model.continuationFeedsSeed(false, state.executionPolicy());
     }
 
     private static List<Integer> sequence(Model model) {

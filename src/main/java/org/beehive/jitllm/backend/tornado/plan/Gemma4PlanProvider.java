@@ -20,7 +20,9 @@ package org.beehive.jitllm.backend.tornado.plan;
 import java.util.Optional;
 import java.util.Set;
 import org.beehive.jitllm.backend.tornado.Fp16KeyValueSupport.Combination;
+import org.beehive.jitllm.backend.tornado.layers.FP16Projections;
 import org.beehive.jitllm.backend.tornado.layers.Gemma4BatchPrefillLayers;
+import org.beehive.jitllm.backend.tornado.layers.PrefillFragments;
 import org.beehive.jitllm.backend.tornado.lowering.TornadoSupportSets;
 import org.beehive.jitllm.backend.tornado.memory.BatchPrefillWorkspace;
 import org.beehive.jitllm.backend.tornado.plan.components.SingleTokenForwardPlanComponents;
@@ -205,7 +207,21 @@ public final class Gemma4PlanProvider implements TornadoPlanProvider {
         if (!(config instanceof Gemma4Configuration gemma4)) {
             return Optional.empty();
         }
-        return Gemma4BatchPrefillLayers.mlxPrefill(policy, weights, gemma4)
-                .map(m -> Gemma4BatchPrefillLayers.mlxWorkspace(weights, gemma4, batchSize));
+        Optional<BatchPrefillWorkspace> mlx =
+                Gemma4BatchPrefillLayers.mlxPrefill(policy, weights, gemma4)
+                        .map(m -> Gemma4BatchPrefillLayers.mlxWorkspace(weights, gemma4, batchSize));
+        if (mlx.isPresent()) {
+            return mlx;
+        }
+        // On HIP with matrix fragments the Q8_0 projections decode to FP16 for the fragment GEMM:
+        // a resident copy of each, decoded on the first chunk, or the shared scratch decoded again
+        // each chunk, as the residency resolves.
+        if (weights != DataType.Q8_0 || !PrefillFragments.enabled()) {
+            return Optional.empty();
+        }
+        long projections = gemma4.projectionWeights();
+        return Optional.of(
+                new BatchPrefillWorkspace(
+                        projections, FP16Projections.residentBytes(projections), 0));
     }
 }
