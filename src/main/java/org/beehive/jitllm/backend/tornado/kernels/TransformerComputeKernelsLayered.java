@@ -1963,8 +1963,18 @@ public class TransformerComputeKernelsLayered {
         int groupSize = context.localGroupSizeX;
         float[] localX = context.allocateFloatLocalArray(localMemSize);
 
+        // Four loads issued before any is used: one workgroup reads the whole vector, so each
+        // lane's loop is latency bound unless its loads overlap.
         float partial = 0.0f;
-        for (int j = lid; j < size; j += groupSize) {
+        int j = lid;
+        for (; j + 3 * groupSize < size; j += 4 * groupSize) {
+            float a = x.get(j);
+            float b = x.get(j + groupSize);
+            float c = x.get(j + 2 * groupSize);
+            float e = x.get(j + 3 * groupSize);
+            partial += a * a + b * b + c * c + e * e;
+        }
+        for (; j < size; j += groupSize) {
             float v = x.get(j);
             partial += v * v;
         }

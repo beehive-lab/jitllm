@@ -360,6 +360,51 @@ public class Qwen35KernelAccelTest {
                 Math.sqrt(e2 / den),
                 Math.sqrt(e8 / den));
         assertTrue("eight-part further from FP64 than two-part", e8 <= Math.max(4 * e2, 1e-20));
+
+        // The column-split eight-part kernel: the eight-part kernel's arithmetic over 32-column
+        // workgroups, so bit-identical to it.
+        FloatArray dstateC = toDevice(state);
+        FloatArray doutC = new FloatArray(VALUE_DIM);
+        TaskGraph graphC =
+                new TaskGraph("deltaSplit8Columns")
+                        .transferToDevice(
+                                DataTransferMode.EVERY_EXECUTION,
+                                dq,
+                                dk,
+                                dv,
+                                ddecay,
+                                dbeta,
+                                dstateC,
+                                doutC)
+                        .task(
+                                "k",
+                                Qwen35DeltaNetKernels::deltaRuleSplit8Columns,
+                                new KernelContext(),
+                                dq,
+                                dk,
+                                dv,
+                                ddecay,
+                                dbeta,
+                                dstateC,
+                                doutC,
+                                VALUE_HEADS,
+                                KEY_HEADS,
+                                STATE_DIM,
+                                0)
+                        .transferToHost(DataTransferMode.EVERY_EXECUTION, doutC, dstateC);
+        int columnLocal =
+                Qwen35DeltaNetKernels.DELTA_RULE_PARTS * Qwen35DeltaNetKernels.DELTA_RULE_COLUMNS;
+        run(
+                graphC,
+                "k",
+                VALUE_HEADS * (STATE_DIM / Qwen35DeltaNetKernels.DELTA_RULE_COLUMNS) * columnLocal,
+                columnLocal);
+        for (int i = 0; i < VALUE_DIM; i++) {
+            assertEquals("column-split readout " + i, dout8.get(i), doutC.get(i), 0.0f);
+        }
+        for (int i = 0; i < dstate8.getSize(); i++) {
+            assertEquals("column-split state " + i, dstate8.get(i), dstateC.get(i), 0.0f);
+        }
     }
 
     /** The delta rule's readout in FP64 from the same FP32 inputs. */

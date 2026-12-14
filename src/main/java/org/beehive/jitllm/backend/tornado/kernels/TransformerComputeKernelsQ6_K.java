@@ -519,24 +519,24 @@ public final class TransformerComputeKernelsQ6_K {
             boolean highNibble = groupInHalf >= 2;
 
             int quantBase = run * 4;
+            // Both planes a word at a time from four-byte aligned addresses. A super-block is 210
+            // bytes, so an even one (counted from the start of the weight) starts on a four-byte
+            // boundary and an odd one two bytes past one; qlBase and qhBase add multiples of
+            // sixteen. An odd super-block's word g is the high half of aligned word g and the low
+            // half of word g + 1. The fifth word ends at qlBase+17 or qhBase+17, inside the block.
+            int shift = ((rowId * superBlocksPerRow + superBlock) & 1) << 1;
+            int qlAligned = qlBase - shift;
+            int qhAligned = qhBase - shift;
+            int qlPrev = w.getInt(qlAligned);
+            int qhPrev = w.getInt(qhAligned);
             int dot = 0;
             for (int g = 0; g < 4; g++) {
-                // Both planes two bytes at a time, as TransformerComputeKernelsQ4_0 documents,
-                // with the whole reconstruction on the packed word rather than lane by lane. A
-                // super-block is 210 bytes, so its start is even but only every other one is
-                // four-byte aligned; qlBase and qhBase add multiples of sixteen and this adds a
-                // multiple of four, so every address here is even, which is what the pair read
-                // needs. The last pair of a run reads qlBase+14..15 and qhBase+14..15, inside
-                // ql's 0..127 and qh's 128..191.
-                int at = g * 4;
-                int qlWord =
-                        (w.getHalfFloat(qlBase + at).getHalfFloatValue() & 0xFFFF)
-                                | ((w.getHalfFloat(qlBase + at + 2).getHalfFloatValue() & 0xFFFF)
-                                        << 16);
-                int qhWord =
-                        (w.getHalfFloat(qhBase + at).getHalfFloatValue() & 0xFFFF)
-                                | ((w.getHalfFloat(qhBase + at + 2).getHalfFloatValue() & 0xFFFF)
-                                        << 16);
+                int qlNext = w.getInt(qlAligned + 4 + g * 4);
+                int qhNext = w.getInt(qhAligned + 4 + g * 4);
+                int qlWord = shift != 0 ? (qlPrev >>> 16) | (qlNext << 16) : qlPrev;
+                int qhWord = shift != 0 ? (qhPrev >>> 16) | (qhNext << 16) : qhPrev;
+                qlPrev = qlNext;
+                qhPrev = qhNext;
                 // The nibble the run takes, across the word. Uniform per run, not per lane.
                 int low = qlWord & 0x0F0F0F0F;
                 if (highNibble) {
