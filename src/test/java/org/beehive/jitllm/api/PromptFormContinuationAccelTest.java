@@ -74,6 +74,12 @@ public class PromptFormContinuationAccelTest {
         assertSecondTurnMatches(Fixture.LLAMA_3_2_1B_Q8_0, true);
     }
 
+    /** Qwen 3's loop feeds the prompt only, the other convention: the carried token leads it. */
+    @Test
+    public void qwen3AfterABudgetCutTurnAnswersLikeTheWholeSequence() throws Exception {
+        assertSecondTurnMatches(Fixture.QWEN3_0_6B_Q8_0, true);
+    }
+
     private static void assertSecondTurnMatches(Fixture fixture, boolean cut) throws Exception {
         Path path = GoldenFixture.locate(fixture);
         assumeTrue("environment absent: " + GoldenFixture.absentMessage(fixture), path != null);

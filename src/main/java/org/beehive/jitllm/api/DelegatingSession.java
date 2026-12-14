@@ -452,6 +452,9 @@ final class DelegatingSession implements GenerationSession {
 
         int responseStart = position + promptTokens.size();
         position += promptTokens.size() + responseTokens.size();
+        // Before carryUnconsumedToken steps the position back over a token it carries: that token
+        // still filled the context this turn.
+        boolean contextFull = position + seedSlot >= contextLength;
         // Exactly what the key/value cache now holds, so the next conversation can be compared
         // against it. The terminal stop token is not here for the same reason it is not in
         // position: it was removed above.
@@ -470,7 +473,7 @@ final class DelegatingSession implements GenerationSession {
         FinishReason reason =
                 hitStopToken
                         ? FinishReason.STOP_TOKEN
-                        : position + seedSlot >= contextLength
+                        : contextFull
                                 ? FinishReason.CONTEXT_FULL
                                 : FinishReason.MAX_TOKENS;
         // A stop token still wins: the model had finished. A stop sequence wins too, since the
