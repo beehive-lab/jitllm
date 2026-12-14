@@ -157,6 +157,23 @@ public final class Qwen35PlanProvider implements TornadoPlanProvider {
                         projections, FP16Projections.residentBytes(projections), 0));
     }
 
+    /**
+     * On HIP with matrix fragments, chunks of 2048 for the weights the fragment GEMMs decode again
+     * for every chunk (K-quants and IQ4_XS): the decode is a fixed cost per chunk, and a wider
+     * chunk spreads it. R9700, Qwen3.8-27B UD-Q4_K_M: pp2048 924 to 1231 tok/s, pp512 932 to 919.
+     */
+    @Override
+    public int defaultPrefillBatch(DataType weights, BackendId backend, int fallback) {
+        boolean decodedPerChunk =
+                weights == DataType.Q4_K
+                        || weights == DataType.Q5_K
+                        || weights == DataType.Q6_K
+                        || weights == DataType.IQ4_XS;
+        return BackendId.of("hip").equals(backend) && PrefillFragments.enabled() && decodedPerChunk
+                ? 2048
+                : fallback;
+    }
+
     @Override
     public Set<DataType> nativeLibraryWeights(BackendId backend) {
         return BackendId.CUDA.equals(backend) ? Set.of(DataType.Q8_0, DataType.F16) : Set.of();

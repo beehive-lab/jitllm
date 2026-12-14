@@ -43,6 +43,8 @@ import org.beehive.jitllm.backend.tornado.plan.prepacking.WeightPrepacking;
 import org.beehive.jitllm.backend.tornado.scheduling.LaneAttentionPolicy;
 import org.beehive.jitllm.backend.tornado.scheduling.SchedulerDetectionService;
 import org.beehive.jitllm.backend.tornado.scheduling.SchedulerType;
+import org.beehive.jitllm.backend.tornado.kernels.Qwen35MMAKernels;
+import org.beehive.jitllm.backend.tornado.kernels.TransformerComputeKernelsIQ4_XS;
 import org.beehive.jitllm.backend.tornado.scheduling.WorkerGridFactory;
 import org.beehive.jitllm.backend.tornado.tensor.TornadoTensor;
 import org.beehive.jitllm.inference.state.Qwen35State;
@@ -330,6 +332,13 @@ public class Qwen35FFNLayers
         // Q8_0 wherever the activation it reads has been quantized: the normalized input, the
         // SwiGLU output or the delta-net readout. The weight block is already signed bytes, so the
         // packed dot product needs no conversion of it.
+        boolean quantizedInput =
+                (!residual && x == state.workspace.wrapXb && normedActivationQuantized)
+                        || (residual && x == state.workspace.wrapHb && hiddenActivationQuantized)
+                        || (residual && x == state.workspace.wrapSsmOut && ssmActivationQuantized)
+                        || (residual && x == state.workspace.wrapXb && gatedAttentionQuantized);
+        // IQ4_XS wherever an activation is quantized, as Q8_0: the mixed K-quant files carry it.
+        boolean packedIQ4_XS = w.dataType() == DataType.IQ4_XS && quantizedInput;
         boolean packedQ8_0 =
                 w.dataType() == DataType.Q8_0
                         && ((!residual && x == state.workspace.wrapXb && normedActivationQuantized)
@@ -348,7 +357,7 @@ public class Qwen35FFNLayers
                         task,
                         role,
                         w.dataType(),
-                        packed || packedQ5_K || packedQ4_1 || packedQ8_0));
+                        packed || packedQ5_K || packedQ4_1 || packedQ8_0 || packedIQ4_XS));
         switch (w.dataType()) {
             case F32 -> {
                 if (residual) {
@@ -627,7 +636,21 @@ public class Qwen35FFNLayers
                 }
             }
             case Q5_K -> {
-                if (packedQ5_K) {
+                if (simdgroupQ5_K() && (residual || !warpQ5_K())) {
+                    // Four rows per SIMD group, float activation, as the Q4_K kernel. Where the
+                    // warp-per-row kernel applies (CUDA, no residual) that one runs instead.
+                    simdgroupQ5_KTasks.add(layer + "." + task);
+                    graph.task(
+                            tn(task),
+                            TransformerComputeKernelsQ5_K::matrixVectorQ5_KSimdgroup,
+                            context,
+                            x,
+                            out,
+                            w.asByteArray(),
+                            n,
+                            d,
+                            residual ? 1 : 0);
+                } else if (packedQ5_K) {
                     // The packed-integer path for ssm_out, whose activation the delta-net branch
                     // has just quantized. Weights stay Q5_K; the activation is what changed
                     // representation.
@@ -704,6 +727,70 @@ public class Qwen35FFNLayers
                             matVecLocal());
                 }
             }
+            case IQ4_XS -> {
+                if (simdgroupIQ4_XS()) {
+                    // Four rows per SIMD group, float activation, as the Q4_K kernel above.
+                    simdgroupIQ4_XSTasks.add(layer + "." + task);
+                    graph.task(
+                            tn(task),
+                            TransformerComputeKernelsIQ4_XS::matrixVectorIQ4_XSSimdgroup,
+                            context,
+                            x,
+                            out,
+                            w.asByteArray(),
+                            n,
+                            d,
+                            residual ? 1 : 0);
+                } else if (packedIQ4_XS && residual) {
+                    graph.task(
+                            tn(task),
+                            TransformerComputeKernelsIQ4_XS::matrixVectorGenericWithResidualIQ4_XSDP4A,
+                            context,
+                            state.workspace.wrapXbQuants,
+                            state.workspace.wrapXbScales,
+                            state.workspace.wrapXbSums,
+                            out,
+                            w.asByteArray(),
+                            n,
+                            d,
+                            matVecLocal());
+                } else if (packedIQ4_XS) {
+                    graph.task(
+                            tn(task),
+                            TransformerComputeKernelsIQ4_XS::matrixVectorGenericIQ4_XSDP4A,
+                            context,
+                            state.workspace.wrapXbQuants,
+                            state.workspace.wrapXbScales,
+                            state.workspace.wrapXbSums,
+                            out,
+                            w.asByteArray(),
+                            n,
+                            d,
+                            matVecLocal());
+                } else if (residual) {
+                    graph.task(
+                            tn(task),
+                            TransformerComputeKernelsIQ4_XS::matrixVectorGenericWithResidualIQ4_XS,
+                            context,
+                            x,
+                            out,
+                            w.asByteArray(),
+                            n,
+                            d,
+                            matVecLocal());
+                } else {
+                    graph.task(
+                            tn(task),
+                            TransformerComputeKernelsIQ4_XS::matrixVectorGenericIQ4_XS,
+                            context,
+                            x,
+                            out,
+                            w.asByteArray(),
+                            n,
+                            d,
+                            matVecLocal());
+                }
+            }
             default -> throw unsupported(layer, task, role, w.dataType(), "a");
         }
     }
@@ -724,7 +811,7 @@ public class Qwen35FFNLayers
         int blockSize =
                 switch (type) {
                     case Q4_0, Q4_1, Q8_0 -> 32;
-                    case Q4_K, Q5_K, Q6_K -> 256;
+                    case Q4_K, Q5_K, Q6_K, IQ4_XS -> 256;
                     default -> 1;
                 };
         if (n % blockSize != 0) {
@@ -762,6 +849,50 @@ public class Qwen35FFNLayers
                         + " matrix-vector kernel. It is not converted to another representation to"
                         + " get one: that would hide a missing kernel behind a memory cost and a"
                         + " silent change of arithmetic.");
+    }
+
+    /**
+     * Layers whose gate and up weights differ in representation, or share one no fused kernel
+     * reads, run by {@link #splitGateUp}.
+     */
+    private final java.util.Set<Integer> splitGateUpLayers = new java.util.HashSet<>();
+
+    /**
+     * Gate and up as two projections, each by its own representation, then SwiGLU: for the mixed
+     * files (imatrix and "UD" K-quant mixes) whose gate and up weights were quantized differently,
+     * which no fused kernel reads.
+     */
+    private void splitGateUp(TaskGraph graph, int layer, TornadoTensor gate, TornadoTensor up) {
+        splitGateUpLayers.add(layer);
+        matVec(
+                graph,
+                layer,
+                "ffn_gate_proj",
+                "ffn_gate",
+                gate,
+                qwen35State.workspace.wrapXb,
+                qwen35State.workspace.wrapHb,
+                config.dim(),
+                config.hiddenDim(),
+                false);
+        matVec(
+                graph,
+                layer,
+                "ffn_up_proj",
+                "ffn_up",
+                up,
+                qwen35State.workspace.wrapXb,
+                qwen35State.workspace.wrapHb2,
+                config.dim(),
+                config.hiddenDim(),
+                false);
+        graph.task(
+                tn("ffn_swiglu"),
+                Qwen35MMAKernels::swiGLUInPlace,
+                context,
+                qwen35State.workspace.wrapHb,
+                qwen35State.workspace.wrapHb2,
+                config.hiddenDim());
     }
 
     /**
@@ -1083,12 +1214,18 @@ public class Qwen35FFNLayers
      * The dense feed-forward of one layer, from the normalized {@code wrapXb} into {@code wrapX}.
      */
     private void denseFeedForward(TaskGraph layer, int layerIndex) {
-        fusedGateUp(
-                layer,
-                layerIndex,
-                require(weights.w1Layered, layerIndex, "ffn_gate"),
-                require(weights.w3Layered, layerIndex, "ffn_up"),
-                qwen35State.workspace.wrapXb);
+        TornadoTensor gate = require(weights.w1Layered, layerIndex, "ffn_gate");
+        TornadoTensor up = require(weights.w3Layered, layerIndex, "ffn_up");
+        boolean fusable =
+                switch (gate.dataType()) {
+                    case Q4_0, Q4_K, Q8_0, F16 -> true;
+                    default -> false;
+                };
+        if (fusable && gate.dataType() == up.dataType()) {
+            fusedGateUp(layer, layerIndex, gate, up, qwen35State.workspace.wrapXb);
+        } else {
+            splitGateUp(layer, layerIndex, gate, up);
+        }
         hiddenActivationQuantized = false;
         if (dp4a()) {
             // SwiGLU's output, quantized fresh. It is neither of the activations quantized
@@ -2182,7 +2319,8 @@ public class Qwen35FFNLayers
                     valueStore(),
                     qwen35State.workspace.wrapAtt,
                     qwen35State.workspace.wrapAttSplit,
-                    qwen35State.workspace.wrapHb);
+                    qwen35State.workspace.wrapHb,
+                    qwen35State.workspace.wrapHb2);
             if (dp4a()) {
                 layer.transferToDevice(
                         DataTransferMode.FIRST_EXECUTION,
@@ -2231,6 +2369,7 @@ public class Qwen35FFNLayers
                     qwen35State.workspace.wrapAtt,
                     qwen35State.workspace.wrapAttSplit,
                     qwen35State.workspace.wrapHb,
+                    qwen35State.workspace.wrapHb2,
                     qwen35State.workspace.positionHolder);
             layer.consumeFromDevice(predecessor, qwen35State.workspace.wrapBlockTable);
             if (dp4a()) {
@@ -2366,9 +2505,22 @@ public class Qwen35FFNLayers
             if (feedForward != null) {
                 feedForward.addWorkerGrids(scheduler, prefix);
             } else {
-                scheduler.addWorkerGrid(
-                        prefix + "ffn_gate_up",
-                        projWorker(layer, "ffn_gate_up", config.hiddenDim()));
+                if (splitGateUpLayers.contains(layer)) {
+                    scheduler.addWorkerGrid(
+                            prefix + "ffn_gate_proj",
+                            projWorker(layer, "ffn_gate_proj", config.hiddenDim()));
+                    scheduler.addWorkerGrid(
+                            prefix + "ffn_up_proj",
+                            projWorker(layer, "ffn_up_proj", config.hiddenDim()));
+                    scheduler.addWorkerGrid(
+                            prefix + "ffn_swiglu",
+                            WorkerGridFactory.genericWorker(
+                                    config.hiddenDim(), ELEMENTWISE_LOCAL));
+                } else {
+                    scheduler.addWorkerGrid(
+                            prefix + "ffn_gate_up",
+                            projWorker(layer, "ffn_gate_up", config.hiddenDim()));
+                }
                 scheduler.addWorkerGrid(
                         prefix + "ffn_down_proj", projWorker(layer, "ffn_down_proj", config.dim()));
             }
@@ -2497,6 +2649,30 @@ public class Qwen35FFNLayers
                 && SchedulerDetectionService.isSubgroupShuffle32Supported();
     }
 
+    /** The decode tasks on {@code matrixVectorQ5_KSimdgroup}. */
+    private final java.util.Set<String> simdgroupQ5_KTasks = new java.util.HashSet<>();
+
+    /**
+     * Whether Q5_K projections run the SIMD-group kernel: where a 32-lane shuffle is verified,
+     * unless {@code -Djitllm.q5k.simdgroup=false}.
+     */
+    private static boolean simdgroupQ5_K() {
+        return SchedulerDetectionService.isSubgroupShuffle32Supported()
+                && !"false".equalsIgnoreCase(System.getProperty("jitllm.q5k.simdgroup"));
+    }
+
+    /** The decode tasks on {@code matrixVectorIQ4_XSSimdgroup}. */
+    private final java.util.Set<String> simdgroupIQ4_XSTasks = new java.util.HashSet<>();
+
+    /**
+     * Whether IQ4_XS projections run the SIMD-group kernel: where a 32-lane shuffle is verified,
+     * unless {@code -Djitllm.iq4xs.simdgroup=false}.
+     */
+    private static boolean simdgroupIQ4_XS() {
+        return SchedulerDetectionService.isSubgroupShuffle32Supported()
+                && !"false".equalsIgnoreCase(System.getProperty("jitllm.iq4xs.simdgroup"));
+    }
+
     /**
      * {@link #matVecWorker}, or the prepacked kernels' grid where the task's weight is prepacked.
      */
@@ -2505,6 +2681,18 @@ public class Qwen35FFNLayers
             int rowsPerGroup = Gemma4Kernels.WARP_ROWS_PER_GROUP;
             return WorkerGridFactory.genericWorker(
                     (rows + rowsPerGroup - 1) / rowsPerGroup * 256, 256);
+        }
+        if (simdgroupQ5_KTasks.contains(layer + "." + task)) {
+            int rowsPerGroup = TransformerComputeKernelsQ5_K.SIMDGROUP_GROUP_ROWS;
+            int threads = 32 * TransformerComputeKernelsQ5_K.SIMDGROUPS;
+            return WorkerGridFactory.genericWorker(
+                    (rows + rowsPerGroup - 1) / rowsPerGroup * threads, threads);
+        }
+        if (simdgroupIQ4_XSTasks.contains(layer + "." + task)) {
+            int rowsPerGroup = TransformerComputeKernelsIQ4_XS.SIMDGROUP_GROUP_ROWS;
+            int threads = 32 * TransformerComputeKernelsIQ4_XS.SIMDGROUPS;
+            return WorkerGridFactory.genericWorker(
+                    (rows + rowsPerGroup - 1) / rowsPerGroup * threads, threads);
         }
         if (simdgroupQ4_KTasks().contains(layer + "." + task)) {
             int rowsPerGroup = TransformerComputeKernelsQ4_K.SIMDGROUP_GROUP_ROWS;
