@@ -26,6 +26,7 @@ import org.beehive.jitllm.inference.sampler.SamplingParams;
 import org.beehive.jitllm.model.Model;
 import org.beehive.jitllm.runtime.batch.BatchExecutor;
 import org.beehive.jitllm.runtime.batch.BatchSlots;
+import org.beehive.jitllm.runtime.batch.SlotSampling;
 import org.beehive.jitllm.runtime.kv.KvCacheManager;
 import org.beehive.jitllm.runtime.metrics.MetricKey;
 import org.beehive.jitllm.runtime.metrics.MetricsSink;
@@ -101,6 +102,22 @@ public final class LLMEngine implements AutoCloseable {
             int maxBatchSize,
             int maxQueuedRequests,
             MetricsSink metrics) {
+        this(model, manager, executor, maxBatchSize, maxQueuedRequests, metrics, KvAllocation.LAZY);
+    }
+
+    /**
+     * @param allocation when KV blocks are taken: {@link KvAllocation#LAZY} (as sequences grow,
+     *     with recompute preemption when the pool runs dry) or {@link KvAllocation#WHOLE_BUDGET}
+     *     (prompt plus {@code maxNewTokens} reserved at admission, never preempted)
+     */
+    public LLMEngine(
+            Model model,
+            KvCacheManager manager,
+            BatchExecutor executor,
+            int maxBatchSize,
+            int maxQueuedRequests,
+            MetricsSink metrics,
+            KvAllocation allocation) {
         if (model == null || manager == null || executor == null) {
             throw new IllegalArgumentException(
                     "an engine needs a model, a KV runtime and an executor");
@@ -127,7 +144,7 @@ public final class LLMEngine implements AutoCloseable {
         this.manager = manager;
         this.executor = executor;
         this.metrics = metrics == null ? MetricsSink.disabled() : metrics;
-        this.scheduler = new Scheduler(manager, maxBatchSize, maxQueuedRequests);
+        this.scheduler = new Scheduler(manager, maxBatchSize, maxQueuedRequests, allocation);
     }
 
     /** The model this engine borrows. It is not this engine's to close. */
@@ -151,6 +168,15 @@ public final class LLMEngine implements AutoCloseable {
         return scheduler.runningCount();
     }
 
+    /** Requests preempted since construction; each counts once per preemption. */
+    public long preemptionCount() {
+        return scheduler.preemptionCount();
+    }
+
+    public KvAllocation kvAllocation() {
+        return scheduler.allocation();
+    }
+
     /**
      * Submits a request. Non-blocking, thread-safe, and never runs model work.
      *
@@ -166,9 +192,11 @@ public final class LLMEngine implements AutoCloseable {
      * Submits a request with its sampling parameters, which travel with it on its {@link
      * ScheduledRequest}.
      *
-     * <p>The batched plan picks every slot's token by device-side argmax and never shows the host
-     * the scores, so only {@link SamplingParams#isGreedyArgmax() greedy argmax} parameters are
-     * accepted. Anything else is refused here rather than run greedily without a word.
+     * <p>The batched plan picks every slot's token on the device and never shows the host the
+     * scores. It honours temperature, top-k, top-p, min-p and the seed when the executor {@link
+     * BatchExecutor#supportsSampling() samples}, and greedy argmax always. Penalties and logits
+     * processors read the generated history on the host, so they are refused here rather than
+     * ignored without a word — as is sampling on an executor that only takes the argmax.
      *
      * @throws IllegalArgumentException for parameters the batched plan cannot honour
      */
@@ -180,12 +208,9 @@ public final class LLMEngine implements AutoCloseable {
         if (samplingParams == null) {
             throw new IllegalArgumentException("samplingParams must not be null");
         }
-        if (!samplingParams.isGreedyArgmax()) {
-            throw new IllegalArgumentException(
-                    "the engine samples by device-side argmax, so it accepts only greedy sampling"
-                            + " (temperature 0, no top-k, min-p, penalties or logits processors);"
-                            + " got "
-                            + samplingParams);
+        String unsupported = unsupportedSampling(samplingParams, executor.supportsSampling());
+        if (unsupported != null) {
+            throw new IllegalArgumentException(unsupported + "; got " + samplingParams);
         }
         if (promptTokens == null || promptTokens.length == 0) {
             throw new IllegalArgumentException(
@@ -193,8 +218,9 @@ public final class LLMEngine implements AutoCloseable {
                             + " takes token ids, not text: rendering a conversation is the caller's job,"
                             + " through the model's own chat template");
         }
-        // The reservation must cover the prompt as well as the generation — the prompt occupies KV
-        // too, and admission promises the whole budget up front.
+        // The budget covers the prompt as well as the generation — the prompt occupies KV too. It
+        // is
+        // the ceiling a lazily grown lease may reach, or the whole reservation under WHOLE_BUDGET.
         int declaredBudgetTokens = promptTokens.length + maxNewTokens;
         ScheduledRequest request;
         RequestHandle handle;
@@ -272,7 +298,33 @@ public final class LLMEngine implements AutoCloseable {
                 if (closed) {
                     return 0;
                 }
-                for (ScheduledRequest admitted : scheduler.admit()) {
+                // Running requests get blocks before waiting ones, as in vLLM's schedule(): grow
+                // every lease to cover the position it writes this step, preempting if the pool is
+                // dry. A step that preempted admits nothing, or the victim would be readmitted into
+                // the blocks it just gave up.
+                Scheduler.Growth growth = scheduler.growRunning(this::generatedSoFar);
+                for (ScheduledRequest failed : growth.failed()) {
+                    terminal.add(handles.get(failed));
+                }
+                if (metrics.isEnabled() && !growth.preempted().isEmpty()) {
+                    metrics.record(MetricKey.REQUESTS_PREEMPTED, growth.preempted().size());
+                }
+                List<ScheduledRequest> admittedNow =
+                        growth.preempted().isEmpty() ? scheduler.admit() : List.of();
+                for (ScheduledRequest admitted : admittedNow) {
+                    if (metrics.isEnabled()) {
+                        int prefilled = admitted.lease().prefilledTokens();
+                        if (prefilled > 0) {
+                            metrics.record(
+                                    MetricKey.PREFIX_BLOCKS_REUSED,
+                                    prefilled / manager.capacity().blockSizeTokens());
+                        }
+                    }
+                    if (admitted.preemptionCount() > 0) {
+                        // Readmission after a preemption: the request was admitted, and waited,
+                        // once already. Counting it again would skew both means.
+                        continue;
+                    }
                     RequestHandle admittedHandle = handles.get(admitted);
                     if (admittedHandle != null) {
                         admittedHandle.markAdmitted();
@@ -284,72 +336,74 @@ public final class LLMEngine implements AutoCloseable {
                             metrics.record(
                                     MetricKey.QUEUE_WAIT_TIME, System.nanoTime() - submitted);
                         }
-                        int prefilled = admitted.lease().prefilledTokens();
-                        if (prefilled > 0) {
-                            metrics.record(
-                                    MetricKey.PREFIX_BLOCKS_REUSED,
-                                    prefilled / manager.capacity().blockSizeTokens());
-                        }
                     }
                 }
                 ScheduledRequest[] slots = scheduler.activeSlots();
-                if (isEmpty(slots)) {
-                    return 0;
-                }
+                // With nothing to run there is still no early return: a request that failed to grow
+                // has waiters to wake, and they are signalled after the lock like every other.
+                if (!isEmpty(slots)) {
 
-                if (metrics.isEnabled()) {
-                    metrics.record(MetricKey.ENGINE_STEPS, 1);
-                    metrics.record(MetricKey.BATCH_OCCUPANCY, scheduler.runningCount());
-                    var capacity = manager.capacity();
-                    metrics.record(MetricKey.KV_BLOCKS_IN_USE, capacity.usedBlocks());
-                    metrics.record(MetricKey.KV_BLOCKS_TOTAL, capacity.totalBlocks());
-                }
-                int[] tokens = executor.decodeStep(compose(slots));
-                for (int slot = 0; slot < slots.length; slot++) {
-                    ScheduledRequest request = slots[slot];
-                    if (request == null) {
-                        continue; // inactive slot: ran, contributed nothing
+                    if (metrics.isEnabled()) {
+                        metrics.record(MetricKey.ENGINE_STEPS, 1);
+                        metrics.record(MetricKey.BATCH_OCCUPANCY, scheduler.runningCount());
+                        var capacity = manager.capacity();
+                        metrics.record(MetricKey.KV_BLOCKS_IN_USE, capacity.usedBlocks());
+                        metrics.record(MetricKey.KV_BLOCKS_TOTAL, capacity.totalBlocks());
                     }
-                    int token = tokens[slot];
-                    RequestHandle handle = handles.get(request);
-                    boolean generating = request.isGenerating();
-                    request.consume();
-                    advanced++;
-
-                    if (request.consumed() == request.promptTokens().length) {
-                        // The prompt is fully ingested, so its KV exists and can be shared. Whole
-                        // blocks only — a partial block is not something the table can point at.
-                        int blockTokens = manager.capacity().blockSizeTokens();
-                        int covered = request.promptTokens().length / blockTokens * blockTokens;
-                        manager.rememberPrefix(request.lease(), request.promptTokens(), covered);
-                    }
-
-                    if (!generating) {
-                        // Still feeding the prompt. The sample predicts a token we already have,
-                        // so it is discarded rather than delivered as output.
-                        continue;
-                    }
-
-                    if (metrics.isEnabled() && handle.tokenCount() == 0) {
-                        Long submitted = submittedAtNanos.get(request);
-                        if (submitted != null) {
-                            // TTFT covers the queue wait and the prompt, which is what a caller
-                            // experiences as latency — not just the decode that produced the token.
-                            metrics.record(
-                                    MetricKey.TIME_TO_FIRST_TOKEN, System.nanoTime() - submitted);
+                    int[] tokens = executor.decodeStep(compose(slots));
+                    for (int slot = 0; slot < slots.length; slot++) {
+                        ScheduledRequest request = slots[slot];
+                        if (request == null) {
+                            continue; // inactive slot: ran, contributed nothing
                         }
-                    }
-                    handle.appendToken(token); // before the callback, which runs outside the lock
-                    int count = generated.merge(request, 1, Integer::sum);
-                    // The stop token is the model's vocabulary; the budget is the scheduler's.
-                    boolean finished =
-                            executor.isStopToken(token) || count >= request.maxNewTokens();
-                    if (finished) {
-                        scheduler.complete(request);
-                        terminal.add(handle);
-                    }
-                    if (handle.callback() != null) {
-                        callbacks.add(() -> deliver(handle, token));
+                        int token = tokens[slot];
+                        RequestHandle handle = handles.get(request);
+                        boolean generating = request.isGenerating();
+                        request.consume();
+                        advanced++;
+
+                        if (request.consumed() == request.promptTokens().length) {
+                            // The prompt is fully ingested, so its KV exists and can be shared.
+                            // Whole
+                            // blocks only — a partial block is not something the table can point
+                            // at.
+                            int blockTokens = manager.capacity().blockSizeTokens();
+                            int covered = request.promptTokens().length / blockTokens * blockTokens;
+                            manager.rememberPrefix(
+                                    request.lease(), request.promptTokens(), covered);
+                        }
+
+                        if (!generating) {
+                            // Still feeding the prompt. The sample predicts a token we already
+                            // have,
+                            // so it is discarded rather than delivered as output.
+                            continue;
+                        }
+
+                        if (metrics.isEnabled() && handle.tokenCount() == 0) {
+                            Long submitted = submittedAtNanos.get(request);
+                            if (submitted != null) {
+                                // TTFT covers the queue wait and the prompt, which is what a caller
+                                // experiences as latency — not just the decode that produced the
+                                // token.
+                                metrics.record(
+                                        MetricKey.TIME_TO_FIRST_TOKEN,
+                                        System.nanoTime() - submitted);
+                            }
+                        }
+                        handle.appendToken(
+                                token); // before the callback, which runs outside the lock
+                        int count = generated.merge(request, 1, Integer::sum);
+                        // The stop token is the model's vocabulary; the budget is the scheduler's.
+                        boolean finished =
+                                executor.isStopToken(token) || count >= request.maxNewTokens();
+                        if (finished) {
+                            scheduler.complete(request);
+                            terminal.add(handle);
+                        }
+                        if (handle.callback() != null) {
+                            callbacks.add(() -> deliver(handle, token));
+                        }
                     }
                 }
             }
@@ -364,6 +418,20 @@ public final class LLMEngine implements AutoCloseable {
             handle.signalTerminal();
         }
         return advanced;
+    }
+
+    /** What a request has delivered so far — the tokens it replays if it is preempted. */
+    private int[] generatedSoFar(ScheduledRequest request) {
+        RequestHandle handle = handles.get(request);
+        if (handle == null) {
+            return new int[0];
+        }
+        List<Integer> tokens = handle.tokens();
+        int[] out = new int[tokens.size()];
+        for (int i = 0; i < out.length; i++) {
+            out[i] = tokens.get(i);
+        }
+        return out;
     }
 
     /**
@@ -429,6 +497,8 @@ public final class LLMEngine implements AutoCloseable {
         int[] tokens = new int[slots.length];
         int[] positions = new int[slots.length];
         int[] kvSlots = new int[slots.length];
+        SlotSampling[] sampling = new SlotSampling[slots.length];
+        java.util.Arrays.fill(sampling, SlotSampling.GREEDY);
         for (int slot = 0; slot < slots.length; slot++) {
             ScheduledRequest request = slots[slot];
             if (request == null) {
@@ -439,12 +509,57 @@ public final class LLMEngine implements AutoCloseable {
             int lastSampled =
                     handle.tokenCount() > 0 ? handle.tokens().get(handle.tokenCount() - 1) : 0;
             tokens[slot] = request.nextInput(lastSampled);
+            // A prompt-feeding step's sample is discarded, so it takes the cheap argmax. The
+            // stream counter is the request's own token index, not the engine's step, so a seed
+            // draws the same tokens whatever shares the batch.
+            sampling[slot] =
+                    request.isGenerating()
+                            ? slotSampling(request.samplingParams(), handle.tokenCount())
+                            : SlotSampling.GREEDY;
             // The absolute sequence position, which is how many tokens this sequence has been fed —
             // prompt and generated alike. The KV block table is indexed by it.
             positions[slot] = request.consumed();
             kvSlots[slot] = request.lease().slot();
         }
-        return new BatchSlots(active, tokens, positions, kvSlots);
+        return new BatchSlots(active, tokens, positions, kvSlots, sampling);
+    }
+
+    /**
+     * Why the batched plan cannot honour {@code params}, or null if it can.
+     *
+     * <p>Package-private for the tests. Temperature 0 is argmax whatever the filters say, as on the
+     * CPU sampler.
+     */
+    static String unsupportedSampling(SamplingParams params, boolean executorSamples) {
+        if (params.hasPenalties() || !params.logitsProcessors().isEmpty()) {
+            return "the batched engine samples on the device and does not support repetition,"
+                    + " presence or frequency penalties or logits processors";
+        }
+        float t = params.temperature();
+        if (!(t >= 0f) || Float.isInfinite(t)) {
+            return "temperature must be 0 (greedy) or positive and finite";
+        }
+        if (t > 0f && !executorSamples) {
+            return "this engine's executor takes only the argmax, so it accepts only greedy"
+                    + " sampling (temperature 0)";
+        }
+        if (Float.isNaN(params.topP()) || !(params.minP() <= 1f)) {
+            return "top_p must be a number and min_p at most 1";
+        }
+        return null;
+    }
+
+    private static SlotSampling slotSampling(SamplingParams params, int step) {
+        if (params.temperature() == 0f) {
+            return SlotSampling.GREEDY;
+        }
+        return new SlotSampling(
+                params.temperature(),
+                params.topK(),
+                params.topP(),
+                params.minP(),
+                params.seed(),
+                step);
     }
 
     private static boolean isEmpty(ScheduledRequest[] slots) {
