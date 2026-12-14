@@ -200,6 +200,17 @@ public record Glm5NextConfiguration(
         return 0f;
     }
 
+    /**
+     * One: the batched prefill graph binds every weight and the decode layers take them from it by
+     * name ({@code Glm5NextBatchPrefillLayers}), so the plan holds them once. Measured on an A100,
+     * a four-layer GLM-5.3 Q8_0 batched prefill peaks at 10,639 MiB of device memory against 9,697
+     * MiB single-token, where counting the weights twice predicted 17.86 GiB.
+     */
+    @Override
+    public int weightBindingFamilies(int layerGraphFamilies) {
+        return 1;
+    }
+
     @Override
     public long recurrentStateBytes() {
         long perLayer =
