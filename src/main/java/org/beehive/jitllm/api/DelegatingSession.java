@@ -473,9 +473,7 @@ final class DelegatingSession implements GenerationSession {
         FinishReason reason =
                 hitStopToken
                         ? FinishReason.STOP_TOKEN
-                        : contextFull
-                                ? FinishReason.CONTEXT_FULL
-                                : FinishReason.MAX_TOKENS;
+                        : contextFull ? FinishReason.CONTEXT_FULL : FinishReason.MAX_TOKENS;
         // A stop token still wins: the model had finished. A stop sequence wins too, since the
         // answer had already ended there. Use the loop's observation, not the live flag:
         // events.finish() can cancel from its final callback after decoding has ended.
