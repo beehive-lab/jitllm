@@ -460,6 +460,7 @@ final class DelegatingSession implements GenerationSession {
         started = true;
         if (promptForm) {
             dropReasoningFromHistory(responseStart, responseTokens);
+            carryUnconsumedToken(responseTokens);
         }
 
         // The stream drops a held terminal stop token and returns everything else, so the text and
@@ -557,6 +558,27 @@ final class DelegatingSession implements GenerationSession {
         // configuration, and which request shape was used does not change it.
         encoder.appendThinkingControl(tokens);
         return tokens;
+    }
+
+    /**
+     * Carries a cut-short prompt-form turn's last token into the next turn.
+     *
+     * <p>A turn that ends without a stop token (the budget, a stop sequence, a cancellation) ends
+     * with a sampled token the model never consumed, so it is not in the key/value cache, yet the
+     * position counts it. Continuing there would leave its slot unwritten for every later token to
+     * attend to. So the position steps back over it and the next turn feeds it first, as the
+     * conversation form does through {@code EncodedPrefix.keepFor}. Nothing to do when {@link
+     * #dropReasoningFromHistory} already rewound: the answer it carries is fed whole, its last
+     * token included.
+     */
+    private void carryUnconsumedToken(List<Integer> responseTokens) {
+        if (lastTurnComplete || responseTokens.isEmpty() || !carriedHistory.isEmpty()) {
+            return;
+        }
+        position--;
+        encodedContext.truncate(encodedContext.size() - 1);
+        carriedHistory = List.of(responseTokens.getLast());
+        lastTurnComplete = true;
     }
 
     /**
