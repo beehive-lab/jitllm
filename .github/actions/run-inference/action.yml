@@ -88,7 +88,8 @@ runs:
         # docs/architecture/kv-cache-support.md), so jitllm refuses the default there; its rows
         # ask for the FP32 cache explicitly rather than failing on the refusal.
         KV_FLAGS=""
-        if [ "${{ inputs.backend }}" = "metal" ]; then KV_FLAGS="--fp32-kv-cache"; fi
+        # Any backend on the Mac's Apple GPU: OpenCL there has no verified FP16 path either.
+        if [ "${{ inputs.backend }}" = "metal" ] || [ "$RUNNER_OS" = macOS ]; then KV_FLAGS="--fp32-kv-cache"; fi
         set +e
         python3 - "$RUN_LOG" ${{ inputs.timeout_minutes }} \
           ./jitllm --gpu -v --${{ inputs.backend }} $KV_FLAGS \
