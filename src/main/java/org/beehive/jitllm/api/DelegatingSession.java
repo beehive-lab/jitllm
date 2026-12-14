@@ -410,14 +410,16 @@ final class DelegatingSession implements GenerationSession {
         // it would write past the key/value cache this session was sized for. A prompt that
         // opens with the token the state is seeded with occupies one position less (it is fed
         // once), so it is counted by what is ingested, not by its length; otherwise that position
-        // would become one more generated token than the request asked for.
+        // would become one more generated token than the request asked for. A continuation on a
+        // loop that feeds the seed has the same shape — the turn's first token is the seed — so it
+        // is counted the same way; counting its whole length generated one token too many.
         int ingested =
                 start == 0
                         ? promptTokens.size()
                                 - org.beehive.jitllm.inference.PromptIngestion.of(
                                                 runtime.seedToken(), promptTokens, 0)
                                         .firstIndex()
-                        : promptTokens.size();
+                        : feedsSeed ? promptTokens.size() - 1 : promptTokens.size();
         int budget = Math.min(start + ingested + request.maxNewTokens(), contextLength);
         List<Integer> responseTokens;
         if (gpu) {
