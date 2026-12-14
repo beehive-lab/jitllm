@@ -17,6 +17,7 @@
  */
 package org.beehive.jitllm.backend.tornado.layers.type.fp16;
 
+import org.beehive.jitllm.backend.tornado.kernels.Fp16WideGemvKernels;
 import org.beehive.jitllm.backend.tornado.kernels.Qwen3Kernels;
 import org.beehive.jitllm.backend.tornado.kernels.Qwen3PagedKvKernels;
 import org.beehive.jitllm.backend.tornado.kernels.TransformerComputeKernelsLayered;
@@ -99,6 +100,12 @@ public class Qwen3FP16FFNLayers
                     // the evidence behind it is and is not.
                     || Fp16GemvReductionPolicy.preferShuffleReduction();
 
+    /**
+     * Lanes per row of {@link Fp16WideGemvKernels}, or 0 where the 32-lane kernels stay (every
+     * backend but HIP). See {@link #wideGemv}.
+     */
+    private final int wideGemvLocal = Fp16WideGemvKernels.localSize();
+
     // @formatter:off
     /**
      * Whether split-KV decode attention runs the lane-cooperative kernel. A precondition on the
@@ -170,6 +177,29 @@ public class Qwen3FP16FFNLayers
         return useWarpMatmul ? taskName + "_warp" : taskName;
     }
 
+    /**
+     * Whether the four projections run {@link Fp16WideGemvKernels}: on HIP, where the shuffle is
+     * supported, and only for row lengths its four-weight loads divide.
+     */
+    private boolean wideGemv() {
+        int qDim = nEmbdHeadK * config.numberOfHeads();
+        return wideGemvLocal > 0
+                && useWarpMatmul
+                && config.dim() % 4 == 0
+                && config.hiddenDim() % 4 == 0
+                && qDim % 4 == 0;
+    }
+
+    /** The projection task's name: {@link #reductionVariant}, or suffixed for the wide kernels. */
+    private String gemvTask(String taskName) {
+        return wideGemv() ? taskName + "_wide" : reductionVariant(taskName);
+    }
+
+    /** Lanes per row of the projection tasks. */
+    private int gemvLocal() {
+        return wideGemv() ? wideGemvLocal : LOCAL_WORK_GROUP_SIZE_ALLOC;
+    }
+
     @Override
     public GridScheduler updateGridScheduler(GridScheduler gridScheduler) {
         WorkerGrid rmsNormWorker =
@@ -198,17 +228,17 @@ public class Qwen3FP16FFNLayers
         WorkerGrid laneAttentionWorker =
                 LaneAttentionPolicy.worker(config.numberOfHeads() * attentionSplits, nEmbdHead);
         // attn_output_proj worker (output projection)
-        int matmul1Global = config.dim() * LOCAL_WORK_GROUP_SIZE_ALLOC;
-        WorkerGrid matmul1Worker =
-                WorkerGridFactory.genericWorker(matmul1Global, LOCAL_WORK_GROUP_SIZE_ALLOC);
+        int gemvLocal = gemvLocal();
+        int matmul1Global = config.dim() * gemvLocal;
+        WorkerGrid matmul1Worker = WorkerGridFactory.genericWorker(matmul1Global, gemvLocal);
         // FFN workers
-        int fusedFFNW1W3Global = config.hiddenDim() * LOCAL_WORK_GROUP_SIZE_ALLOC;
+        int fusedFFNW1W3Global = config.hiddenDim() * gemvLocal;
         WorkerGrid fusedFFNW1W3Worker =
-                WorkerGridFactory.genericWorker(fusedFFNW1W3Global, LOCAL_WORK_GROUP_SIZE_ALLOC);
+                WorkerGridFactory.genericWorker(fusedFFNW1W3Global, gemvLocal);
 
-        int projectionTwoGlobal = config.dim() * LOCAL_WORK_GROUP_SIZE_ALLOC;
+        int projectionTwoGlobal = config.dim() * gemvLocal;
         WorkerGrid projectionTwoWorker =
-                WorkerGridFactory.genericWorker(projectionTwoGlobal, LOCAL_WORK_GROUP_SIZE_ALLOC);
+                WorkerGridFactory.genericWorker(projectionTwoGlobal, gemvLocal);
         int qkRmsNormGroups = config.numberOfHeads() + config.numberOfKeyValueHeads();
         WorkerGrid qkRmsNormWorker =
                 WorkerGridFactory.genericWorker(qkRmsNormGroups * nEmbdHead, nEmbdHead);
@@ -216,9 +246,8 @@ public class Qwen3FP16FFNLayers
         int qDim0 = nEmbdHeadK * config.numberOfHeads();
         int kvDim0 = nEmbdGqa;
         int fusedQKVRows = qDim0 + 2 * kvDim0; // Q rows + K rows + V rows
-        int fusedQKVGlobal = fusedQKVRows * LOCAL_WORK_GROUP_SIZE_ALLOC;
-        WorkerGrid fusedQKVWorker =
-                WorkerGridFactory.genericWorker(fusedQKVGlobal, LOCAL_WORK_GROUP_SIZE_ALLOC);
+        int fusedQKVGlobal = fusedQKVRows * gemvLocal;
+        WorkerGrid fusedQKVWorker = WorkerGridFactory.genericWorker(fusedQKVGlobal, gemvLocal);
 
         // Map workers to tasks for each layer (in task execution order)
         for (int i = 0; i < config.numberOfLayers(); i++) {
@@ -226,7 +255,7 @@ public class Qwen3FP16FFNLayers
             // === Attention Block ===
             gridScheduler.addWorkerGrid(p + "attn_rms_reduce", rmsReduceWorker);
             gridScheduler.addWorkerGrid(
-                    p + reductionVariant("attn_rms_qkv_projection"), fusedQKVWorker);
+                    p + gemvTask("attn_rms_qkv_projection"), fusedQKVWorker);
             gridScheduler.addWorkerGrid(p + "qk_rmsnorm", qkRmsNormWorker);
             gridScheduler.addWorkerGrid(p + "rope_and_kv_cache", ropeWorker);
             gridScheduler.addWorkerGrid(
@@ -239,13 +268,13 @@ public class Qwen3FP16FFNLayers
             if (!singleWorkgroupAttention) {
                 gridScheduler.addWorkerGrid(p + "attention_combine", attentionCombineWorker);
             }
-            gridScheduler.addWorkerGrid(p + reductionVariant("attn_output_proj"), matmul1Worker);
+            gridScheduler.addWorkerGrid(p + gemvTask("attn_output_proj"), matmul1Worker);
             // === FFN Block ===
             gridScheduler.addWorkerGrid(p + "ffn_rms_reduce", rmsReduceWorker);
             addRmsFinalizeWorkers(gridScheduler, p);
             gridScheduler.addWorkerGrid(
-                    p + reductionVariant("rms_ffn_gate_up"), fusedFFNW1W3Worker);
-            gridScheduler.addWorkerGrid(p + reductionVariant("ffn_down_proj"), projectionTwoWorker);
+                    p + gemvTask("rms_ffn_gate_up"), fusedFFNW1W3Worker);
+            gridScheduler.addWorkerGrid(p + gemvTask("ffn_down_proj"), projectionTwoWorker);
         }
         return gridScheduler;
     }
@@ -377,9 +406,27 @@ public class Qwen3FP16FFNLayers
         }
 
         // Fused RMS Apply + QKV Projection
-        if (useWarpMatmul) {
+        if (wideGemv()) {
             unifiedLayer.task(
-                    tp + reductionVariant("attn_rms_qkv_projection"),
+                    tp + gemvTask("attn_rms_qkv_projection"),
+                    Fp16WideGemvKernels::fusedRmsNormQKVMatmul,
+                    context,
+                    qwen3State.workspace.wrapX,
+                    qwen3State.workspace.wrapQ,
+                    qwen3State.workspace.wrapK,
+                    qwen3State.workspace.wrapV,
+                    weights.rms_att_weightLayered[layerIndex].asFloatArray(),
+                    qwen3State.workspace.temp,
+                    weights.wqLayered[layerIndex].asHalfFloatArray(),
+                    weights.wkLayered[layerIndex].asHalfFloatArray(),
+                    weights.wvLayered[layerIndex].asHalfFloatArray(),
+                    inputDim,
+                    qDim,
+                    kvDim,
+                    wideGemvLocal);
+        } else if (useWarpMatmul) {
+            unifiedLayer.task(
+                    tp + gemvTask("attn_rms_qkv_projection"),
                     (Fp16GemvUnrollPolicy.unrolled()
                             ? Qwen3Kernels::fusedRmsNormQKVMatmulWarpUnrolled
                             : Qwen3Kernels::fusedRmsNormQKVMatmulWarp),
@@ -570,9 +617,20 @@ public class Qwen3FP16FFNLayers
         }
 
         // Output Projection with Residual
-        if (useWarpMatmul) {
+        if (wideGemv()) {
             unifiedLayer.task(
-                    tp + reductionVariant("attn_output_proj"),
+                    tp + gemvTask("attn_output_proj"),
+                    Fp16WideGemvKernels::matrixVectorWithResidual,
+                    context,
+                    qwen3State.workspace.wrapXb,
+                    qwen3State.workspace.wrapX,
+                    weights.woLayered[layerIndex].asHalfFloatArray(),
+                    nEmbdHeadK * config.numberOfHeads(),
+                    config.dim(),
+                    wideGemvLocal);
+        } else if (useWarpMatmul) {
+            unifiedLayer.task(
+                    tp + gemvTask("attn_output_proj"),
                     (Fp16GemvUnrollPolicy.unrolled()
                             ? TransformerComputeKernelsLayered
                                     ::matrixVectorGenericWithResidualSimd32Unrolled
@@ -624,9 +682,23 @@ public class Qwen3FP16FFNLayers
         }
 
         // Fused RMS Apply + Gate/Up Projection + SiLU + GLU
-        if (useWarpMatmul) {
+        if (wideGemv()) {
             unifiedLayer.task(
-                    tp + reductionVariant("rms_ffn_gate_up"),
+                    tp + gemvTask("rms_ffn_gate_up"),
+                    Fp16WideGemvKernels::fusedRmsNormFFNGateUp,
+                    context,
+                    qwen3State.workspace.wrapX,
+                    qwen3State.workspace.wrapHb,
+                    weights.rms_ffn_weightLayered[layerIndex].asFloatArray(),
+                    qwen3State.workspace.tempFFN,
+                    weights.w1Layered[layerIndex].asHalfFloatArray(),
+                    weights.w3Layered[layerIndex].asHalfFloatArray(),
+                    config.dim(),
+                    config.hiddenDim(),
+                    wideGemvLocal);
+        } else if (useWarpMatmul) {
+            unifiedLayer.task(
+                    tp + gemvTask("rms_ffn_gate_up"),
                     (Fp16GemvUnrollPolicy.unrolled()
                             ? TransformerComputeKernelsLayered::fusedRmsNormFFNGateUpWarpUnrolled
                             : TransformerComputeKernelsLayered::fusedRmsNormFFNGateUpWarp),
@@ -657,9 +729,20 @@ public class Qwen3FP16FFNLayers
         }
 
         // Down Projection with Residual
-        if (useWarpMatmul) {
+        if (wideGemv()) {
             unifiedLayer.task(
-                    tp + reductionVariant("ffn_down_proj"),
+                    tp + gemvTask("ffn_down_proj"),
+                    Fp16WideGemvKernels::matrixVectorWithResidual,
+                    context,
+                    qwen3State.workspace.wrapHb,
+                    qwen3State.workspace.wrapX,
+                    weights.w2Layered[layerIndex].asHalfFloatArray(),
+                    config.hiddenDim(),
+                    config.dim(),
+                    wideGemvLocal);
+        } else if (useWarpMatmul) {
+            unifiedLayer.task(
+                    tp + gemvTask("ffn_down_proj"),
                     (Fp16GemvUnrollPolicy.unrolled()
                             ? TransformerComputeKernelsLayered
                                     ::matrixVectorGenericWithResidualSimd32Unrolled
