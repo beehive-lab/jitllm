@@ -282,10 +282,22 @@ public class TornadoVMMasterPlanBatchPrefillDecode implements BatchPrefillDecode
 
     // ── Initialisation ────────────────────────────────────────────────────────
 
+    /**
+     * Zeroes the recurrent state on the host and, through the plan's reset graph, on the device: a
+     * kernel over the one device buffer every graph shares, instead of an upload that runs once per
+     * graph binding it. See {@link
+     * org.beehive.jitllm.backend.tornado.plan.BatchPrefillDecodeForwardPlan#recurrentResetGraph}.
+     */
     @Override
     public void resetSequenceState() {
-        TornadoVMMasterPlan.resetSequenceState(
-                executionPlan, state, taskGraphLayout.batchLayerIdx(0));
+        int reset = batchPrefillDecodeForwardPlan.recurrentResetGraph();
+        if (reset < 0) {
+            TornadoVMMasterPlan.resetSequenceState(
+                    executionPlan, state, taskGraphLayout.batchLayerIdx(0));
+            return;
+        }
+        state.resetSequenceState();
+        metrics.report(boundGraph(reset).execute());
     }
 
     // @formatter:off
