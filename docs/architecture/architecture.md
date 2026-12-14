@@ -80,7 +80,7 @@ executable. Backends implement the SPI, and nothing above the SPI knows they exi
 | `backend/tornado` | backend | everything TornadoVM: task graphs, grid schedulers, kernels, lowering, device buffers |
 | `format`, `tensor` | supporting | GGUF parsing and the host-side tensor representations |
 | `tokenizer` | supporting | tokenizers and chat formats |
-| `server`, `bench` | integrations | the OpenAI-compatible server and the benchmark harness |
+| `server`, `bench` | integrations | the OpenAI-compatible server, the llama-bench-style benchmark harness and `bench/serve`, the serving load generator (`jitllm bench serve`) |
 | `generation` | generation policy | the token-generation loops, kept off `Model` (Rule 8a) |
 | `integration/cli` | integrations | CLI and server run configuration, startup summary and diagnostics |
 | `examples` | integrations | runnable examples of the public API, importing only `api` types |
