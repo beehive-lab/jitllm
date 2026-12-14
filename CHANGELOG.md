@@ -12,6 +12,10 @@ properties are now `-Djitllm.*`.
 
 ### Engine
 
+- `LLMEngine` now drops its per-request bookkeeping (handle, generated-token count, submission
+  time) when a request completes, is cancelled, fails or is rejected. Before, every request left
+  an entry behind for the life of the engine, an unbounded leak under
+  `jitllm serve --continuous-batching`.
 - Lazy KV block allocation and recompute preemption in `LLMEngine`'s scheduler, after vLLM v1:
   leases grow as sequences do, and a pool that runs dry preempts the latest-admitted request,
   which re-feeds its prompt and generated tokens on readmission. Greedy output is unchanged
