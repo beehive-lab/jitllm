@@ -60,7 +60,11 @@ final class MemoryPreflight {
             throws IOException {
         Configuration config = ModelLoader.describe(modelFile, -1).configuration();
         int block = KeyValueReservation.BLOCK_SIZE_TOKENS;
-        int own = config.contextLength();
+        // The window the file declares, not the context the loader resolved without a request:
+        // several families (qwen35, deepseek2, glm5-next, kimi-linear, lfm2) resolve "no request"
+        // to a short default, 8,192 tokens, so the search never looked past it. Qwen3.8-27B
+        // declares 262,144.
+        int own = config.contextLengthModel();
         int addressable =
                 KeyValueAddressing.largestPrivateContext(
                         config.keyValueLayerCount(), config.keyValueAddressingWidth(), block);
