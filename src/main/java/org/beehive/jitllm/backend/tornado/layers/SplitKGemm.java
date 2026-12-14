@@ -29,6 +29,7 @@ import uk.ac.manchester.tornado.api.GridScheduler;
 import uk.ac.manchester.tornado.api.KernelContext;
 import uk.ac.manchester.tornado.api.TaskGraph;
 import uk.ac.manchester.tornado.api.WorkerGrid3D;
+import uk.ac.manchester.tornado.api.types.arrays.ByteArray;
 import uk.ac.manchester.tornado.api.types.arrays.FloatArray;
 import uk.ac.manchester.tornado.api.types.arrays.HalfFloatArray;
 import uk.ac.manchester.tornado.cublas.CuBlas;
@@ -279,6 +280,85 @@ public final class SplitKGemm {
             return;
         }
         layer.task(task, FragmentGemmKernels::gemm, context, a, b, partial, m, n, k, s, n, 0);
+        layer.task(
+                task + "Reduce",
+                Gemma4BatchPrefillKernels::splitKReduce,
+                context,
+                partial,
+                c,
+                m * n,
+                s);
+        splitTasks.put(layer.getTaskGraphName() + "." + task, new int[] {m, n, s});
+    }
+
+    /**
+     * Whether {@link #gemmQ8} can multiply this shape: on matrix fragments, without the native
+     * GEMM, and each slice of the depth whole Q8_0 blocks of the fragment GEMM's steps.
+     */
+    boolean q8Fragments(int m, int n, int k) {
+        return PrefillFragments.enabled()
+                && !nativeGemm
+                && m % 128 == 0
+                && n % 128 == 0
+                && k % (32 * slices(m, n, k)) == 0;
+    }
+
+    /**
+     * {@link #gemm} over Q8_0 weights decoded inside {@link FragmentGemmKernels#gemmQ8}: the rows of
+     * {@code b0}, then {@code b1}, then {@code b2} ({@code n0} and {@code n1} rows), unsplit into
+     * {@code c} or split into the partial products and summed. Unsplit, the grid is the caller's.
+     */
+    public void gemmQ8(
+            TaskGraph layer,
+            String task,
+            HalfFloatArray a,
+            ByteArray b0,
+            ByteArray b1,
+            ByteArray b2,
+            int n0,
+            int n1,
+            FloatArray c,
+            int m,
+            int n,
+            int k) {
+        int s = slices(m, n, k);
+        if (s == 1) {
+            layer.task(
+                    task,
+                    FragmentGemmKernels::gemmQ8,
+                    context,
+                    a,
+                    b0,
+                    b1,
+                    b2,
+                    n0,
+                    n1,
+                    c,
+                    m,
+                    n,
+                    k,
+                    1,
+                    n,
+                    0);
+            return;
+        }
+        layer.task(
+                task,
+                FragmentGemmKernels::gemmQ8,
+                context,
+                a,
+                b0,
+                b1,
+                b2,
+                n0,
+                n1,
+                partial,
+                m,
+                n,
+                k,
+                s,
+                n,
+                0);
         layer.task(
                 task + "Reduce",
                 Gemma4BatchPrefillKernels::splitKReduce,

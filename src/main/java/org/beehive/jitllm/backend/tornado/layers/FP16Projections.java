@@ -246,6 +246,32 @@ public final class FP16Projections {
             }
             return;
         }
+        // Q8_0 weights go to the fragment GEMM as they are, resident copies or not: reading the
+        // blocks costs less than reading a decoded copy, and no copy is made.
+        if (q8InKernel(ws, k)) {
+            int n0 = Math.toIntExact(elements(ws[0]) / k);
+            int n1 = ws.length > 1 ? Math.toIntExact(elements(ws[1]) / k) : 0;
+            int columns = 0;
+            for (TornadoTensor w : ws) {
+                columns += Math.toIntExact(elements(w) / k);
+            }
+            if (gemm.q8Fragments(m, columns, k)) {
+                gemm.gemmQ8(
+                        layer,
+                        task,
+                        a,
+                        ws[0].asByteArray(),
+                        ws[ws.length > 1 ? 1 : 0].asByteArray(),
+                        ws[ws.length - 1].asByteArray(),
+                        n0,
+                        n1,
+                        c,
+                        m,
+                        columns,
+                        k);
+                return;
+            }
+        }
         HalfFloatArray b = contiguousScratch;
         int flag = 0;
         if (resident) {
@@ -394,6 +420,36 @@ public final class FP16Projections {
             markTasks.add(layer.getTaskGraphName() + "." + mark);
         }
         gemm.gemm(layer, task, a, b, c, m, offset / k, k);
+    }
+
+    /**
+     * {@code -Djitllm.prefill.q8InKernel=false}: decode per-chunk Q8_0 weights into the scratch first
+     * instead of inside the fragment GEMM.
+     */
+    private static final boolean Q8_IN_KERNEL =
+            !"false".equalsIgnoreCase(System.getProperty("jitllm.prefill.q8InKernel"));
+
+    // @formatter:off
+    /**
+     * Whether the weights go to {@link SplitKGemm#gemmQ8} as they are: one to
+     * three Q8_0 tensors of whole 128-row tiles over whole Q8_0 blocks, none prepacked. The kernel
+     * reads 34 bytes per 32 weights where the FP16 GEMM reads 64 from a resident copy or from a
+     * scratch decoded per chunk (Mistral-7B Q8_0 pp2048 on an R9700: 4703 tok/s against 4455
+     * resident and 2908 per chunk).
+     */
+    // @formatter:on
+    private boolean q8InKernel(TornadoTensor[] ws, int k) {
+        if (!Q8_IN_KERNEL || ws.length > 3 || k % 32 != 0) {
+            return false;
+        }
+        for (TornadoTensor w : ws) {
+            if (w.dataType() != DataType.Q8_0
+                    || prepacking.prepacked(w)
+                    || (elements(w) / k) % 128 != 0) {
+                return false;
+            }
+        }
+        return true;
     }
 
     /**
