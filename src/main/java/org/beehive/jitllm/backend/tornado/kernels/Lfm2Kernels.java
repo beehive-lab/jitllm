@@ -22,6 +22,7 @@ import uk.ac.manchester.tornado.api.math.TornadoMath;
 import uk.ac.manchester.tornado.api.types.arrays.ByteArray;
 import uk.ac.manchester.tornado.api.types.arrays.FloatArray;
 import uk.ac.manchester.tornado.api.types.arrays.IntArray;
+import uk.ac.manchester.tornado.api.types.vectors.Float4;
 
 // @formatter:off
 /**
@@ -864,5 +865,248 @@ public final class Lfm2Kernels {
         if (localId == 0) {
             x.set(r, x.get(r) + localSums[0]);
         }
+    }
+
+    /** Output rows of one SIMD group of {@link #expertGateUpSiLUQ8_0Simdgroup}. */
+    public static final int Q8_EXPERT_ROWS = 2;
+
+    /** SIMD groups of a work-group of {@link #expertGateUpSiLUQ8_0Simdgroup}. */
+    public static final int Q8_EXPERT_SIMDGROUPS = 2;
+
+    /** The most selected experts {@link #expertDownResidualQ8_0WarpPerSlot} takes. */
+    public static final int Q8_MAX_SLOTS = 8;
+
+    /** Output rows of a work-group of {@link #expertDownResidualQ8_0WarpPerSlot}. */
+    public static final int Q8_DOWN_ROWS = 4;
+
+    // @formatter:off
+    /**
+     * {@link #expertGateUpSiLUQ8_0} on 32-lane SIMD groups: each group computes {@link
+     * #Q8_EXPERT_ROWS} output rows of the {@code used * expertHidden}, both their gate and up rows,
+     * lane {@code L} taking blocks {@code L / 4, L / 4 + 8, ...} and eight codes {@code 8 (L % 4)}
+     * of each, then a shuffle reduction. Grid: {@code ceil(used * expertHidden / (Q8_EXPERT_ROWS *
+     * Q8_EXPERT_SIMDGROUPS))} work-groups of {@code 32 * Q8_EXPERT_SIMDGROUPS} lanes.
+     */
+    // @formatter:on
+    public static void expertGateUpSiLUQ8_0Simdgroup(
+            KernelContext context,
+            FloatArray x,
+            FloatArray hb,
+            ByteArray wg,
+            ByteArray wu,
+            IntArray selected,
+            int dim,
+            int expertHidden,
+            int used) {
+        int lane = context.localIdx & 31;
+        int total = used * expertHidden;
+        int out0 =
+                (context.groupIdx * Q8_EXPERT_SIMDGROUPS + (context.localIdx >> 5))
+                        * Q8_EXPERT_ROWS;
+        int out1 = out0 + 1;
+        int c0 = Math.min(out0, total - 1);
+        int c1 = Math.min(out1, total - 1);
+        int slot0 = c0 / expertHidden;
+        int slot1 = c1 / expertHidden;
+        int row0 = selected.get(slot0) * expertHidden + (c0 - slot0 * expertHidden);
+        int row1 = selected.get(slot1) * expertHidden + (c1 - slot1 * expertHidden);
+        int blocks = dim >> 5;
+        int rowBytes = blocks * 34;
+        int ix = lane >> 2;
+        int il = (lane & 3) << 3;
+        int gBase0 = row0 * rowBytes;
+        int gBase1 = row1 * rowBytes;
+        int uBase0 = gBase0;
+        int uBase1 = gBase1;
+        float g0 = 0.0f;
+        float g1 = 0.0f;
+        float u0 = 0.0f;
+        float u1 = 0.0f;
+        for (int ib = ix; ib < blocks; ib += 8) {
+            int xb = (ib << 5) + il;
+            Float4 xv0 = x.getFloat4(xb);
+            Float4 xv1 = x.getFloat4(xb + 4);
+                float dg0 = wg.getHalfFloat(gBase0 + ib * 34).getFloat32();
+                int dg0q = gBase0 + ib * 34 + 2 + il;
+                g0 +=
+                        dg0
+                                * (wg.get(dg0q) * xv0.getX()
+                                        + wg.get(dg0q + 1) * xv0.getY()
+                                        + wg.get(dg0q + 2) * xv0.getZ()
+                                        + wg.get(dg0q + 3) * xv0.getW()
+                                        + wg.get(dg0q + 4) * xv1.getX()
+                                        + wg.get(dg0q + 5) * xv1.getY()
+                                        + wg.get(dg0q + 6) * xv1.getZ()
+                                        + wg.get(dg0q + 7) * xv1.getW());
+                float dg1 = wg.getHalfFloat(gBase1 + ib * 34).getFloat32();
+                int dg1q = gBase1 + ib * 34 + 2 + il;
+                g1 +=
+                        dg1
+                                * (wg.get(dg1q) * xv0.getX()
+                                        + wg.get(dg1q + 1) * xv0.getY()
+                                        + wg.get(dg1q + 2) * xv0.getZ()
+                                        + wg.get(dg1q + 3) * xv0.getW()
+                                        + wg.get(dg1q + 4) * xv1.getX()
+                                        + wg.get(dg1q + 5) * xv1.getY()
+                                        + wg.get(dg1q + 6) * xv1.getZ()
+                                        + wg.get(dg1q + 7) * xv1.getW());
+                float du0 = wu.getHalfFloat(uBase0 + ib * 34).getFloat32();
+                int du0q = uBase0 + ib * 34 + 2 + il;
+                u0 +=
+                        du0
+                                * (wu.get(du0q) * xv0.getX()
+                                        + wu.get(du0q + 1) * xv0.getY()
+                                        + wu.get(du0q + 2) * xv0.getZ()
+                                        + wu.get(du0q + 3) * xv0.getW()
+                                        + wu.get(du0q + 4) * xv1.getX()
+                                        + wu.get(du0q + 5) * xv1.getY()
+                                        + wu.get(du0q + 6) * xv1.getZ()
+                                        + wu.get(du0q + 7) * xv1.getW());
+                float du1 = wu.getHalfFloat(uBase1 + ib * 34).getFloat32();
+                int du1q = uBase1 + ib * 34 + 2 + il;
+                u1 +=
+                        du1
+                                * (wu.get(du1q) * xv0.getX()
+                                        + wu.get(du1q + 1) * xv0.getY()
+                                        + wu.get(du1q + 2) * xv0.getZ()
+                                        + wu.get(du1q + 3) * xv0.getW()
+                                        + wu.get(du1q + 4) * xv1.getX()
+                                        + wu.get(du1q + 5) * xv1.getY()
+                                        + wu.get(du1q + 6) * xv1.getZ()
+                                        + wu.get(du1q + 7) * xv1.getW());
+        }
+        g0 = simdSum32(context, g0);
+        g1 = simdSum32(context, g1);
+        u0 = simdSum32(context, u0);
+        u1 = simdSum32(context, u1);
+        if (lane == 0) {
+            if (out0 < total) {
+                hb.set(out0, g0 / (1.0f + TornadoMath.exp(-g0)) * u0);
+            }
+            if (out1 < total) {
+                hb.set(out1, g1 / (1.0f + TornadoMath.exp(-g1)) * u1);
+            }
+        }
+    }
+
+    // @formatter:off
+    /**
+     * {@link #expertDownResidualQ8_0} on 32-lane SIMD groups: a work-group per {@link
+     * #Q8_DOWN_ROWS} output rows, one SIMD group per selected slot, each its expert's rows over the
+     * slot's {@code hb} rows, weighted; the slots' sums are added in slot order and into {@code x}.
+     * Requires {@code used <= Q8_MAX_SLOTS}. Grid: {@code ceil(dim / Q8_DOWN_ROWS)} work-groups of
+     * {@code 32 * used} lanes.
+     */
+    // @formatter:on
+    public static void expertDownResidualQ8_0WarpPerSlot(
+            KernelContext context,
+            FloatArray hb,
+            FloatArray x,
+            ByteArray wd,
+            IntArray selected,
+            FloatArray weights,
+            int dim,
+            int expertHidden,
+            int used) {
+        float[] partial = context.allocateFloatLocalArray(Q8_MAX_SLOTS * Q8_DOWN_ROWS);
+        int lane = context.localIdx & 31;
+        int slot = context.localIdx >> 5;
+        int r0 = context.groupIdx * Q8_DOWN_ROWS;
+        int blocks = expertHidden >> 5;
+        int rowBytes = blocks * 34;
+        int ix = lane >> 2;
+        int il = (lane & 3) << 3;
+        int first = selected.get(slot) * dim;
+        int dBase0 = (first + Math.min(r0, dim - 1)) * rowBytes;
+        int dBase1 = (first + Math.min(r0 + 1, dim - 1)) * rowBytes;
+        int dBase2 = (first + Math.min(r0 + 2, dim - 1)) * rowBytes;
+        int dBase3 = (first + Math.min(r0 + 3, dim - 1)) * rowBytes;
+        int xo = slot * expertHidden;
+        float s0 = 0.0f;
+        float s1 = 0.0f;
+        float s2 = 0.0f;
+        float s3 = 0.0f;
+        for (int ib = ix; ib < blocks; ib += 8) {
+            int xb = xo + (ib << 5) + il;
+            Float4 hv0 = hb.getFloat4(xb);
+            Float4 hv1 = hb.getFloat4(xb + 4);
+                float dd0 = wd.getHalfFloat(dBase0 + ib * 34).getFloat32();
+                int dd0q = dBase0 + ib * 34 + 2 + il;
+                s0 +=
+                        dd0
+                                * (wd.get(dd0q) * hv0.getX()
+                                        + wd.get(dd0q + 1) * hv0.getY()
+                                        + wd.get(dd0q + 2) * hv0.getZ()
+                                        + wd.get(dd0q + 3) * hv0.getW()
+                                        + wd.get(dd0q + 4) * hv1.getX()
+                                        + wd.get(dd0q + 5) * hv1.getY()
+                                        + wd.get(dd0q + 6) * hv1.getZ()
+                                        + wd.get(dd0q + 7) * hv1.getW());
+                float dd1 = wd.getHalfFloat(dBase1 + ib * 34).getFloat32();
+                int dd1q = dBase1 + ib * 34 + 2 + il;
+                s1 +=
+                        dd1
+                                * (wd.get(dd1q) * hv0.getX()
+                                        + wd.get(dd1q + 1) * hv0.getY()
+                                        + wd.get(dd1q + 2) * hv0.getZ()
+                                        + wd.get(dd1q + 3) * hv0.getW()
+                                        + wd.get(dd1q + 4) * hv1.getX()
+                                        + wd.get(dd1q + 5) * hv1.getY()
+                                        + wd.get(dd1q + 6) * hv1.getZ()
+                                        + wd.get(dd1q + 7) * hv1.getW());
+                float dd2 = wd.getHalfFloat(dBase2 + ib * 34).getFloat32();
+                int dd2q = dBase2 + ib * 34 + 2 + il;
+                s2 +=
+                        dd2
+                                * (wd.get(dd2q) * hv0.getX()
+                                        + wd.get(dd2q + 1) * hv0.getY()
+                                        + wd.get(dd2q + 2) * hv0.getZ()
+                                        + wd.get(dd2q + 3) * hv0.getW()
+                                        + wd.get(dd2q + 4) * hv1.getX()
+                                        + wd.get(dd2q + 5) * hv1.getY()
+                                        + wd.get(dd2q + 6) * hv1.getZ()
+                                        + wd.get(dd2q + 7) * hv1.getW());
+                float dd3 = wd.getHalfFloat(dBase3 + ib * 34).getFloat32();
+                int dd3q = dBase3 + ib * 34 + 2 + il;
+                s3 +=
+                        dd3
+                                * (wd.get(dd3q) * hv0.getX()
+                                        + wd.get(dd3q + 1) * hv0.getY()
+                                        + wd.get(dd3q + 2) * hv0.getZ()
+                                        + wd.get(dd3q + 3) * hv0.getW()
+                                        + wd.get(dd3q + 4) * hv1.getX()
+                                        + wd.get(dd3q + 5) * hv1.getY()
+                                        + wd.get(dd3q + 6) * hv1.getZ()
+                                        + wd.get(dd3q + 7) * hv1.getW());
+        }
+        s0 = simdSum32(context, s0);
+        s1 = simdSum32(context, s1);
+        s2 = simdSum32(context, s2);
+        s3 = simdSum32(context, s3);
+        if (lane == 0) {
+            float weight = weights.get(slot);
+            partial[slot * Q8_DOWN_ROWS] = weight * s0;
+            partial[slot * Q8_DOWN_ROWS + 1] = weight * s1;
+            partial[slot * Q8_DOWN_ROWS + 2] = weight * s2;
+            partial[slot * Q8_DOWN_ROWS + 3] = weight * s3;
+        }
+        context.localBarrier();
+        int t = context.localIdx;
+        if (t < Q8_DOWN_ROWS && r0 + t < dim) {
+            float sum = 0.0f;
+            for (int i = 0; i < used; i++) {
+                sum += partial[i * Q8_DOWN_ROWS + t];
+            }
+            x.set(r0 + t, x.get(r0 + t) + sum);
+        }
+    }
+
+    private static float simdSum32(KernelContext context, float v) {
+        v += context.simdShuffleDown(v, 16);
+        v += context.simdShuffleDown(v, 8);
+        v += context.simdShuffleDown(v, 4);
+        v += context.simdShuffleDown(v, 2);
+        v += context.simdShuffleDown(v, 1);
+        return v;
     }
 }

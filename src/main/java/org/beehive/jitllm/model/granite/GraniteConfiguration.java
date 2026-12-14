@@ -39,6 +39,16 @@ public record GraniteConfiguration(
         boolean tieWordEmbeddings // share input/output embeddings
         ) implements Configuration {
 
+    /**
+     * One: the decode graphs of a batched plan consume the weights the prefill graphs uploaded
+     * ({@code weightSourceGraphName}), so the plan holds them once. Measured: Granite-3.3-8B Q8_0
+     * (8.7 GB file) runs batched with resident FP16 projection copies (16 GB) under a 28 GB limit.
+     */
+    @Override
+    public int weightBindingFamilies(int layerGraphFamilies) {
+        return 1;
+    }
+
     @Override
     public String quantization() {
         return quantization;

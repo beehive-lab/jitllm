@@ -58,7 +58,8 @@ import uk.ac.manchester.tornado.api.types.arrays.HalfFloatArray;
  * scores on chip: no scores, probabilities or FP32 output in memory.
  *
  * <p>Where the prefill GEMMs run on matrix fragments ({@link PrefillFragments}), a head 128 wide
- * runs {@link FragmentAttentionKernels#flashHead128} (64 wide, {@code flashHead64}) instead, over the keys and values in plain
+ * runs {@link FragmentAttentionKernels#flashHead128} (64 and 96 wide, {@code flashHead64} and
+ * {@code flashHead96}) instead, over the keys and values in plain
  * order. Each query head's 64-row block is split over the key blocks into {@link #splits} parts,
  * enough work-groups to fill the device, which {@link FragmentAttentionKernels#combine} merges.
  */
@@ -133,6 +134,14 @@ public final class TensorCoreBatchAttention {
     private final FloatArray partialO;
     private final FloatArray partialML;
 
+    /** The FP32 query rows, {@link #queryStride} apart; null for the packed {@code qkvResultBatch}. */
+    private final FloatArray querySource;
+
+    private final int queryStride;
+
+    /** The FP16 output rows; null for {@code attnOutFP16}. */
+    private final HalfFloatArray output;
+
     /**
      * Whether a layer of this shape takes the tensor-core attention: an FP16 cache, a padded batch
      * of whole 128-row tiles, a head a multiple of 16 wide (the GEMM's depth step), and tensor
@@ -158,6 +167,29 @@ public final class TensorCoreBatchAttention {
             int kvMul,
             int rows,
             int contextLength) {
+        this(state, qDim, kvDim, headSize, heads, kvMul, rows, contextLength, null, 0, null);
+    }
+
+    /**
+     * As {@link #TensorCoreBatchAttention(State, int, int, int, int, int, int, int)}, the queries
+     * read from {@code querySource} ({@code queryStride} floats apart) and the output written to
+     * {@code output} instead of the packed {@code qkvResultBatch} and {@code attnOutFP16}.
+     */
+    public TensorCoreBatchAttention(
+            State state,
+            int qDim,
+            int kvDim,
+            int headSize,
+            int heads,
+            int kvMul,
+            int rows,
+            int contextLength,
+            FloatArray querySource,
+            int queryStride,
+            HalfFloatArray output) {
+        this.querySource = querySource;
+        this.queryStride = queryStride;
+        this.output = output;
         this.state = state;
         this.qDim = qDim;
         this.kvDim = kvDim;
@@ -193,6 +225,9 @@ public final class TensorCoreBatchAttention {
      * the leading rows. The passes keep {@code wider}'s heads, so the score arrays fit.
      */
     private TensorCoreBatchAttention(TensorCoreBatchAttention wider, int rows) {
+        this.querySource = wider.querySource;
+        this.queryStride = wider.queryStride;
+        this.output = wider.output;
         this.state = wider.state;
         this.qDim = wider.qDim;
         this.kvDim = wider.kvDim;
@@ -238,11 +273,11 @@ public final class TensorCoreBatchAttention {
     }
 
     /**
-     * Whether a head this wide runs the fragment attention: 128 or 64 wide, on fragments, unless
+     * Whether a head this wide runs the fragment attention: 128, 96 or 64 wide, on fragments, unless
      * {@code -Djitllm.prefill.fragmentAttention=false}.
      */
     private static boolean fragments(int headSize) {
-        return (headSize == 128 || headSize == 64)
+        return (headSize == 128 || headSize == 96 || headSize == 64)
                 && PrefillFragments.enabled()
                 && !"false".equalsIgnoreCase(System.getProperty("jitllm.prefill.fragmentAttention"));
     }
@@ -310,6 +345,14 @@ public final class TensorCoreBatchAttention {
         return 1;
     }
 
+    private FloatArray querySource() {
+        return querySource != null ? querySource : state.workspace.qkvResultBatch;
+    }
+
+    private HalfFloatArray output() {
+        return output != null ? output : state.workspace.attnOutFP16;
+    }
+
     /** The device buffers the tasks use, for the layer graphs' transfers. */
     public Object[] buffers() {
         if (fragments) {
@@ -332,7 +375,7 @@ public final class TensorCoreBatchAttention {
 
     /** {@link #appendTasks(TaskGraph, KernelContext, int)} with task ids prefixed by {@code tp}. */
     public void appendTasks(TaskGraph layer, KernelContext context, int kvLayer, String tp) {
-        int qkvStride = qDim + 2 * kvDim;
+        int qkvStride = querySource != null ? queryStride : qDim + 2 * kvDim;
         if (fragments) {
             appendFragmentTasks(layer, context, kvLayer, tp, qkvStride);
             return;
@@ -361,7 +404,7 @@ public final class TensorCoreBatchAttention {
                 tp + "attn_q16",
                 TensorCoreAttentionKernels::queriesToHalf,
                 context,
-                state.workspace.qkvResultBatch,
+                querySource(),
                 queries,
                 qDim,
                 qkvStride,
@@ -433,7 +476,7 @@ public final class TensorCoreBatchAttention {
                     BatchMmaKernels::narrowHeadsToHalf,
                     context,
                     attn,
-                    state.workspace.attnOutFP16,
+                    output(),
                     heads,
                     headSize,
                     wide,
@@ -444,7 +487,7 @@ public final class TensorCoreBatchAttention {
                     BatchMmaKernels::toHalf,
                     context,
                     attn,
-                    state.workspace.attnOutFP16,
+                    output(),
                     rows * qDim);
         }
     }
@@ -471,7 +514,7 @@ public final class TensorCoreBatchAttention {
                 tp + "attn_q16",
                 TensorCoreAttentionKernels::queriesToHalf,
                 context,
-                state.workspace.qkvResultBatch,
+                querySource(),
                 queries,
                 qDim,
                 qkvStride,
@@ -488,7 +531,7 @@ public final class TensorCoreBatchAttention {
                 queries,
                 keys,
                 valuesT,
-                state.workspace.attnOutFP16,
+                output(),
                 heads,
                 kvMul,
                 qDim,
@@ -504,7 +547,7 @@ public final class TensorCoreBatchAttention {
                     tp + "attn_q16",
                     TensorCoreAttentionKernels::queriesToHalf,
                     context,
-                    state.workspace.qkvResultBatch,
+                    querySource(),
                     queries,
                     qDim,
                     qkvStride,
@@ -564,15 +607,17 @@ public final class TensorCoreBatchAttention {
                 tp + "attn_q16",
                 TensorCoreAttentionKernels::queriesToHalf,
                 context,
-                state.workspace.qkvResultBatch,
+                querySource(),
                 queries,
                 qDim,
                 qkvStride,
                 rows * qDim);
-        if (headSize == 64) {
+        if (headSize == 64 || headSize == 96) {
             layer.task(
                     tp + "attn_flash",
-                    FragmentAttentionKernels::flashHead64,
+                    headSize == 64
+                            ? FragmentAttentionKernels::flashHead64
+                            : FragmentAttentionKernels::flashHead96,
                     context,
                     state.workspace.batchStartPosHolder,
                     queries,
@@ -635,7 +680,7 @@ public final class TensorCoreBatchAttention {
                 state.workspace.batchStartPosHolder,
                 partialO,
                 partialML,
-                state.workspace.attnOutFP16,
+                output(),
                 heads,
                 qDim,
                 rows,
