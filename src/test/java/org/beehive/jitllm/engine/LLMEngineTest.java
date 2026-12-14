@@ -30,6 +30,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import org.beehive.jitllm.auxiliary.metrics.InMemoryMetricsSink;
 import org.beehive.jitllm.model.Model;
 import org.beehive.jitllm.runtime.batch.BatchExecutor;
+import org.beehive.jitllm.runtime.batch.BatchSlots;
 import org.beehive.jitllm.runtime.kv.BlockPool;
 import org.beehive.jitllm.runtime.kv.KvCacheManager;
 import org.junit.Test;
@@ -461,6 +462,64 @@ public class LLMEngineTest {
             engine.step();
             engine.close();
             assertEquals(0, engine.trackedRequestCount());
+        }
+    }
+
+    @Test
+    public void cancelledRequestDuringPromptPrefillLeavesNoPerRequestStateBehind() {
+        try (KvCacheManager manager = manager(2, 4)) {
+            try (LLMEngine engine = meteredEngine(manager, 50, 1)) {
+                RequestHandle handle = engine.addRequest(new int[] {7, 8, 9}, 20, null);
+                engine.step();
+                assertEquals(RequestState.RUNNING, handle.state());
+                assertEquals("still consuming the prompt", 0, handle.tokenCount());
+
+                engine.cancel(handle);
+
+                assertEquals(RequestState.CANCELLED, handle.state());
+                assertEquals(0, engine.trackedRequestCount());
+            }
+        }
+    }
+
+    @Test
+    public void decodeFailureFailsAndSignalsEveryActiveRequest() {
+        try (KvCacheManager manager = manager(2, 4)) {
+            RuntimeException failure = new RuntimeException("decode failed");
+            BatchExecutor executor =
+                    new BatchExecutor() {
+                        @Override
+                        public int maxBatchSize() {
+                            return 2;
+                        }
+
+                        @Override
+                        public int[] decodeStep(BatchSlots batch) {
+                            throw failure;
+                        }
+
+                        @Override
+                        public boolean isStopToken(int token) {
+                            return false;
+                        }
+                    };
+            try (LLMEngine engine =
+                    new LLMEngine(
+                            TestModels.sharedKvCapable(), manager, executor, 2, 8,
+                            new InMemoryMetricsSink())) {
+                RequestHandle first = engine.addRequest(PROMPT, 20, null);
+                RequestHandle second = engine.addRequest(PROMPT, 20, null);
+
+                RuntimeException thrown = assertThrows(RuntimeException.class, engine::step);
+
+                assertSame(failure, thrown);
+                assertEquals(RequestState.FAILED, first.state());
+                assertEquals(RequestState.FAILED, second.state());
+                assertSame(failure, first.failure());
+                assertTrue("await observes the terminal transition", first.isTerminal());
+                assertEquals(0, engine.runningCount());
+                assertEquals(0, engine.trackedRequestCount());
+            }
         }
     }
 }

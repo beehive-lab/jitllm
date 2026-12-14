@@ -242,6 +242,7 @@ public final class LLMEngine implements AutoCloseable {
         List<Runnable> callbacks = new ArrayList<>();
         List<RequestHandle> terminal = new ArrayList<>();
         int advanced = 0;
+        Throwable decodeFailure = null;
         try {
             synchronized (this) {
                 if (closed) {
@@ -269,9 +270,8 @@ public final class LLMEngine implements AutoCloseable {
                 }
                 ScheduledRequest[] slots = scheduler.activeSlots();
                 if (isEmpty(slots)) {
-                    return 0;
-                }
-
+                    collectTerminal(terminal);
+                } else {
                 if (metrics.isEnabled()) {
                     metrics.record(MetricKey.ENGINE_STEPS, 1);
                     metrics.record(MetricKey.BATCH_OCCUPANCY, scheduler.runningCount());
@@ -279,7 +279,24 @@ public final class LLMEngine implements AutoCloseable {
                     metrics.record(MetricKey.KV_BLOCKS_IN_USE, capacity.usedBlocks());
                     metrics.record(MetricKey.KV_BLOCKS_TOTAL, capacity.totalBlocks());
                 }
-                int[] tokens = executor.decodeStep(compose(slots));
+                int[] tokens;
+                try {
+                    tokens = executor.decodeStep(compose(slots));
+                } catch (RuntimeException | Error failure) {
+                    decodeFailure = failure;
+                    for (ScheduledRequest request : slots) {
+                        if (request != null && !request.isTerminal()) {
+                            scheduler.fail(request, failure);
+                        }
+                    }
+                    collectTerminal(terminal);
+                    tokens = null;
+                }
+                if (decodeFailure != null) {
+                    // The requests have been failed and their leases released. Signal their
+                    // handles after dropping the engine lock, then rethrow below.
+                }
+                if (decodeFailure == null) {
                 for (int slot = 0; slot < slots.length; slot++) {
                     ScheduledRequest request = slots[slot];
                     if (request == null) {
@@ -321,12 +338,13 @@ public final class LLMEngine implements AutoCloseable {
                             executor.isStopToken(token) || count >= request.maxNewTokens();
                     if (finished) {
                         scheduler.complete(request);
-                        forget(request);
-                        terminal.add(handle);
                     }
                     if (handle.callback() != null) {
                         callbacks.add(() -> deliver(handle, token));
                     }
+                }
+                collectTerminal(terminal);
+                }
                 }
             }
             // Outside every lock, on this thread.
@@ -339,7 +357,27 @@ public final class LLMEngine implements AutoCloseable {
         for (RequestHandle handle : terminal) {
             handle.signalTerminal();
         }
+        if (decodeFailure instanceof RuntimeException runtimeFailure) {
+            throw runtimeFailure;
+        }
+        if (decodeFailure instanceof Error error) {
+            throw error;
+        }
         return advanced;
+    }
+
+    /** Removes every terminal request in one pass so scheduler transitions cannot bypass cleanup. */
+    private void collectTerminal(List<RequestHandle> terminal) {
+        var iterator = handles.entrySet().iterator();
+        while (iterator.hasNext()) {
+            Map.Entry<ScheduledRequest, RequestHandle> entry = iterator.next();
+            if (entry.getKey().isTerminal()) {
+                terminal.add(entry.getValue());
+                iterator.remove();
+                generated.remove(entry.getKey());
+                submittedAtNanos.remove(entry.getKey());
+            }
+        }
     }
 
     /**
