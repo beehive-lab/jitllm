@@ -65,7 +65,7 @@ jobs:
     if: >-
       github.repository == 'beehive-lab/jitllm' &&
       (github.event_name == 'workflow_dispatch' || github.event.label.name == 'ai-review')
-    # storm's dedicated review runner (RTX 4090, 24 GB; runs as the unprivileged ghrunner user).
+    # storm's dedicated review runner (RTX 4090, 24 GB; runs as the thanos user).
     # It carries only this label, so no other job lands on it and this job lands nowhere else.
     runs-on: [jitllm-pr-review]
     timeout-minutes: 60
