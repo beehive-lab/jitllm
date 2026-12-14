@@ -57,8 +57,10 @@ def extract_review(log_text):
     headings itself (it did while reviewing this script), so a heading counts only at the start of
     a line, and the review only once its '## Verdict' follows: a model that ran out of context
     while still reasoning leaves no verdict, and must fail the job rather than post an empty review.
+    The end of the reasoning counts as a line break: the model can close it and open the review on
+    one line ("...</think>## Summary").
     """
-    text = ANSI_RE.sub("", log_text)
+    text = ANSI_RE.sub("", log_text).replace("</think>", "</think>\n")
     starts = [m.start() for m in SUMMARY_RE.finditer(text)]
     if not starts:
         return None
