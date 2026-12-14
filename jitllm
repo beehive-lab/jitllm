@@ -591,6 +591,8 @@ class LlamaRunner:
                         "--prefix-cache-entries", str(args.prefix_cache_entries)]
             if args.use_gpu:
                 srv.append("--gpu")
+            if args.no_metrics:
+                srv.append("--no-metrics")
             return cmd + srv
         if getattr(args, "bench", False):
             # llama-bench mode: model(s) + benchmark options only. If --bench-args already
@@ -1108,7 +1110,7 @@ def parse_cli_args(argv):
         parser.error("--print-taskgraph-chain describes the accelerator plan; add --gpu")
     if mode in {"serve", "bench"} and (args.prompt is not None or args.system_prompt is not None or args.max_new_tokens is not None):
         parser.error("prompt and generation-limit options belong to run/chat; serve receives them in HTTP requests")
-    if mode != "serve" and supplied & {"--port", "--host", "--continuous-batching", "--max-queued-requests", "--prefix-cache-entries"}:
+    if mode != "serve" and supplied & {"--port", "--host", "--continuous-batching", "--max-queued-requests", "--prefix-cache-entries", "--no-metrics"}:
         parser.error("HTTP server options require serve/--server")
     if mode != "bench" and supplied & {"--pp", "--tg", "--depth", "--repetitions", "--output", "--bench-args"}:
         parser.error("Benchmark options require bench/--bench")
@@ -1302,6 +1304,9 @@ def create_parser(command=None) -> argparse.ArgumentParser:
     advanced_group.add_argument("--prefix-cache-entries", type=int, default=0, metavar="N",
                                 help="[experimental] (serve) Prompt prefixes cached and shared "
                                      "between --continuous-batching requests; 0 is off")
+    advanced_group.add_argument("--no-metrics", dest="no_metrics", action="store_true",
+                                help="(serve) Do not collect serving metrics or expose "
+                                     "Prometheus GET /metrics")
 
     # Removed: parsed only to refuse it with the migration.
     parser.add_argument("--fp16-kv-cache", action="store_true", help=argparse.SUPPRESS)
