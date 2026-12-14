@@ -118,7 +118,7 @@ class JitLlmChatModelTests {
     }
 
     @Test
-    void everyRequestResetsTheSessionAndSendsTheWholeConversation() {
+    void everyRequestKeepsTheSessionCacheAndSendsTheWholeConversation() {
         JitLlmChatModel model = chatModel(JitLlmChatOptions.builder().build());
         this.engine.session.script(result("one", FinishReason.STOP_TOKEN, List.of()));
         model.call(new Prompt("first"));
@@ -131,7 +131,7 @@ class JitLlmChatModelTests {
                                 new UserMessage("second"))));
 
         assertThat(this.engine.sessionsCreated).isEqualTo(1);
-        assertThat(this.engine.session.resets).isEqualTo(2);
+        assertThat(this.engine.session.resets).isZero();
         assertThat(this.engine.session.requests.get(1).messages()).hasSize(3);
     }
 

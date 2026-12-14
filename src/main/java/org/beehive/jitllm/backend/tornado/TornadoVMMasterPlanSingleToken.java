@@ -161,8 +161,12 @@ public class TornadoVMMasterPlanSingleToken implements TornadoVMMasterPlan {
         DataType weightType = model.weights().dataType();
         this.tornadoVMForwardPlan = ForwardPlanFactory.createSingleToken(weightType, state, model);
         this.taskGraphLayout = tornadoVMForwardPlan.getTaskGraphLayout();
-        return new TornadoExecutionPlan(
-                tornadoVMForwardPlan.getImmutableTaskGraphs().toArray(new ImmutableTaskGraph[0]));
+        return ForwardPlanFactory.withFamilyCompilerFlags(
+                new TornadoExecutionPlan(
+                        tornadoVMForwardPlan
+                                .getImmutableTaskGraphs()
+                                .toArray(new ImmutableTaskGraph[0])),
+                model);
     }
 
     // @formatter:off

@@ -397,11 +397,11 @@ public final class JitLlmChatModel implements ChatModel, AutoCloseable {
             if (this.session == null) {
                 this.session = this.model.newSession();
             }
-            // The caller sends the whole conversation on every request, and the session
-            // keeps its own history; without a reset each request would append the
-            // conversation again. The engine reuses the encoded prefix when one request
-            // extends the last.
-            this.session.reset();
+            // Every request is sent in the messages form, which carries the whole
+            // conversation: the session encodes it in full and compares it with what its
+            // key/value cache holds, so it feeds only the tokens after the longest common
+            // prefix and never appends history twice. Resetting here would discard that
+            // cache and re-process the whole conversation on every call.
             GenerationResult result;
             try {
                 result = this.session.generate(request.build());

@@ -73,6 +73,11 @@ class Commands(unittest.TestCase):
         self.parse("serve", "-m", "stub.gguf", "--gpu", "--continuous-batching", "2")
         # Its options are refused on their own rather than silently doing nothing.
         self.reject("serve", "-m", "stub.gguf", "--gpu", "--prefix-cache-entries", "4")
+
+    def test_server_metrics_are_on_unless_turned_off(self):
+        self.assertNotIn("--no-metrics", self.java_args("serve", "-m", "stub.gguf"))
+        self.assertIn("--no-metrics", self.java_args("serve", "-m", "stub.gguf", "--no-metrics"))
+        self.reject("run", "-m", "stub.gguf", "--prompt", "hi", "--no-metrics")
         self.reject("serve", "-m", "stub.gguf", "--gpu", "--max-queued-requests", "4")
         self.reject("run", "-m", "stub.gguf", "--prompt", "hi", "--continuous-batching", "2")
         self.parse("serve", "-m", "stub.gguf", "--gpu", "--continuous-batching", "2", "--fp32-kv-cache")
