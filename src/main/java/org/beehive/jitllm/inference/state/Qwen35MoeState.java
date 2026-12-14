@@ -17,6 +17,7 @@
  */
 package org.beehive.jitllm.inference.state;
 
+import org.beehive.jitllm.backend.tornado.layers.Qwen35MoeBatchFeedForward;
 import org.beehive.jitllm.backend.tornado.workspace.TornadoWorkspaces;
 import org.beehive.jitllm.model.Configuration;
 import org.beehive.jitllm.model.qwen35moe.Qwen35Experts;
@@ -97,7 +98,12 @@ public class Qwen35MoeState extends Qwen35State {
         int assignments = batch * experts.used();
         int hidden = experts.hiddenDim();
         int shared = Math.max(experts.sharedHiddenDim(), 32);
-        workspace.wrapMoeLogitsBatch = TornadoWorkspaces.floats(batch * experts.count());
+        // The router's and the shared expert's K-split GEMMs keep their partial sums in these, at
+        // the widest any prefill family of this plan splits: every family binds the same arrays.
+        workspace.wrapMoeLogitsBatch =
+                TornadoWorkspaces.floats(
+                        Qwen35MoeBatchFeedForward.routerLogitsElements(
+                                experts, config.dim(), batch));
         workspace.wrapMoeIdsBatch = TornadoWorkspaces.ints(assignments);
         workspace.wrapMoeWeightsBatch = TornadoWorkspaces.floats(assignments);
         workspace.wrapMoeSharedGateBatch = TornadoWorkspaces.floats(batch);
@@ -114,8 +120,11 @@ public class Qwen35MoeState extends Qwen35State {
         workspace.wrapMoeHiddenQ8 = TornadoWorkspaces.bytes(assignments * hidden);
         workspace.wrapMoeHiddenScales = TornadoWorkspaces.floats(assignments * hidden / 32);
         workspace.wrapMoeOutBatch = TornadoWorkspaces.floats(assignments * config.dim());
-        workspace.wrapMoeSharedGateUp = TornadoWorkspaces.floats(batch * shared);
-        workspace.wrapMoeSharedHidden = TornadoWorkspaces.floats(batch * shared);
+        int sharedPartials =
+                Qwen35MoeBatchFeedForward.sharedPartialsElements(
+                        experts, config.dim(), batch, batch * shared);
+        workspace.wrapMoeSharedGateUp = TornadoWorkspaces.floats(sharedPartials);
+        workspace.wrapMoeSharedHidden = TornadoWorkspaces.floats(sharedPartials);
         workspace.wrapMoeSharedQ8 = TornadoWorkspaces.bytes(batch * shared);
         workspace.wrapMoeSharedScales = TornadoWorkspaces.floats(batch * shared / 32);
         workspace.wrapMoeSharedOut = TornadoWorkspaces.floats(batch * config.dim());

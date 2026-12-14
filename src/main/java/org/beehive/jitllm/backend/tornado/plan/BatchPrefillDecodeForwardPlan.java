@@ -21,6 +21,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import org.beehive.jitllm.backend.tornado.kernels.RecurrentStateKernels;
 import org.beehive.jitllm.backend.tornado.layers.AbstractLogitsTaskGraph;
 import org.beehive.jitllm.backend.tornado.layers.ActivationTaskGraph;
 import org.beehive.jitllm.backend.tornado.layers.BatchPrefillTransformerLayerTaskGraphs;
@@ -32,6 +33,10 @@ import org.beehive.jitllm.backend.tornado.workspace.TornadoWorkspace;
 import org.beehive.jitllm.model.Model;
 import uk.ac.manchester.tornado.api.GridScheduler;
 import uk.ac.manchester.tornado.api.ImmutableTaskGraph;
+import uk.ac.manchester.tornado.api.KernelContext;
+import uk.ac.manchester.tornado.api.TaskGraph;
+import uk.ac.manchester.tornado.api.WorkerGrid1D;
+import uk.ac.manchester.tornado.api.types.arrays.FloatArray;
 
 // @formatter:off
 /**
@@ -70,6 +75,15 @@ public class BatchPrefillDecodeForwardPlan extends ForwardPlan {
 
     /** The per-chunk arrays the narrow family reads, by the primary layer graph that holds them. */
     private final Map<Integer, Object[]> narrowRefreshes;
+
+    /** The graph that zeroes the recurrent state on the device, or -1 if the family keeps none. */
+    private final int recurrentResetGraph;
+
+    /** The task graph name of {@link #recurrentResetGraph}. */
+    static final String RECURRENT_RESET_GRAPH = "recurrentStateReset";
+
+    /** Threads per workgroup of the zeroing kernel. */
+    private static final int RESET_LOCAL_SIZE = 256;
 
     public BatchPrefillDecodeForwardPlan(
             Model model,
@@ -165,9 +179,18 @@ public class BatchPrefillDecodeForwardPlan extends ForwardPlan {
         inference.add(logits.getImmutableTaskGraph());
         logits.updateGridScheduler(scheduler);
 
+        // Last, so every index above is unchanged: it runs only when a session resets.
+        FloatArray[] recurrent = recurrentState(workspace);
+        if (recurrent.length > 0) {
+            inference.add(
+                    recurrentReset(recurrent, batchLayers.getLastLayerTaskGraphID(), scheduler));
+        }
+
         // The prepacking graphs, when the plan uses weight prepacking, come first: built from the
         // weights the layer graphs above registered. The layout puts every inference index after.
         int prepackingGraphs = assembleGraphs(inference, scheduler);
+        this.recurrentResetGraph =
+                recurrent.length > 0 ? prepackingGraphs + inference.size() - 1 : -1;
         // Read from the graphs each family actually built rather than assumed to be one per
         // layer: either side may hold several layers in one graph, and every index after them
         // depends on how many there are.
@@ -179,6 +202,53 @@ public class BatchPrefillDecodeForwardPlan extends ForwardPlan {
                         decodeLayerGraphs.size(),
                         prepackingGraphs,
                         narrowLayerGraphs.size());
+    }
+
+    /**
+     * The index of the graph that zeroes the recurrent state on the device, or -1 when the family
+     * keeps no recurrent state.
+     *
+     * <p>A reset used to upload the zeroed host copy instead, through {@code transferToDevice}.
+     * That uploads once for every graph of the plan that takes the buffers, and the batched plan's
+     * layer, fallback, narrow and decode graphs all take them: on Qwen3.5-27B that was 66 uploads
+     * of the same 150 MiB, about 10 GB and half a second before every generation. The graphs share
+     * one device buffer, so clearing it once on the device is the same reset.
+     */
+    public int recurrentResetGraph() {
+        return recurrentResetGraph;
+    }
+
+    /** The recurrent state the family keeps on the device, in the order the reset clears it. */
+    private static FloatArray[] recurrentState(TornadoWorkspace workspace) {
+        List<FloatArray> buffers = new ArrayList<>(2);
+        if (workspace.wrapConvState != null) {
+            buffers.add(workspace.wrapConvState);
+        }
+        if (workspace.wrapDeltaState != null) {
+            buffers.add(workspace.wrapDeltaState);
+        }
+        return buffers.toArray(new FloatArray[0]);
+    }
+
+    /**
+     * A graph that zeroes {@code recurrent} in the device buffers {@code producer} holds, which
+     * every other graph of the plan binds as well.
+     */
+    private static ImmutableTaskGraph recurrentReset(
+            FloatArray[] recurrent, String producer, GridScheduler scheduler) {
+        TaskGraph graph = new TaskGraph(RECURRENT_RESET_GRAPH);
+        graph.consumeFromDevice(producer, (Object[]) recurrent);
+        for (int i = 0; i < recurrent.length; i++) {
+            String task = "zero" + i;
+            int size = recurrent[i].getSize();
+            graph.task(task, RecurrentStateKernels::zero, new KernelContext(), recurrent[i], size);
+            int global = (size + RESET_LOCAL_SIZE - 1) / RESET_LOCAL_SIZE * RESET_LOCAL_SIZE;
+            WorkerGrid1D grid = new WorkerGrid1D(global);
+            grid.setLocalWork(RESET_LOCAL_SIZE, 1, 1);
+            scheduler.addWorkerGrid(RECURRENT_RESET_GRAPH + "." + task, grid);
+        }
+        graph.persistOnDevice((Object[]) recurrent);
+        return graph.snapshot();
     }
 
     public BatchPrefillDecodeForwardTaskGraphLayout getTaskGraphLayout() {

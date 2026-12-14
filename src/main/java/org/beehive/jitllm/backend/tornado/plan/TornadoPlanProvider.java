@@ -211,6 +211,14 @@ public interface TornadoPlanProvider {
     }
 
     /**
+     * NVRTC options this family's kernels are compiled with on CUDA, added to TornadoVM's own, or
+     * {@code null} for none.
+     */
+    default String cudaCompilerFlags() {
+        return null;
+    }
+
+    /**
      * Why this family's layers cannot store and read the key/value cache in half precision for
      * {@code c}, or empty when they can. Asked on a backend where the FP16 kernels were verified,
      * once the plan is known to build. A family keeps an FP32 cache unless it says otherwise.

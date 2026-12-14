@@ -167,6 +167,66 @@ public final class KvCacheManager implements CapacityQuery, AutoCloseable {
         return lease;
     }
 
+    /**
+     * Grows a live lease so it covers {@code tokens} tokens, taking free blocks into the same slot.
+     *
+     * <p>This is lazy allocation: a sequence holds blocks for what it has actually written, plus
+     * the position it is about to write, rather than for the whole budget it declared. A pool that
+     * cannot supply the blocks answers {@code false} and changes nothing — whether that means
+     * preempting someone or failing is the scheduler's policy, not the pool's.
+     *
+     * <p>Publishes the table when it grows, which is at most once per block a sequence crosses.
+     * Only the table's contents change; its identity is the pool's for life.
+     *
+     * @return {@code true} if the lease now covers {@code tokens}, {@code false} if the pool has
+     *     too few free blocks
+     * @throws IllegalStateException if the manager is closed, or {@code tokens} exceeds what one
+     *     slot can ever hold
+     */
+    public synchronized boolean tryGrow(KvLease lease, int tokens) {
+        if (closed) {
+            throw new IllegalStateException("this KV cache manager is closed");
+        }
+        int needed = ceilDiv(tokens, pool.blockSizeTokens());
+        int held = lease.blockCount();
+        if (needed <= held) {
+            return true;
+        }
+        if (needed > pool.blocksPerSlot()) {
+            throw new IllegalStateException(
+                    "a sequence asked to grow to "
+                            + tokens
+                            + " tokens but one slot holds at most "
+                            + tokensPerSlot()
+                            + ". Admission refuses budgets past the slot length, so this is a"
+                            + " scheduler defect, not a capacity event");
+        }
+        int extra = needed - held;
+        if (!reclaim(extra)) {
+            return false;
+        }
+        lease.extend(pool.reserveAt(lease.slot(), held, extra), pool.blockSizeTokens());
+        publish();
+        return true;
+    }
+
+    /**
+     * Makes {@code blocks} blocks free if the pool has them or the prefix cache can give them up.
+     *
+     * <p>Free blocks are taken first; then prefix-cache entries holding blocks no live lease
+     * references are evicted, least recently used first. Blocks a live lease holds stay pinned.
+     * Without a prefix cache this is just the free-block check. Nothing is evicted when eviction
+     * alone could not make enough room.
+     *
+     * @return {@code true} if at least {@code blocks} blocks are now free
+     */
+    public synchronized boolean reclaim(int blocks) {
+        if (blocks <= pool.capacity().freeBlocks()) {
+            return true;
+        }
+        return prefixCache != null && prefixCache.evictUntilFree(blocks);
+    }
+
     /** What the pool has and what is left of it (D5). */
     @Override
     public synchronized KvCapacity capacity() {
