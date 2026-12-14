@@ -51,8 +51,8 @@ env:
   REVIEWER_REPO: https://github.com/quarkiverse/quarkus-langchain4j.git
   REVIEWER_REF: 2.0.0
   REVIEWER_SAMPLE: samples/gh-pr-code-reviewer
-  # Qwen4 35B-A3B (mixture of experts, 3B active), Q4_K_M: 36-37 GB, so on the 24 GB GPU Ollama
-  # keeps part of it in host memory. Pinned to a size tag rather than 'latest'.
+  # Qwen4 35B-A3B (mixture of experts, 3B active), Q4_K_M: 22 GB on the GPU with the 64k context,
+  # so it runs wholly on the runner's 80 GB A100. Pinned to a size tag rather than 'latest'.
   REVIEW_MODEL: qwen4:35b-a3b
   # The runner's Ollama model store, shared across runs so the model is pulled once.
   OLLAMA_MODELS: /opt/models/gguf
@@ -65,8 +65,8 @@ jobs:
     if: >-
       github.repository == 'beehive-lab/jitllm' &&
       (github.event_name == 'workflow_dispatch' || github.event.label.name == 'ai-review')
-    # storm's dedicated review runner (RTX 4090, 24 GB; runs as the thanos user).
-    # It carries only this label, so no other job lands on it and this job lands nowhere else.
+    # caprica (Linux ARM64, NVIDIA A100 80 GB; runs as the thanos user) is the only runner with
+    # this label. It also takes other self-hosted Linux jobs, hence the wait for the GPU below.
     runs-on: [jitllm-pr-review]
     timeout-minutes: 60
     env:
@@ -142,9 +142,9 @@ jobs:
 
       - name: Wait for the GPU
         run: |
-          # The model fills the 24 GB GPU (and spills into host memory). Another process on it (a
-          # manual benchmark, a stray JVM) would push more of it off the GPU, so wait up to 10
-          # minutes for the GPU to be free.
+          # caprica's other jobs (and manual benchmarks) share the GPU. Loading the model next to
+          # one could push part of it off the GPU or fail, so wait up to 10 minutes for it to be
+          # free.
           for _ in $(seq 1 60); do
             USED=$(nvidia-smi --query-gpu=memory.used,memory.total --format=csv,noheader,nounits \
               | awk -F', ' 'NR==1 { printf "%d", 100 * $1 / $2 }')
