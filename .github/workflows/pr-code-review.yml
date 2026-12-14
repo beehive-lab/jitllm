@@ -1,0 +1,208 @@
+name: PR code review
+
+# An advisory review of every pull request, by a local LLM on our NVIDIA runner: the
+# gh-pr-code-reviewer sample of Quarkus LangChain4j (quarkiverse/quarkus-langchain4j,
+# samples/gh-pr-code-reviewer), run as it is on the Ollama model provider, with Qwen4
+# (qwen4:35b-a3b) served by an Ollama server this job starts on the runner.
+# scripts/post_pr_review.py turns the sample's Markdown findings into a GitHub review with comments
+# on the changed lines.
+#
+# SECURITY: pull_request_target runs THIS file as it is on main, with a token that can write PR
+# reviews, on a self-hosted runner, for pull requests from forks too. That is safe only because
+# nothing that comes from the pull request is ever checked out, built or executed here:
+#   - scripts/ is checked out from main; the reviewer is a tagged upstream release;
+#   - the pull request is read through the GitHub API, as data, by the reviewer;
+#   - no PR-controlled text (title, body, branch name) is expanded into a shell command.
+# Never add a checkout of github.event.pull_request.head.* (or of refs/pull/*) to this workflow,
+# and never interpolate github.event.pull_request.title/body/head.ref into a run: block.
+# A pull request can still try to steer the model through text in its diff ("prompt injection");
+# the worst it can do is change what the review says, which is why the review is advisory, never
+# approves or requests changes, and is not a required check.
+#
+# On request only, since a review occupies the GPU runner for several minutes:
+#   - add the label 'ai-review' to a pull request (needs triage or write access, so a fork's
+#     author cannot start it); the job removes the label when it ends, so adding it again
+#     reviews the latest push;
+#   - or run the workflow by hand with the pull request's number (Actions tab, or
+#     gh workflow run pr-code-review.yml -f pr_number=N).
+# Because of pull_request_target, changes to this file take effect only once merged to main.
+
+on:
+  pull_request_target:
+    branches: [ main ]
+    types: [labeled]
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: 'Pull request number to review'
+        required: true
+
+permissions:
+  contents: read
+  pull-requests: write
+
+concurrency:
+  group: pr-code-review-${{ github.event.pull_request.number || github.event.inputs.pr_number }}
+  cancel-in-progress: true
+
+env:
+  # quarkus-langchain4j 2.x is compiled for Java 25
+  JAVA_VERSION_25: 25.0.2-open
+  REVIEWER_REPO: https://github.com/quarkiverse/quarkus-langchain4j.git
+  REVIEWER_REF: 2.0.0
+  REVIEWER_SAMPLE: samples/gh-pr-code-reviewer
+  # Qwen4 35B-A3B (mixture of experts, 3B active), Q4_K_M: 22 GB on the GPU with the 64k context,
+  # so it runs wholly on the runner's 80 GB A100. Pinned to a size tag rather than 'latest'.
+  REVIEW_MODEL: qwen4:35b-a3b
+  # The runner's Ollama model store, shared across runs so the model is pulled once.
+  OLLAMA_MODELS: /opt/models/gguf
+  # A job-private Ollama server, on its own port, so this job controls its context length and
+  # stops it when done, whatever else runs on the runner.
+  OLLAMA_HOST: 127.0.0.1:11435
+
+jobs:
+  review:
+    if: >-
+      github.repository == 'beehive-lab/jitllm' &&
+      (github.event_name == 'workflow_dispatch' || github.event.label.name == 'ai-review')
+    # caprica (Linux ARM64, NVIDIA A100 80 GB; runs as the thanos user) is the only runner with
+    # this label. It also takes other self-hosted Linux jobs, hence the wait for the GPU below.
+    runs-on: [jitllm-pr-review]
+    timeout-minutes: 60
+    env:
+      MAVEN_ARGS: ''
+
+    steps:
+      - name: Identify the pull request
+        id: pr
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NUMBER: ${{ github.event.pull_request.number || github.event.inputs.pr_number }}
+        run: |
+          set -euo pipefail
+          if ! [[ "$NUMBER" =~ ^[0-9]+$ ]]; then echo "::error::bad PR number '$NUMBER'"; exit 1; fi
+          echo "number=$NUMBER" >> "$GITHUB_OUTPUT"
+          echo "head_sha=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$NUMBER" --jq .head.sha)" >> "$GITHUB_OUTPUT"
+
+      # main, never the pull request: see SECURITY above.
+      - name: Checkout scripts (main)
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          clean: false
+          persist-credentials: false
+
+      - name: Set up Java
+        uses: ./.github/actions/setup-java
+        with:
+          java_version: ${{ env.JAVA_VERSION_25 }}
+
+      - name: Build the reviewer on the Ollama provider
+        run: |
+          set -euo pipefail
+          DIR="$RUNNER_TEMP/quarkus-langchain4j"
+          rm -rf "$DIR"
+          git clone --depth 1 --branch "$REVIEWER_REF" "$REVIEWER_REPO" "$DIR"
+          cd "$DIR/$REVIEWER_SAMPLE"
+          # The sample is configured for JitLLM; its README swaps in Ollama with one dependency and
+          # one block of properties. Do that here. Configuration only: the sample's code is used
+          # as released.
+          python3 - pom.xml src/main/resources/application.properties "$REVIEW_MODEL" "http://$OLLAMA_HOST" <<'EOF'
+          import sys
+          pom_path, props_path, model, base_url = sys.argv[1:5]
+          pom = open(pom_path).read()
+          for suffix in ("</artifactId>", "-deployment</artifactId>"):
+              old = "<artifactId>quarkus-langchain4j-jitllm" + suffix
+              assert pom.count(old) == 1, "the sample's pom has no single " + old
+              pom = pom.replace(old, "<artifactId>quarkus-langchain4j-ollama" + suffix)
+          open(pom_path, "w").write(pom)
+          props = [l for l in open(props_path).read().splitlines()
+                   if "quarkus.langchain4j.jitllm." not in l
+                   and "io.quarkiverse.langchain4j.jitllm." not in l]
+          props += [
+              "",
+              "# --- Model provider: Ollama (set by pr-code-review.yml) ---",
+              "quarkus.langchain4j.ollama.base-url=" + base_url,
+              "quarkus.langchain4j.ollama.chat-model.model-id=" + model,
+              "quarkus.langchain4j.ollama.chat-model.temperature=0.2",
+              "quarkus.langchain4j.ollama.chat-model.top-p=0.95",
+              "quarkus.langchain4j.ollama.chat-model.model-options.think=true",
+              "quarkus.langchain4j.ollama.chat-model.model-options.return-thinking=true",
+              "quarkus.langchain4j.ollama.chat-model.model-options.num-ctx=65536",
+              "quarkus.langchain4j.ollama.timeout=45m",
+          ]
+          open(props_path, "w").write("\n".join(props) + "\n")
+          EOF
+          # The runner has no Maven of its own: use jitllm's wrapper (from main), which reads its
+          # settings from its own directory, so it builds the sample from here.
+          "$GITHUB_WORKSPACE/mvnw" -B -q package -DskipTests
+          compgen -G "target/quarkus-app/lib/main/io.quarkiverse.langchain4j.quarkus-langchain4j-ollama-*.jar" > /dev/null \
+            || { echo "::error::the reviewer was not built on the Ollama provider"; ls target/quarkus-app/lib/main; exit 1; }
+          echo "REVIEWER_JAR=$PWD/target/quarkus-app/quarkus-run.jar" >> "$GITHUB_ENV"
+
+      - name: Wait for the GPU
+        run: |
+          # caprica's other jobs (and manual benchmarks) share the GPU. Loading the model next to
+          # one could push part of it off the GPU or fail, so wait up to 10 minutes for it to be
+          # free.
+          for _ in $(seq 1 60); do
+            USED=$(nvidia-smi --query-gpu=memory.used,memory.total --format=csv,noheader,nounits \
+              | awk -F', ' 'NR==1 { printf "%d", 100 * $1 / $2 }')
+            [ "$USED" -lt 10 ] && exit 0
+            echo "GPU memory ${USED}% in use; waiting"; sleep 10
+          done
+          echo "::error::the GPU stayed busy"; exit 1
+
+      - name: Start Ollama and pull the model
+        run: |
+          set -euo pipefail
+          command -v ollama > /dev/null || { echo "::error::ollama is not installed on this runner"; exit 1; }
+          mkdir -p "$OLLAMA_MODELS"
+          # The context is the prompt, the reasoning and the review together. 32k ran out on this
+          # repository's pull requests (runs 49266394223 and 49269478250: a 20k-token diff, then
+          # 12k tokens of reasoning, and no review), so give it 64k. It is set on the server: with
+          # a streaming AI service the Ollama provider does not pass num-ctx through (see the
+          # sample's README), so the property alone has no effect.
+          OLLAMA_CONTEXT_LENGTH=65536 nohup ollama serve > "$RUNNER_TEMP/ollama.log" 2>&1 &
+          echo $! > "$RUNNER_TEMP/ollama.pid"
+          for _ in $(seq 1 30); do ollama -v > /dev/null 2>&1 && break; sleep 1; done
+          ollama -v > /dev/null 2>&1 || { echo "::error::Ollama did not start"; cat "$RUNNER_TEMP/ollama.log"; exit 1; }
+          echo "OLLAMA_VERSION=$(ollama -v | awk '{print $NF}')" >> "$GITHUB_ENV"
+          # Pulled once into the runner's store, then reused
+          ollama show "$REVIEW_MODEL" > /dev/null 2>&1 || ollama pull "$REVIEW_MODEL"
+
+      - name: Review
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          java -jar "$REVIEWER_JAR" \
+            "${{ github.server_url }}/${{ github.repository }}/pull/${{ steps.pr.outputs.number }}" \
+            2>&1 | tee "$RUNNER_TEMP/review.log"
+
+      - name: Post the review on the pull request
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          python3 scripts/post_pr_review.py \
+            --log "$RUNNER_TEMP/review.log" \
+            --repo "${{ github.repository }}" \
+            --pr "${{ steps.pr.outputs.number }}" \
+            --sha "${{ steps.pr.outputs.head_sha }}" \
+            --footer "Reviewed ${{ steps.pr.outputs.head_sha }} with $REVIEW_MODEL on Ollama $OLLAMA_VERSION ([run](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}))."
+
+      # So that adding the label again asks for a new review
+      - name: Remove the ai-review label
+        if: always() && github.event_name != 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X DELETE "repos/$GITHUB_REPOSITORY/issues/${{ steps.pr.outputs.number }}/labels/ai-review" > /dev/null || true
+
+      # Leave nothing on the runner but the model store: stop the job's Ollama server, and
+      # remove the logs and the reviewer's checkout and build.
+      - name: Clean up
+        if: always()
+        run: |
+          [ -f "$RUNNER_TEMP/ollama.pid" ] && kill "$(cat "$RUNNER_TEMP/ollama.pid")" 2> /dev/null || true
+          rm -rf "$RUNNER_TEMP/review.log" "$RUNNER_TEMP/ollama.log" "$RUNNER_TEMP/ollama.pid" \
+            "$RUNNER_TEMP/quarkus-langchain4j"
