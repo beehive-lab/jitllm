@@ -8,6 +8,12 @@ Releases up to and including 1.0.0 of 2026-07-28 are GPULlama3.java releases (ar
 `llama-tornado` and `llamaTornado` launchers are now `jitllm` and `jitllm4j`, and `-Dllama.*`
 properties are now `-Djitllm.*`.
 
+## [Unreleased]
+
+### Other Changes
+
+- [refactor][server] Split OpenAIServer into request parsers and endpoint handlers
+
 ## [3.1.1] - 2026-12-10
 
 ### Other Changes
