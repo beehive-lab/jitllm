@@ -10,6 +10,15 @@ properties are now `-Djitllm.*`.
 
 ## [Unreleased]
 
+### Engine
+
+- Lazy KV block allocation and recompute preemption in `LLMEngine`'s scheduler, after vLLM v1:
+  leases grow as sequences do, and a pool that runs dry preempts the latest-admitted request,
+  which re-feeds its prompt and generated tokens on readmission. Greedy output is unchanged
+  and no token is emitted twice. Counted in the new `REQUESTS_PREEMPTED` metric. The earlier
+  whole-budget reservation stays available as `KvAllocation.WHOLE_BUDGET`.
+### Other Changes
+
 ### Other Changes
 
 - [feat][bench] `jitllm bench serve`: an OpenAI-API load generator after `vllm bench serve` (random, fixed and ShareGPT prompts, `--shared-prefix-len`, Poisson `--request-rate`, `--max-concurrency`), reporting throughput, TTFT/TPOT/ITL/E2EL mean, median and percentiles, goodput under `--goodput` SLOs, `/metrics` deltas when the server has them, and JSON with `--save-result`
