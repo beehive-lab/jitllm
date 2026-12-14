@@ -17,6 +17,7 @@
  */
 package org.beehive.jitllm.api;
 
+import java.util.function.Function;
 import org.beehive.jitllm.auxiliary.metrics.RunMetricsSink;
 import org.beehive.jitllm.backend.tornado.TornadoVMMasterPlan;
 import org.beehive.jitllm.inference.state.State;
@@ -45,13 +46,18 @@ final class LegacySessionRuntime implements SessionRuntime {
 
     private TornadoVMMasterPlan plan;
 
+    /** Device memory running out while the plan is built, as the public exception. */
+    private final Function<Throwable, InsufficientDeviceMemoryException> outOfDeviceMemory;
+
     LegacySessionRuntime(
             Model model,
             KvLease lease,
             org.beehive.jitllm.runtime.policy.ExecutionPolicy executionPolicy,
-            org.beehive.jitllm.runtime.policy.StorageOptions storageOptions) {
+            org.beehive.jitllm.runtime.policy.StorageOptions storageOptions,
+            Function<Throwable, InsufficientDeviceMemoryException> outOfDeviceMemory) {
         this.model = model;
         this.lease = lease;
+        this.outOfDeviceMemory = outOfDeviceMemory;
         // The model's storage options shape what this state allocates. They are the model's, not
         // the session's: a value that types or sizes an array cannot differ per session on a
         // shared pool.
@@ -100,7 +106,7 @@ final class LegacySessionRuntime implements SessionRuntime {
             } catch (RuntimeException | OutOfMemoryError failure) {
                 if (org.beehive.jitllm.backend.tornado.DeviceMemoryExhaustedException
                         .isDeviceExhaustion(failure)) {
-                    throw InsufficientDeviceMemoryException.buildingSession(failure);
+                    throw outOfDeviceMemory.apply(failure);
                 }
                 throw failure;
             }
