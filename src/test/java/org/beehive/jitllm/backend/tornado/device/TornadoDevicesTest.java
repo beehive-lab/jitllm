@@ -100,6 +100,39 @@ public class TornadoDevicesTest {
         assertEquals(-1, TornadoDevices.appleSiliconGeneration(null));
     }
 
+    /** The AMD gfx major is read from the HIP device's description, or is unknown. */
+    @Test
+    public void theHipArchitectureComesFromTheDeviceDescription() {
+        assertEquals(
+                12, TornadoDevices.hipArchitectureMajor("id=0x1\nDevice version   : HIP 12.0\nx"));
+        assertEquals(9, TornadoDevices.hipArchitectureMajor("Device version : HIP 9.4"));
+        assertEquals(-1, TornadoDevices.hipArchitectureMajor("Device version : CUDA 12.0"));
+        assertEquals(-1, TornadoDevices.hipArchitectureMajor(""));
+        assertEquals(-1, TornadoDevices.hipArchitectureMajor(null));
+    }
+
+    /**
+     * RDNA4 gets every kernel family the parity gates pass with on the R9700; other AMD GPUs get
+     * none by default, so they run the scalar kernels.
+     */
+    @Test
+    public void onlyRdna4GetsTheHipDefaultGrants() {
+        var rdna4 = TornadoDevices.hipDefaultCapabilities(12);
+        assertTrue(rdna4.contains(DeviceCapability.TENSOR_CORE_MMA));
+        assertTrue(rdna4.contains(DeviceCapability.PACKED_INTEGER_DOT));
+        assertTrue(rdna4.contains(DeviceCapability.WARP_SHUFFLE));
+        assertTrue(rdna4.contains(DeviceCapability.SUBGROUP_SHUFFLE_32));
+        assertTrue(rdna4.contains(DeviceCapability.PACKED_HALF2_MATH));
+        assertTrue(rdna4.contains(DeviceCapability.SINGLE_PASS_RMS));
+        assertTrue(rdna4.contains(DeviceCapability.SHUFFLE_REDUCED_FP16_GEMV));
+        assertFalse(
+                "the int8 tensor-core family is not verified on AMD",
+                rdna4.contains(DeviceCapability.INT8_TENSOR_CORE_MMA));
+        assertTrue("RDNA3", TornadoDevices.hipDefaultCapabilities(11).isEmpty());
+        assertTrue("CDNA3", TornadoDevices.hipDefaultCapabilities(9).isEmpty());
+        assertTrue("unknown", TornadoDevices.hipDefaultCapabilities(-1).isEmpty());
+    }
+
     /**
      * Each kernel family is granted by what the device executes, not by the backend's name: the
      * tensor-core families (FP16 and int8) need compute capability 8.0, the packed-integer path

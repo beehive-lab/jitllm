@@ -200,6 +200,38 @@ public record Glm5NextConfiguration(
         return 0f;
     }
 
+    /**
+     * One: the batched prefill graph binds every weight and the decode layers take them from it by
+     * name ({@code Glm5NextBatchPrefillLayers}), so the plan holds them once. Measured on an A100,
+     * a four-layer GLM-5.3 Q8_0 batched prefill peaks at 10,639 MiB of device memory against 9,697
+     * MiB single-token, where counting the weights twice predicted 17.86 GiB.
+     */
+    @Override
+    public int weightBindingFamilies(int layerGraphFamilies) {
+        return 1;
+    }
+
+    /**
+     * The FP16 copies of {@code attn_k_b} and {@code attn_v_b} that the tensor-core sparse
+     * attention decodes once per sparse layer when the batched prefill graph is built, and keeps
+     * for the session; zero without tensor-core attention.
+     */
+    @Override
+    public long additionalBatchWorkspaceBytes(int batchSize) {
+        if (batchSize <= 0 || !tensorCoreAttention()) {
+            return 0L;
+        }
+        long perLayer =
+                (long) numberOfHeads * kvLoraRank * (keyHeadDim + valueHeadDim) * Short.BYTES;
+        long layers = 0;
+        for (int l = 0; l < numberOfLayers; l++) {
+            if (!isKda(l)) {
+                layers++;
+            }
+        }
+        return layers * perLayer;
+    }
+
     @Override
     public long recurrentStateBytes() {
         long perLayer =
