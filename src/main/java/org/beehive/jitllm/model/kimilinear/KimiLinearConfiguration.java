@@ -162,6 +162,18 @@ public record KimiLinearConfiguration(
         return 0f;
     }
 
+    /**
+     * One: the batched prefill graph binds the weights and the decode layers take them from it by
+     * name ({@code KimiLinearBatchPrefillLayers}), so the plan holds them once. Measured on an
+     * A100, Kimi-Linear-48B-A3B Q8_0 batched prefill peaks at 51,075 MiB of device memory, where
+     * counting the weights twice predicted 96.75 GiB and made the default fall back to single-token
+     * prefill (pp512 173 tok/s instead of 3,288).
+     */
+    @Override
+    public int weightBindingFamilies(int layerGraphFamilies) {
+        return 1;
+    }
+
     @Override
     public long recurrentStateBytes() {
         long perLayer =
