@@ -175,7 +175,10 @@ public final class TornadoDevices {
      *       rather than by accident. The OpenCL backend is a separate matter: it compiles {@code
      *       KernelContext.simdShuffleDown} and computes the wrong answer, so it must never have
      *       this capability regardless of speed.
-     *   <li><b>tensor-core MMA</b> — CUDA only; TornadoVM lowers the MMA intrinsics nowhere else.
+     *   <li><b>tensor-core MMA</b> — CUDA from compute capability 8.0, and AMD RDNA4 (below).
+     *   <li><b>AMD (HIP)</b> — by architecture: on RDNA4 (gfx12) the seven families of {@link
+     *       #hipDefaultCapabilities}, which pass the CPU-parity gates on the Radeon AI PRO R9700;
+     *       on other AMD GPUs none. {@code -Djitllm.hip.capabilities} replaces the set.
      *   <li><b>packed integer dot</b> — CUDA, where the {@code dp4a} path was measured <i>and</i>
      *       where the warp shuffle the packed kernels reduce with is correct. The instruction is
      *       lowered on the other backends as well and its Java body is correct everywhere, so that
@@ -230,15 +233,20 @@ public final class TornadoDevices {
         }
         if (type.name().equals("HIP")) {
             // AMD GPUs through TornadoVM's HIP backend. The KernelContext MMA API lowers to MFMA
-            // (CDNA) and WMMA (RDNA3/4), and shuffles keep a 32-lane warp on 64-lane wavefronts,
-            // but no grant here has passed the CPU-parity gates on AMD hardware yet, so none is
-            // given by default: the scalar kernels are correct everywhere. Each one is granted
-            // explicitly, by its name, as it is validated:
-            //   -Djitllm.hip.capabilities=tensor-core-mma,packed-integer-dot,...
-            String granted = System.getProperty("jitllm.hip.capabilities", "");
-            for (String c : granted.split(",")) {
-                if (!c.isBlank()) {
-                    capabilities.add(DeviceCapability.of(c.trim()));
+            // (CDNA) and WMMA (RDNA3/4), and shuffles keep a 32-lane warp on 64-lane wavefronts.
+            // The grants are per architecture, given where the CPU-parity gates pass on the
+            // hardware: RDNA4 (gfx12, Radeon AI PRO R9700). Elsewhere none is given by default and
+            // the scalar kernels run, which are correct everywhere.
+            // -Djitllm.hip.capabilities=a,b,... replaces the default set; an empty value grants
+            // none.
+            String granted = System.getProperty(HIP_CAPABILITIES_PROPERTY);
+            if (granted == null) {
+                capabilities.addAll(hipDefaultCapabilities(hipArchitectureMajor(deviceInfo)));
+            } else {
+                for (String c : granted.split(",")) {
+                    if (!c.isBlank()) {
+                        capabilities.add(DeviceCapability.of(c.trim()));
+                    }
                 }
             }
         }
@@ -257,6 +265,70 @@ public final class TornadoDevices {
             capabilities.add(DeviceCapability.PACKED_HALF2_MATH);
         }
         return DeviceCapabilities.of(capabilities);
+    }
+
+    /** Replaces the HIP backend's default capability grants: a comma-separated list. */
+    public static final String HIP_CAPABILITIES_PROPERTY = "jitllm.hip.capabilities";
+
+    /** The gfx major of RDNA4 (gfx1200, gfx1201), where the HIP defaults were verified. */
+    static final int HIP_RDNA4 = 12;
+
+    /**
+     * What an AMD GPU of gfx major {@code major} is granted by default: on RDNA4, every kernel
+     * family the CPU-parity gates pass with on the Radeon AI PRO R9700; elsewhere nothing.
+     */
+    static Set<DeviceCapability> hipDefaultCapabilities(int major) {
+        if (major != HIP_RDNA4) {
+            return Set.of();
+        }
+        return Set.of(
+                DeviceCapability.TENSOR_CORE_MMA,
+                DeviceCapability.PACKED_INTEGER_DOT,
+                DeviceCapability.WARP_SHUFFLE,
+                DeviceCapability.SUBGROUP_SHUFFLE_32,
+                DeviceCapability.PACKED_HALF2_MATH,
+                DeviceCapability.SINGLE_PASS_RMS,
+                DeviceCapability.SHUFFLE_REDUCED_FP16_GEMV);
+    }
+
+    /**
+     * Whether the target device is an AMD GPU on which the HIP defaults apply: RDNA4. The FP16
+     * key/value cache and graph replay default on there, as the capabilities do.
+     */
+    public static boolean targetHipDefaultsApply() {
+        return HipArchitecture.MAJOR == HIP_RDNA4;
+    }
+
+    private static final class HipArchitecture {
+        private static final int MAJOR = read();
+
+        private static int read() {
+            try {
+                var backend = TornadoRuntimeProvider.getTornadoRuntime().getBackend(0);
+                if (!backend.getBackendType().name().equals("HIP")) {
+                    return -1;
+                }
+                return hipArchitectureMajor(
+                        backend.getDefaultDevice().getPhysicalDevice().getDeviceInfo());
+            } catch (RuntimeException | LinkageError e) {
+                return -1;
+            }
+        }
+    }
+
+    /**
+     * The gfx major of an AMD GPU (12 for gfx1201), read from the device's own description —
+     * TornadoVM's HIP device reports it as "Device version : HIP X.Y" — or -1 when it cannot be
+     * read. Package-private for the unit test.
+     */
+    static int hipArchitectureMajor(String deviceInfo) {
+        if (deviceInfo == null) {
+            return -1;
+        }
+        java.util.regex.Matcher m =
+                java.util.regex.Pattern.compile("Device version\\s*:\\s*HIP\\s+(\\d+)\\.(\\d+)")
+                        .matcher(deviceInfo);
+        return m.find() ? Integer.parseInt(m.group(1)) : -1;
     }
 
     /**

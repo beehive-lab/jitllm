@@ -97,8 +97,16 @@ public final class Fp16KeyValueSupport {
 
     private static final BackendId HIP = BackendId.of("hip");
 
-    /** Opts TornadoVM's HIP backend into the FP16 key/value cache. */
+    /** Turns the FP16 key/value cache on or off on TornadoVM's HIP backend. */
     static final String HIP_PROPERTY = "jitllm.hip.fp16KeyValue";
+
+    /**
+     * Whether the FP16 cache runs on HIP: the property when it is set, otherwise the device's
+     * default. Package-private for the unit test.
+     */
+    static boolean enabledOnHip(String property, boolean deviceDefault) {
+        return property == null ? deviceDefault : Boolean.parseBoolean(property.trim());
+    }
 
     /** Why FP16 cannot be used here, or empty when it can. */
     public static Optional<String> unsupported(Combination c) {
@@ -111,12 +119,16 @@ public final class Fp16KeyValueSupport {
         }
         // CUDA, and OpenCL on an NVIDIA-class device, where the FP16 kernels were measured; Metal
         // above.
-        // TornadoVM's HIP backend runs the same FP16 kernels; on AMD they are opt-in
-        // (-Djitllm.hip.fp16KeyValue=true) until the parity gates cover them.
+        // TornadoVM's HIP backend runs the same FP16 kernels: on by default on RDNA4, where the
+        // parity gates pass, and elsewhere opt-in (-Djitllm.hip.fp16KeyValue=true); false turns
+        // them off on RDNA4.
         boolean verifiedBackend =
                 BackendId.CUDA.equals(c.backend())
                         || (BackendId.OPENCL.equals(c.backend()) && c.nvidiaDevice())
-                        || (HIP.equals(c.backend()) && Boolean.getBoolean(HIP_PROPERTY));
+                        || (HIP.equals(c.backend())
+                                && enabledOnHip(
+                                        System.getProperty(HIP_PROPERTY),
+                                        TornadoDevices.targetHipDefaultsApply()));
         if (!verifiedBackend) {
             return Optional.of(
                     "the "
