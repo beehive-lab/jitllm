@@ -199,7 +199,8 @@ TornadoVM SDK built with it (`--hip --tornadovm-sdk`, see [Building from source]
 TornadoVM compiles its kernels with hipRTC, so `ROCM_PATH` must name a ROCm 7 install. On RDNA4 GPUs
 (gfx12, such as the Radeon AI PRO R9700) the tensor-core, packed-integer and shuffle kernels, the FP16 KV
 cache and HIP graph replay are on by default; `-Djitllm.hip.capabilities=a,b,...` replaces the kernel set
-(empty for none), `--fp32-kv-cache` keeps an FP32 cache and `--no-cuda-graphs` turns graph replay off. On
+(empty for none), `--fp32-kv-cache` keeps an FP32 cache and `--no-cuda-graphs` turns graph replay off.
+On
 other AMD GPUs the scalar kernels run and the KV cache is FP32 (`--fp32-kv-cache`), as on OpenCL on a
 non-NVIDIA GPU. `-v` prints the run configuration, memory plan and startup timings. `./jitllm COMMAND --help` lists every option.
 
@@ -217,7 +218,7 @@ The HIP options, set as JVM properties (for example `JAVA_TOOL_OPTIONS="-Djitllm
 | &nbsp;&nbsp;`shuffle-reduced-fp16-gemv` | on | off | FP16 GEMV reduced with warp shuffles. |
 | `-Djitllm.hip.fp16KeyValue=true\|false` | `true` | `false` | FP16 KV cache; `--fp32-kv-cache` also keeps it FP32. |
 | `-Djitllm.cudaGraphs=true\|false` | `true` | `false` | Capture and replay plans as HIP graphs; `--no-cuda-graphs` turns it off. |
-| `-Dtornado.hip.graph.asyncLaunch=true` | off | off | Launch graphs without waiting for them. Needs a TornadoVM with [beehive-lab/TornadoVM#1433](https://github.com/beehive-lab/TornadoVM/pull/1433); TornadoVM 8.3.0 can replay a graph before its input is written. |
+| `-Dtornado.hip.graph.asyncLaunch=true\|false` | `true` from TornadoVM 8.3.1 | no effect without graphs | Launch graphs without waiting for them; the launcher sets it from TornadoVM 8.3.1. TornadoVM 8.3.0 can replay a graph before its input is written, so leave it off there. |
 | `-Djitllm.attention.laneWarps=N` | 16 | 16 | Warps per head and split in the 128-wide decode attention kernels (1 to 16). |
 | `-Djitllm.attention.splitKv.count=N` | 8 | 8 | Splits per head in the 256-wide decode attention kernels. |
 | `-Dtornado.hip.payloadAlignment=N` | 256 | 256 | TornadoVM's device-buffer payload alignment in bytes. |
