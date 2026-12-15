@@ -22,6 +22,7 @@ import static org.junit.Assert.assertTrue;
 import static org.junit.Assume.assumeTrue;
 
 import java.nio.file.Path;
+import org.beehive.jitllm.backend.tornado.layers.PackedActivationTasks;
 import org.beehive.jitllm.backend.tornado.lowering.LoweredPlanSelection;
 import org.beehive.jitllm.golden.GoldenFixture.Fixture;
 import org.junit.Test;
@@ -35,6 +36,15 @@ import org.junit.Test;
  * run where the lowering did not execute fails.
  */
 public class LoweredGoldenParityAccelTest {
+
+    /**
+     * The packed-integer path off, as in {@link Qwen3CpuGpuParityAccelTest}: it quantizes each
+     * activation to Q8 blocks, which the Q8_0 bounds below, written for FP32 activations, do not
+     * describe.
+     */
+    static {
+        System.setProperty(PackedActivationTasks.DISABLE_PROPERTY, "false");
+    }
 
     /** Compared against references captured with an FP32 key/value cache. */
     @org.junit.ClassRule

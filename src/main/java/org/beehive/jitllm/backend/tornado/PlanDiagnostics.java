@@ -52,7 +52,8 @@ final class PlanDiagnostics {
                 state.usesFp16KeyValueCache() ? "FP16" : "FP32",
                 kernels,
                 attention,
-                cuda && TornadoVMMasterPlan.CUDA_GRAPHS,
+                // CUDA_GRAPHS is only ever on where plans replay as graphs: CUDA, and HIP.
+                TornadoVMMasterPlan.CUDA_GRAPHS,
                 cuda,
                 nativeLibraries);
     }
