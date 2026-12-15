@@ -203,6 +203,25 @@ cache and HIP graph replay are on by default; `-Djitllm.hip.capabilities=a,b,...
 other AMD GPUs the scalar kernels run and the KV cache is FP32 (`--fp32-kv-cache`), as on OpenCL on a
 non-NVIDIA GPU. `-v` prints the run configuration, memory plan and startup timings. `./jitllm COMMAND --help` lists every option.
 
+The HIP options, set as JVM properties (for example `JAVA_TOOL_OPTIONS="-Djitllm.hip.fp16KeyValue=false"`):
+
+| Option | On RDNA4 | Elsewhere | What it does |
+|---|---|---|---|
+| `-Djitllm.hip.capabilities=a,b,...` | all seven below | none | The kernel families the GPU runs; replaces the default set, empty for none. |
+| &nbsp;&nbsp;`tensor-core-mma` | on | off | FP16 matrix-core (WMMA) kernels for batched prefill. |
+| &nbsp;&nbsp;`packed-integer-dot` | on | off | Q8 activations with packed 4×int8 dot products for quantized weights. |
+| &nbsp;&nbsp;`warp-shuffle` | on | off | Warp-shuffle reductions in GEMV, attention and the Qwen3.5 delta-rule scan. |
+| &nbsp;&nbsp;`subgroup-shuffle-32` | on | off | The fused Q/K/V projection reduced with a 32-lane butterfly. |
+| &nbsp;&nbsp;`packed-half2-math` | on | on | Paired FP16 multiplies in the FP16 kernels. |
+| &nbsp;&nbsp;`single-pass-rms` | on | off | RMS norm in one task instead of two. |
+| &nbsp;&nbsp;`shuffle-reduced-fp16-gemv` | on | off | FP16 GEMV reduced with warp shuffles. |
+| `-Djitllm.hip.fp16KeyValue=true\|false` | `true` | `false` | FP16 KV cache; `--fp32-kv-cache` also keeps it FP32. |
+| `-Djitllm.cudaGraphs=true\|false` | `true` | `false` | Capture and replay plans as HIP graphs; `--no-cuda-graphs` turns it off. |
+| `-Dtornado.hip.graph.asyncLaunch=true` | off | off | Launch graphs without waiting for them. Needs a TornadoVM with [beehive-lab/TornadoVM#1433](https://github.com/beehive-lab/TornadoVM/pull/1433); TornadoVM 8.3.0 can replay a graph before its input is written. |
+| `-Djitllm.attention.laneWarps=N` | 16 | 16 | Warps per head and split in the 128-wide decode attention kernels (1 to 16). |
+| `-Djitllm.attention.splitKv.count=N` | 8 | 8 | Splits per head in the 256-wide decode attention kernels. |
+| `-Dtornado.hip.payloadAlignment=N` | 256 | 256 | TornadoVM's device-buffer payload alignment in bytes. |
+
 `jitllm bench serve` is a load generator for a running OpenAI-compatible server (`jitllm serve`, vLLM,
 llama.cpp), modelled on `vllm bench serve`: random, fixed or ShareGPT prompts (`--dataset-path`), a
 shared system prompt (`--shared-prefix-len`), Poisson arrivals (`--request-rate`, `--seed`) under
