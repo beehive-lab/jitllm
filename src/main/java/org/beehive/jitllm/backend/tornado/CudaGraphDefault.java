@@ -22,9 +22,9 @@ import org.beehive.jitllm.runtime.backend.BackendId;
 
 /**
  * Whether plans are captured and replayed as CUDA graphs: on by default on the CUDA backend, off
- * with {@code -Djitllm.cudaGraphs=false} ({@code --no-cuda-graphs}); on TornadoVM's HIP backend, which
- * replays the same plans as HIP graphs, only with {@code -Djitllm.cudaGraphs=true}; never on for
- * OpenCL, Metal or a host-only run.
+ * with {@code -Djitllm.cudaGraphs=false} ({@code --no-cuda-graphs}); on TornadoVM's HIP backend,
+ * which replays the same plans as HIP graphs, on by default on RDNA4 and elsewhere only with {@code
+ * -Djitllm.cudaGraphs=true}; never on for OpenCL, Metal or a host-only run.
  */
 final class CudaGraphDefault {
 
@@ -43,7 +43,7 @@ final class CudaGraphDefault {
         }
         String property = System.getProperty(PROPERTY);
         if (HIP.equals(backend)) {
-            return enabledOnHip(property);
+            return enabledOnHip(property, TornadoDevices.targetHipDefaultsApply());
         }
         return enabled(property, BackendId.CUDA.equals(backend));
     }
@@ -51,11 +51,11 @@ final class CudaGraphDefault {
     private static final BackendId HIP = BackendId.of("hip");
 
     /**
-     * On TornadoVM's HIP backend graph capture is opt-in: replay is used only when the property is
-     * set to {@code true}. Package-private for the unit test.
+     * On TornadoVM's HIP backend the property decides when it is set; unset, replay is on where the
+     * device's defaults say so (RDNA4) and off elsewhere. Package-private for the unit test.
      */
-    static boolean enabledOnHip(String property) {
-        return property != null && Boolean.parseBoolean(property.trim());
+    static boolean enabledOnHip(String property, boolean deviceDefault) {
+        return property == null ? deviceDefault : Boolean.parseBoolean(property.trim());
     }
 
     /**

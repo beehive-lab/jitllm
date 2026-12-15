@@ -18,6 +18,7 @@
 package org.beehive.jitllm.backend.tornado;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
 import java.util.Optional;
@@ -406,5 +407,14 @@ public class Fp16KeyValueSupportTest {
                                             false))
                             .isPresent());
         }
+    }
+
+    /** On HIP the property decides when set; unset, the FP16 cache is on only on RDNA4. */
+    @Test
+    public void hipTakesTheFp16CacheByDefaultOnRdna4Only() {
+        assertTrue(Fp16KeyValueSupport.enabledOnHip(null, true));
+        assertFalse(Fp16KeyValueSupport.enabledOnHip(null, false));
+        assertFalse(Fp16KeyValueSupport.enabledOnHip("false", true));
+        assertTrue(Fp16KeyValueSupport.enabledOnHip("true", false));
     }
 }

@@ -196,9 +196,12 @@ The backend is picked for the machine: Metal on macOS, CUDA where NVIDIA's drive
 the CUDA toolkit's NVRTC (which compiles TornadoVM's CUDA kernels) are installed, otherwise OpenCL; `-v`
 says which and why. `--cuda`, `--opencl` or `--metal` picks one explicitly. HIP (AMD GPUs) needs a
 TornadoVM SDK built with it (`--hip --tornadovm-sdk`, see [Building from source](#building-from-source)):
-TornadoVM compiles its kernels with hipRTC, so `ROCM_PATH` must name a ROCm 7 install, and the KV cache
-is FP32 (`--fp32-kv-cache`), as on OpenCL on a non-NVIDIA GPU. `-v` prints the run configuration, memory plan and
-startup timings. `./jitllm COMMAND --help` lists every option.
+TornadoVM compiles its kernels with hipRTC, so `ROCM_PATH` must name a ROCm 7 install. On RDNA4 GPUs
+(gfx12, such as the Radeon AI PRO R9700) the tensor-core, packed-integer and shuffle kernels, the FP16 KV
+cache and HIP graph replay are on by default; `-Djitllm.hip.capabilities=a,b,...` replaces the kernel set
+(empty for none), `--fp32-kv-cache` keeps an FP32 cache and `--no-cuda-graphs` turns graph replay off. On
+other AMD GPUs the scalar kernels run and the KV cache is FP32 (`--fp32-kv-cache`), as on OpenCL on a
+non-NVIDIA GPU. `-v` prints the run configuration, memory plan and startup timings. `./jitllm COMMAND --help` lists every option.
 
 `jitllm bench serve` is a load generator for a running OpenAI-compatible server (`jitllm serve`, vLLM,
 llama.cpp), modelled on `vllm bench serve`: random, fixed or ShareGPT prompts (`--dataset-path`), a
