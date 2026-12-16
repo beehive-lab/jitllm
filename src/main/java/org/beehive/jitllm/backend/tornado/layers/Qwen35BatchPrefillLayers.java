@@ -3587,11 +3587,17 @@ public class Qwen35BatchPrefillLayers
      * {@code simd_shuffle}.
      */
     /**
-     * Whether the warp scan runs eight lanes a column instead of a warp a column: on HIP, where it
-     * is measured faster ({@code -Djitllm.qwen35.segmentedScan=false} keeps the warp a column).
+     * Whether the warp scan is {@code deltaRuleScanSegmented}, which keeps its operands in
+     * registers: on HIP, where it is measured faster ({@code -Djitllm.qwen35.segmentedScan=false}
+     * keeps {@code deltaRuleScanWarp}), and on Metal, whose 32 KB of threadgroup memory cannot hold
+     * the 35 KB {@code deltaRuleScanWarp} stages.
      */
     private static boolean segmentedScan() {
-        return BackendId.HIP.equals(TornadoDevices.current().backend())
+        BackendId backend = TornadoDevices.current().backend();
+        if (BackendId.METAL.equals(backend)) {
+            return true;
+        }
+        return BackendId.HIP.equals(backend)
                 && Boolean.parseBoolean(System.getProperty("jitllm.qwen35.segmentedScan", "true"));
     }
 

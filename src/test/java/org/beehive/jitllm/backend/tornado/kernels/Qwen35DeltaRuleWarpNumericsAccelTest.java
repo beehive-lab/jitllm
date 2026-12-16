@@ -23,6 +23,8 @@ import static org.junit.Assume.assumeTrue;
 import java.util.Arrays;
 import java.util.Locale;
 import java.util.Random;
+import org.beehive.jitllm.backend.tornado.device.TornadoDevices;
+import org.beehive.jitllm.runtime.backend.BackendId;
 import org.junit.Test;
 import uk.ac.manchester.tornado.api.GridScheduler;
 import uk.ac.manchester.tornado.api.KernelContext;
@@ -140,7 +142,20 @@ public class Qwen35DeltaRuleWarpNumericsAccelTest {
         return g;
     }
 
+    /** Whether the candidate is the segmented scan, which Metal and HIP run. */
+    private static boolean segmented() {
+        BackendId backend = TornadoDevices.current().backend();
+        return BackendId.METAL.equals(backend) || BackendId.HIP.equals(backend);
+    }
+
     private static WorkerGrid warpGrid() {
+        if (segmented()) {
+            WorkerGrid g =
+                    new WorkerGrid1D(
+                            VALUE_HEADS * STATE_DIM * Qwen35BatchKernels.DELTA_SEGMENT_LANES);
+            g.setLocalWork(128, 1, 1);
+            return g;
+        }
         WorkerGrid g =
                 new WorkerGrid1D(Qwen35BatchKernels.deltaWarpThreads(VALUE_HEADS, STATE_DIM));
         g.setLocalWork(Qwen35BatchKernels.DELTA_WARP_LOCAL, 1, 1);
@@ -287,7 +302,9 @@ public class Qwen35DeltaRuleWarpNumericsAccelTest {
                                     info)
                             .task(
                                     "warp",
-                                    Qwen35BatchKernels::deltaRuleScanWarp,
+                                    segmented()
+                                            ? Qwen35BatchKernels::deltaRuleScanSegmented
+                                            : Qwen35BatchKernels::deltaRuleScanWarp,
                                     new KernelContext(),
                                     q,
                                     k,
@@ -485,7 +502,9 @@ public class Qwen35DeltaRuleWarpNumericsAccelTest {
                                     stateB)
                             .task(
                                     "p",
-                                    Qwen35BatchKernels::deltaRuleScanWarp,
+                                    segmented()
+                                            ? Qwen35BatchKernels::deltaRuleScanSegmented
+                                            : Qwen35BatchKernels::deltaRuleScanWarp,
                                     new KernelContext(),
                                     q,
                                     k,
