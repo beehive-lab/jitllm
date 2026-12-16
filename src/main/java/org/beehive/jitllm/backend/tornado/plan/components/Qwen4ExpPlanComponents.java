@@ -99,7 +99,8 @@ public final class Qwen4ExpPlanComponents extends Qwen35MoePlanComponents {
 
     /**
      * What the plan keeps on the device besides weights and fixed workspace: the key/value cache,
-     * the attention index and, in a batched plan, the prefill copy of one staged layer's experts.
+     * the attention index and, in a batched plan, the prefill buffers, a staged layer's experts
+     * each.
      */
     private long reservedBytes() {
         TornadoWorkspace ws = state.workspace;
@@ -126,7 +127,7 @@ public final class Qwen4ExpPlanComponents extends Qwen35MoePlanComponents {
                                         + Qwen4ExpExpertStaging.bytes(experts.upExperts()[l])
                                         + Qwen4ExpExpertStaging.bytes(experts.downExperts()[l]));
             }
-            bytes += largest;
+            bytes += Qwen4ExpPrefillStaging.BUFFERS * largest;
         }
         return bytes;
     }
