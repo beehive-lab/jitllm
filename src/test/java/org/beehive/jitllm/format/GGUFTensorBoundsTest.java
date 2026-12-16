@@ -29,39 +29,13 @@ import java.lang.foreign.ValueLayout;
 import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Arrays;
 import java.util.Map;
 import org.beehive.jitllm.format.GGUF.GGUFTensorInfo;
-import org.beehive.jitllm.runtime.backend.BackendId;
-import org.beehive.jitllm.runtime.backend.Device;
-import org.beehive.jitllm.runtime.backend.DeviceCapabilities;
-import org.beehive.jitllm.runtime.backend.DeviceId;
 import org.junit.Test;
 
 /** Mapping a tensor for a device never writes the model file. */
 public class GGUFTensorBoundsTest {
-
-    private static final Device DEVICE =
-            new Device() {
-                @Override
-                public DeviceId id() {
-                    return DeviceId.of(BackendId.METAL, "0");
-                }
-
-                @Override
-                public DeviceCapabilities capabilities() {
-                    return DeviceCapabilities.of();
-                }
-
-                @Override
-                public String displayName() {
-                    return "test";
-                }
-
-                @Override
-                public long nativeArrayHeaderBytes() {
-                    return 16;
-                }
-            };
 
     @Test
     public void aTypeWithNoLayoutIsRefusedAndTheFileKeepsItsSize() throws IOException {
@@ -76,7 +50,35 @@ public class GGUFTensorBoundsTest {
     }
 
     @Test
-    public void aReadOnlyMappingSharesTheFileAndLeavesTheHeaderAlone() throws IOException {
+    public void aMappedTensorIsTheFilesBytesAndNothingElse() throws IOException {
+        Path file = Files.createTempFile("mapped", ".gguf");
+        try {
+            byte[] bytes = new byte[128];
+            for (int i = 0; i < bytes.length; i++) {
+                bytes[i] = (byte) (i + 1);
+            }
+            Files.write(file, bytes);
+            // One Q8_0 block of 34 bytes at the start of the tensor data.
+            GGUFTensorInfo info =
+                    new GGUFTensorInfo("blk.0.attn_q.weight", new int[] {32}, GGMLType.Q8_0, 0);
+            try (FileChannel channel = FileChannel.open(file, READ, WRITE)) {
+                var entry =
+                        GGUF.loadTensorsTornado(channel, 64, Map.of(info.name(), info), false)
+                                .get(info.name());
+                var segment = entry.memorySegment();
+                assertTrue(segment.isMapped());
+                assertArrayEquals(
+                        Arrays.copyOfRange(bytes, 64, 64 + 34),
+                        segment.toArray(ValueLayout.JAVA_BYTE));
+            }
+            assertArrayEquals(bytes, Files.readAllBytes(file));
+        } finally {
+            Files.delete(file);
+        }
+    }
+
+    @Test
+    public void aReadOnlyMappingHoldsTheSameBytes() throws IOException {
         Path file = Files.createTempFile("readonly", ".gguf");
         try {
             byte[] bytes = new byte[128];
@@ -84,22 +86,18 @@ public class GGUFTensorBoundsTest {
                 bytes[i] = (byte) (i + 1);
             }
             Files.write(file, bytes);
-            // One Q8_0 block of 34 bytes at the start of the tensor data, 16 header bytes before
-            // it.
             GGUFTensorInfo info =
                     new GGUFTensorInfo("blk.0.attn_q.weight", new int[] {32}, GGMLType.Q8_0, 0);
-            try (FileChannel channel = FileChannel.open(file, READ, WRITE)) {
-                var entry =
-                        GGUF.loadTensorsTornado(
-                                        channel, 64, Map.of(info.name(), info), DEVICE, true)
-                                .get(info.name());
-                var segment = entry.memorySegment();
+            try (FileChannel channel = FileChannel.open(file, READ)) {
+                var segment =
+                        GGUF.loadTensorsTornado(channel, 64, Map.of(info.name(), info), true)
+                                .get(info.name())
+                                .memorySegment();
                 assertTrue(segment.isReadOnly());
-                assertEquals(16 + 34, segment.byteSize());
-                // The header is the file's bytes 48..63, not zeros.
-                assertEquals((byte) 49, segment.get(ValueLayout.JAVA_BYTE, 0));
+                assertArrayEquals(
+                        Arrays.copyOfRange(bytes, 64, 64 + 34),
+                        segment.toArray(ValueLayout.JAVA_BYTE));
             }
-            assertArrayEquals(bytes, Files.readAllBytes(file));
         } finally {
             Files.delete(file);
         }
@@ -115,7 +113,7 @@ public class GGUFTensorBoundsTest {
                                 Exception.class,
                                 () ->
                                         GGUF.loadTensorsTornado(
-                                                channel, 64, Map.of(info.name(), info), DEVICE));
+                                                channel, 64, Map.of(info.name(), info), false));
                 assertTrue(e.getMessage(), e.getMessage().contains(info.name()));
             }
             assertEquals(128, Files.size(file));

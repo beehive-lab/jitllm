@@ -36,7 +36,6 @@ import org.beehive.jitllm.inference.weights.Qwen35ExpertWeights;
 import org.beehive.jitllm.runtime.memory.MappedWeightFiles;
 import uk.ac.manchester.tornado.api.types.arrays.ByteArray;
 import uk.ac.manchester.tornado.api.types.arrays.IntArray;
-import uk.ac.manchester.tornado.api.types.arrays.TornadoNativeArray;
 
 // @formatter:off
 /**
@@ -226,8 +225,7 @@ public final class Qwen4ExpPrefillStaging {
      */
     // @formatter:on
     private static ByteArray pool(long bytes) {
-        long total = TornadoNativeArray.ARRAY_HEADER + bytes;
-        long rounded = (total + PAGE - 1) / PAGE * PAGE;
+        long rounded = (bytes + PAGE - 1) / PAGE * PAGE;
         try {
             Path file = Files.createTempFile("jitllm-prefill-experts", ".bin");
             try (FileChannel channel =
@@ -238,7 +236,7 @@ public final class Qwen4ExpPrefillStaging {
                             StandardOpenOption.DELETE_ON_CLOSE)) {
                 channel.truncate(rounded);
                 channel.write(ByteBuffer.allocate(1), rounded - 1);
-                return ByteArray.fromSegmentShallow(
+                return ByteArray.wrap(
                         channel.map(FileChannel.MapMode.PRIVATE, 0, rounded, Arena.ofAuto()));
             }
         } catch (IOException e) {

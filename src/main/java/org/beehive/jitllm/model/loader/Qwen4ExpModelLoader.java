@@ -17,12 +17,9 @@
  */
 package org.beehive.jitllm.model.loader;
 
-import java.lang.foreign.Arena;
-import java.lang.foreign.MemorySegment;
 import java.nio.channels.FileChannel;
 import java.util.Map;
 import org.beehive.jitllm.auxiliary.Pair;
-import org.beehive.jitllm.backend.tornado.device.TornadoDevices;
 import org.beehive.jitllm.backend.tornado.tensor.TornadoTensor;
 import org.beehive.jitllm.backend.tornado.tensor.TornadoTensorLoader;
 import org.beehive.jitllm.format.DataTypeMapping;
@@ -271,7 +268,7 @@ public final class Qwen4ExpModelLoader extends Qwen35MoeModelLoader {
             Pair<float[], float[]> ropeFreqs,
             GGMLTensorEntry tokenEmbeddings,
             GGMLTensorEntry outputWeight) {
-        tensorEntries = withMergedProjectionsSplit(tensorEntries, config, 0);
+        tensorEntries = withMergedProjectionsSplit(tensorEntries, config);
         var trunk =
                 (Qwen35MoeStandardWeights)
                         super.createStandardWeights(
@@ -331,8 +328,7 @@ public final class Qwen4ExpModelLoader extends Qwen35MoeModelLoader {
             Pair<float[], float[]> ropeFreqs,
             GGMLTensorEntry tokenEmbeddings,
             GGMLTensorEntry outputWeight) {
-        long header = TornadoDevices.current().nativeArrayHeaderBytes();
-        tensorEntries = withMergedProjectionsSplit(tensorEntries, config, header);
+        tensorEntries = withMergedProjectionsSplit(tensorEntries, config);
         var trunk =
                 (Qwen35MoeTornadoWeights)
                         super.createTornadoVMWeights(
@@ -357,9 +353,9 @@ public final class Qwen4ExpModelLoader extends Qwen35MoeModelLoader {
             String blk = "blk." + hp.pleLayer() + ".";
             GGMLTensorEntry table = entry(tensorEntries, "per_layer_token_embd.weight");
             GGMLTensorEntry scale = tensorEntries.get("per_layer_token_embd.scale");
-            float tableScale = scale == null ? 1f : ModelLoader.rawTensorData(scale).getFloat(0);
+            float tableScale = scale == null ? 1f : ModelLoader.loadTensor(scale).getFloat(0);
             FloatTensor conv =
-                    ModelLoader.rawTensorData(entry(tensorEntries, blk + "ple_conv1d.weight"));
+                    ModelLoader.loadTensor(entry(tensorEntries, blk + "ple_conv1d.weight"));
             float[] convFloats = new float[conv.size()];
             for (int i = 0; i < convFloats.length; i++) {
                 convFloats[i] = conv.getFloat(i);
@@ -372,9 +368,9 @@ public final class Qwen4ExpModelLoader extends Qwen35MoeModelLoader {
                             device(tensorEntries, blk + "ple_norm_query.weight"),
                             device(tensorEntries, blk + "ple_norm_conv.weight"),
                             TornadoTensorLoader.fromFloats(convFloats),
-                            // Gathered on the host: the table's data, past the array header.
+                            // Gathered on the host.
                             new LongIndexedTensor(
-                                    table.memorySegment().asSlice(header),
+                                    table.memorySegment(),
                                     DataTypeMapping.sourceType(table.ggmlType())),
                             tableScale);
         }
@@ -458,7 +454,7 @@ public final class Qwen4ExpModelLoader extends Qwen35MoeModelLoader {
      */
     // @formatter:on
     private Map<String, GGMLTensorEntry> withMergedProjectionsSplit(
-            Map<String, GGMLTensorEntry> entries, Qwen35Configuration config, long header) {
+            Map<String, GGMLTensorEntry> entries, Qwen35Configuration config) {
         Map<String, GGMLTensorEntry> out = new java.util.HashMap<>(entries);
         int hc = hyperparameters.hcCount();
         int lowRank = hyperparameters.hcLowRank();
@@ -466,7 +462,6 @@ public final class Qwen4ExpModelLoader extends Qwen35MoeModelLoader {
             String blk = "blk." + l + ".";
             if (config.isRecurrentLayer(l)) {
                 splitRows(
-                        header,
                         out,
                         blk + "attn_qkv_gate",
                         blk + "attn_qkv",
@@ -474,7 +469,6 @@ public final class Qwen4ExpModelLoader extends Qwen35MoeModelLoader {
                         blk + "attn_gate",
                         config.deltaNetValueDim());
                 splitRows(
-                        header,
                         out,
                         blk + "ssm_beta_alpha",
                         blk + "ssm_beta",
@@ -483,7 +477,6 @@ public final class Qwen4ExpModelLoader extends Qwen35MoeModelLoader {
                         config.numberOfValueHeads());
             }
             splitRows(
-                    header,
                     out,
                     blk + "hc_attn_down_inject",
                     blk + "hc_attn_down",
@@ -491,7 +484,6 @@ public final class Qwen4ExpModelLoader extends Qwen35MoeModelLoader {
                     blk + "hc_attn_inject",
                     hc);
             splitRows(
-                    header,
                     out,
                     blk + "hc_ffn_down_inject",
                     blk + "hc_ffn_down",
@@ -504,7 +496,6 @@ public final class Qwen4ExpModelLoader extends Qwen35MoeModelLoader {
 
     /** Adds {@code first.weight} and {@code second.weight} as row slices of {@code merged}. */
     private static void splitRows(
-            long header,
             Map<String, GGMLTensorEntry> entries,
             String merged,
             String first,
@@ -531,28 +522,6 @@ public final class Qwen4ExpModelLoader extends Qwen35MoeModelLoader {
                 merged + " rows are not a whole number of " + type + " blocks");
         long rowBytes = (long) columns / type.getBlockSize() * type.getTypeSize();
         long splitAt = rowBytes * firstRows;
-        if (header > 0) {
-            // A device entry starts with the array header its own mapping made room for, and the
-            // second half has none in front of it: each half is copied out with one of its own.
-            MemorySegment data = whole.memorySegment().asSlice(header);
-            entries.put(
-                    first + ".weight",
-                    new GGMLTensorEntry(
-                            whole.mappedFile(),
-                            first + ".weight",
-                            type,
-                            new int[] {columns, firstRows},
-                            withHeader(data.asSlice(0, splitAt), header)));
-            entries.put(
-                    second + ".weight",
-                    new GGMLTensorEntry(
-                            whole.mappedFile(),
-                            second + ".weight",
-                            type,
-                            new int[] {columns, secondRows},
-                            withHeader(data.asSlice(splitAt, rowBytes * secondRows), header)));
-            return;
-        }
         entries.put(
                 first + ".weight",
                 new GGMLTensorEntry(
@@ -569,14 +538,6 @@ public final class Qwen4ExpModelLoader extends Qwen35MoeModelLoader {
                         type,
                         new int[] {columns, secondRows},
                         whole.memorySegment().asSlice(splitAt, rowBytes * secondRows)));
-    }
-
-    /** A copy of {@code data} behind {@code header} zeroed bytes, as a device entry carries it. */
-    private static MemorySegment withHeader(MemorySegment data, long header) {
-        MemorySegment copy = Arena.ofAuto().allocate(header + data.byteSize(), 16);
-        copy.asSlice(0, header).fill((byte) 0);
-        MemorySegment.copy(data, 0, copy, header, data.byteSize());
-        return copy;
     }
 
     private static HyperConnection hyperConnection(

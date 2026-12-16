@@ -30,7 +30,6 @@ import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
-import java.lang.foreign.ValueLayout;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.channels.FileChannel;
@@ -365,49 +364,25 @@ public final class GGUF {
     }
 
     /**
-     * Loads GGUF tensor data in a layout a device backend's native arrays can be built over.
+     * Loads GGUF tensor data for a device backend: each tensor memory-mapped on its own from the
+     * underlying {@link FileChannel}, so that a native array can be built over it and, on a device
+     * that shares memory with the host, read in place.
      *
-     * <p>This method parses the GGUF tensor list and memory-maps each tensor directly from the
-     * underlying {@link FileChannel}. A backend's native array carries a header in front of its
-     * elements, so each tensor is mapped using {@link FileChannel.MapMode#PRIVATE} starting {@code
-     * device.nativeArrayHeaderBytes()} before the actual tensor position, providing a writable
-     * header region without modifying the underlying GGUF file.
-     *
-     * <p><b>How big that header is is not GGUF's fact</b>. This method used to read {@code
-     * TornadoNativeArray.ARRAY_HEADER}, which is how a file-format parser came to name a backend
-     * runtime type — the last entry on Rule 1's allowlist. It now asks the resolved {@link Device},
-     * the same way every other backend fact is obtained, and parsing itself is unchanged: the
-     * header is zeroed exactly as before and the mapped bytes are the same bytes.
+     * <p>The mapping is {@link FileChannel.MapMode#PRIVATE}, or {@link
+     * FileChannel.MapMode#READ_ONLY} when {@code readOnly}, for a device that reads it in place
+     * ({@link Device#readsReadOnlyMappings}). Nothing writes to either.
      *
      * @param fileChannel the channel from which tensor storage is read
      * @param tensorDataOffset the absolute byte offset of the GGUF tensor-data section
      * @param tensorInfos metadata describing all GGUF tensors
-     * @param device the resolved device whose native-array layout the mapping must suit
-     * @return a map from tensor name to {@link GGMLTensorEntry} containing memory segments laid out
-     *     for that device's native arrays
+     * @param readOnly whether to map the tensors read-only
+     * @return a map from tensor name to {@link GGMLTensorEntry} containing each tensor's mapping
      * @throws IOException if memory mapping fails or the channel cannot be read
      */
     public static Map<String, GGMLTensorEntry> loadTensorsTornado(
             FileChannel fileChannel,
             long tensorDataOffset,
             Map<String, GGUFTensorInfo> tensorInfos,
-            Device device)
-            throws IOException {
-        return loadTensorsTornado(fileChannel, tensorDataOffset, tensorInfos, device, false);
-    }
-
-    /**
-     * {@link #loadTensorsTornado(FileChannel, long, Map, Device)}, each tensor mapped {@link
-     * FileChannel.MapMode#READ_ONLY} when {@code readOnly}: shared with the file and never written,
-     * so the 16 bytes in front of it, the array header, keep the file's bytes. For a device that
-     * reads the mapping in place ({@link Device#readsReadOnlyMappings}) and kernels that never ask
-     * a weight its length.
-     */
-    public static Map<String, GGMLTensorEntry> loadTensorsTornado(
-            FileChannel fileChannel,
-            long tensorDataOffset,
-            Map<String, GGUFTensorInfo> tensorInfos,
-            Device device,
             boolean readOnly)
             throws IOException {
 
@@ -431,13 +406,6 @@ public final class GGUF {
             long dataStart = ti.shard() == null ? tensorDataOffset : ti.shard().tensorDataOffset();
             long mappingOffset = dataStart + ti.offset();
 
-            // create memory segment in the backend's native-array layout:
-            // header (16 bytes on TornadoVM) + tensor data
-            long headerBytes = device.nativeArrayHeaderBytes();
-
-            // start the header's width before the tensor position to include header space
-            long offset = mappingOffset - headerBytes;
-            long size = sizeInBytes + headerBytes;
             // FileChannel.map grows the file to cover a region past its end, so a size that does
             // not fit is refused here and the model file is never written.
             if (mappingOffset + sizeInBytes > channel.size()) {
@@ -453,38 +421,25 @@ public final class GGUF {
             MemorySegment memorySegment =
                     channel.map(
                             readOnly ? FileChannel.MapMode.READ_ONLY : FileChannel.MapMode.PRIVATE,
-                            offset,
-                            size,
+                            mappingOffset,
+                            sizeInBytes,
                             arena);
 
             Path path = CHANNEL_PATHS.get(channel);
             if (path != null) {
-                MappedWeightFiles.record(
-                        memorySegment.address() + headerBytes, path, mappingOffset);
+                MappedWeightFiles.record(memorySegment.address(), path, mappingOffset);
             }
 
-            // zero out the 16-byte header
-            for (int i = 0; i < headerBytes && !readOnly; i++) {
-                memorySegment.set(ValueLayout.JAVA_BYTE, i, (byte) 0);
-            }
             // a part of the values can be mapped again on its own (a tensor split's shards)
-            MappedFileRegions.record(
-                    memorySegment.asSlice(headerBytes), fileChannel, mappingOffset);
+            MappedFileRegions.record(memorySegment, channel, mappingOffset);
 
             if (ti.fileType() != ti.ggmlType()) {
-                // The device array is built over header + data: the rewritten copy keeps that
-                // layout, its header zeroed by the allocation.
-                long loadedBytes = GGMLRepack.byteSize(ti.ggmlType(), ti.elements());
-                MemorySegment loaded = arena.allocate(loadedBytes + headerBytes, 16);
-                GGMLRepack.repack(
-                        ti.fileType(),
-                        memorySegment.asSlice(headerBytes, sizeInBytes),
-                        loaded.asSlice(headerBytes, loadedBytes),
-                        ti.elements());
+                MemorySegment loaded =
+                        arena.allocate(GGMLRepack.byteSize(ti.ggmlType(), ti.elements()), 16);
+                GGMLRepack.repack(ti.fileType(), memorySegment, loaded, ti.elements());
                 memorySegment = loaded;
             }
 
-            // store the device-compatible segment
             tensorEntries.put(
                     ti.name(),
                     new GGMLTensorEntry(

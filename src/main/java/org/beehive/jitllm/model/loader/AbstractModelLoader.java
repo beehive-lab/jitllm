@@ -129,9 +129,8 @@ public abstract class AbstractModelLoader<M extends Model, C extends Configurati
     }
 
     /**
-     * Whether this family's weights may be mapped read-only where the device reads them in place
-     * ({@code GGUF.loadTensorsTornado}): none of its kernels asks a weight its length, which a
-     * read-only mapping leaves as the file's bytes.
+     * Whether this family's weights are mapped read-only where the device reads them in place
+     * ({@code GGUF.loadTensorsTornado}).
      */
     protected boolean mapsWeightsReadOnly() {
         return false;
@@ -164,7 +163,6 @@ public abstract class AbstractModelLoader<M extends Model, C extends Configurati
                                 fileChannel,
                                 gguf.getTensorDataOffset(),
                                 gguf.getTensorInfos(),
-                                TornadoDevices.current(),
                                 mapsWeightsReadOnly()
                                         && TornadoDevices.current().readsReadOnlyMappings());
             } else {

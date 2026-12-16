@@ -63,7 +63,7 @@ public class Q4_0TornadoTensor extends TornadoTensor {
     }
 
     public static Q4_0TornadoTensor fromTornadoMemorySegment(MemorySegment segment, Shape shape) {
-        return new Q4_0TornadoTensor(ByteArray.fromSegmentShallow(segment), shape);
+        return new Q4_0TornadoTensor(ByteArray.wrap(segment), shape);
     }
 
     @Override

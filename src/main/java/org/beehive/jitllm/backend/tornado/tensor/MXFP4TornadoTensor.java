@@ -32,11 +32,8 @@ public class MXFP4TornadoTensor extends TornadoTensor {
     }
 
     public static MXFP4TornadoTensor fromTornadoMemorySegment(MemorySegment segment, Shape shape) {
-        IntArray ints =
-                segment.byteSize() % Integer.BYTES == 0
-                        ? IntArray.fromSegmentShallow(segment)
-                        : null;
-        return new MXFP4TornadoTensor(ByteArray.fromSegmentShallow(segment), ints, shape);
+        IntArray ints = segment.byteSize() % Integer.BYTES == 0 ? IntArray.wrap(segment) : null;
+        return new MXFP4TornadoTensor(ByteArray.wrap(segment), ints, shape);
     }
 
     /** The same bytes as ints, for aligned loads; what the device holds. */

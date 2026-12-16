@@ -92,18 +92,17 @@ public final class UnifiedMemoryWeights {
 
     /**
      * Whether weights can be mapped read-only and shared, and read in place: on a device that
-     * shares memory with the host, unless declined, with a TornadoVM that wraps a read-only segment
-     * without writing its array header.
+     * shares memory with the host, unless declined, with a TornadoVM whose arrays wrap a read-only
+     * segment.
      */
     public static boolean readsReadOnlyMappings() {
         if ("false".equals(System.getProperty(PROPERTY)) || !deviceSupports()) {
             return false;
         }
         try {
-            ByteArray.fromSegmentShallow(
-                    Arena.ofAuto().allocate(TornadoNativeArray.ARRAY_HEADER + 8).asReadOnly());
+            ByteArray.wrap(Arena.ofAuto().allocate(8).asReadOnly());
             return true;
-        } catch (UnsupportedOperationException e) {
+        } catch (IllegalArgumentException e) {
             return false;
         }
     }

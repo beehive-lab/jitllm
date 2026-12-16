@@ -68,24 +68,6 @@ public interface Device {
     }
 
     /**
-     * Bytes of header this backend's native arrays carry in front of their elements.
-     *
-     * <p>A <b>layout</b> fact, not a capability: nothing branches on it, and the one caller needs
-     * the number itself. {@code GGUF.loadTensorsTornado} maps each tensor starting this many bytes
-     * early so the mapped region already has room for the header the backend's array type expects,
-     * and it used to read {@code TornadoNativeArray.ARRAY_HEADER} to learn that — which is how a
-     * file-format parser came to name a backend runtime type. The fact is the backend's; it now
-     * travels the way every other backend fact does, as an answer from a resolved device.
-     *
-     * <p>Zero by default, which is the honest answer for a backend whose arrays have no header and
-     * for a device that could not be resolved. A caller mapping for a backend that needs no header
-     * simply reserves nothing.
-     */
-    default long nativeArrayHeaderBytes() {
-        return 0L;
-    }
-
-    /**
      * Whether this device's native arrays can be built over a file mapped read-only and shared, and
      * read there in place.
      *
