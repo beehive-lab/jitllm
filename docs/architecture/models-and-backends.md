@@ -403,9 +403,8 @@ Recorded external limitations, each with its named cause:
   experts on the grouped SIMD-group GEMMs, as `lfm2moe` does, and its shared expert on the dense
   ones; it is not the default there: each chunk reads every expert, so on a 24 GiB Mac a short
   prompt is faster one token at a time (`--batch-prefill-size 512` selects it). Its
-  weights are mapped read-only and read in place, which needs a TornadoVM that wraps a read-only
-  segment without writing its array header (not yet released; an older one maps them
-  copy-on-write, and Metal copies them). Its routed experts are staged: each layer runs as a
+  weights are mapped read-only and read in place (TornadoVM 8.3.1 and later wrap a read-only
+  segment). Its routed experts are staged: each layer runs as a
   routing graph and an expert graph, and between them the host copies the 8 chosen experts from
   the file's pages into slots the expert graph reads in place (`Qwen4ExpExpertStaging`;
   `-Djitllm.qwen4exp.stageExperts=false` binds them whole). Bound whole, the 19 GiB of weights do

@@ -27,7 +27,6 @@ import org.beehive.jitllm.model.qwen35moe.Qwen35Experts;
 import uk.ac.manchester.tornado.api.runtime.TornadoRuntimeProvider;
 import uk.ac.manchester.tornado.api.types.arrays.ByteArray;
 import uk.ac.manchester.tornado.api.types.arrays.IntArray;
-import uk.ac.manchester.tornado.api.types.arrays.TornadoNativeArray;
 
 // @formatter:off
 /**
@@ -133,7 +132,7 @@ public final class Qwen4ExpExpertStaging {
             up[l] = pool(stride(tensors.upExperts()[l]) * slots);
             down[l] = pool(stride(tensors.downExperts()[l]) * slots);
             // A whole page, as Metal maps memory in place; the kernels read its first used entries.
-            slotOfSelected[l] = IntArray.fromSegmentShallow(Arena.ofAuto().allocate(PAGE, PAGE));
+            slotOfSelected[l] = IntArray.wrap(Arena.ofAuto().allocate(PAGE, PAGE));
             cached[l] = new java.util.LinkedHashMap<>(slots, 0.75f, true);
         }
     }
@@ -318,8 +317,7 @@ public final class Qwen4ExpExpertStaging {
 
     /** {@code bytes} of slots, on whole pages as Metal maps them in place. */
     private static ByteArray pool(long bytes) {
-        long total = TornadoNativeArray.ARRAY_HEADER + bytes;
-        long rounded = (total + PAGE - 1) / PAGE * PAGE;
-        return ByteArray.fromSegmentShallow(Arena.ofAuto().allocate(rounded, PAGE));
+        long rounded = (bytes + PAGE - 1) / PAGE * PAGE;
+        return ByteArray.wrap(Arena.ofAuto().allocate(rounded, PAGE));
     }
 }

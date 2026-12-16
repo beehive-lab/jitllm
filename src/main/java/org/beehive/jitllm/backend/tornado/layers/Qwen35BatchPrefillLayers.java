@@ -22,23 +22,23 @@ import java.util.List;
 import java.util.stream.IntStream;
 import org.beehive.jitllm.backend.tornado.TensorCoreSupport;
 import org.beehive.jitllm.backend.tornado.device.TornadoDevices;
+import org.beehive.jitllm.backend.tornado.kernels.FragmentAttentionKernels;
+import org.beehive.jitllm.backend.tornado.kernels.FragmentGemmKernels;
 import org.beehive.jitllm.backend.tornado.kernels.Int8GemmKernels;
 import org.beehive.jitllm.backend.tornado.kernels.NativeProjectionKernels;
 import org.beehive.jitllm.backend.tornado.kernels.Qwen35BatchKernels;
 import org.beehive.jitllm.backend.tornado.kernels.Qwen35BatchPrefillSimdgroupAttentionKernels;
 import org.beehive.jitllm.backend.tornado.kernels.Qwen35MMAKernels;
 import org.beehive.jitllm.backend.tornado.kernels.Qwen4ExpKernels;
-import org.beehive.jitllm.backend.tornado.kernels.FragmentAttentionKernels;
-import org.beehive.jitllm.backend.tornado.kernels.FragmentGemmKernels;
-import org.beehive.jitllm.backend.tornado.kernels.TransformerComputeKernelsIQ4_XS;
-import org.beehive.jitllm.backend.tornado.kernels.TransformerComputeKernelsQ6_K;
-import org.beehive.jitllm.backend.tornado.kernels.TransformerComputeKernelsQ4_K;
 import org.beehive.jitllm.backend.tornado.kernels.TensorCoreAttentionKernels;
 import org.beehive.jitllm.backend.tornado.kernels.TransformerBatchPrefillKernels;
 import org.beehive.jitllm.backend.tornado.kernels.TransformerBatchPrefillSimdgroupKernels;
+import org.beehive.jitllm.backend.tornado.kernels.TransformerComputeKernelsIQ4_XS;
 import org.beehive.jitllm.backend.tornado.kernels.TransformerComputeKernelsQ4_0;
 import org.beehive.jitllm.backend.tornado.kernels.TransformerComputeKernelsQ4_1;
+import org.beehive.jitllm.backend.tornado.kernels.TransformerComputeKernelsQ4_K;
 import org.beehive.jitllm.backend.tornado.kernels.TransformerComputeKernelsQ5_K;
+import org.beehive.jitllm.backend.tornado.kernels.TransformerComputeKernelsQ6_K;
 import org.beehive.jitllm.backend.tornado.ops.LayerProjections;
 import org.beehive.jitllm.backend.tornado.ops.Operands;
 import org.beehive.jitllm.backend.tornado.ops.Region;
@@ -1679,8 +1679,8 @@ public class Qwen35BatchPrefillLayers
     /**
      * {@code out (+)= w . x} for a Q8_0 {@code w} on matrix fragments: {@code x} in FP16, {@code w}
      * decoded to FP16 into the shared scratch in its row-major order, then the fragment GEMM. The
-     * GEMM stores, so a residual projection, which adds into {@code wrapXBatch}, stores into
-     * {@code wrapFFNDownBatch} and adds in a pass of its own.
+     * GEMM stores, so a residual projection, which adds into {@code wrapXBatch}, stores into {@code
+     * wrapFFNDownBatch} and adds in a pass of its own.
      */
     private void q8FragmentProjection(
             TaskGraph graph,
@@ -3466,8 +3466,8 @@ public class Qwen35BatchPrefillLayers
 
     /**
      * Whether the batched attention runs {@link FragmentAttentionKernels#flashHead256Paged}: on HIP
-     * with matrix fragments, a 256-wide head, an FP16 cache in blocks of whole 16-key fragments
-     * and a chunk of whole 64-row blocks, unless {@code -Djitllm.qwen35.fragmentAttention=false}.
+     * with matrix fragments, a 256-wide head, an FP16 cache in blocks of whole 16-key fragments and
+     * a chunk of whole 64-row blocks, unless {@code -Djitllm.qwen35.fragmentAttention=false}.
      */
     private boolean fragmentAttention(int headDim) {
         return TENSOR_CORES
@@ -3727,17 +3727,17 @@ public class Qwen35BatchPrefillLayers
                                         * Qwen35BatchKernels.DELTA_SEGMENT_LANES,
                                 128)
                         : warpScan(config.headValueDim())
-                        ? WorkerGridFactory.genericWorker(
-                                Qwen35BatchKernels.deltaWarpThreads(
-                                        config.numberOfValueHeads(), config.headValueDim()),
-                                Qwen35BatchKernels.DELTA_WARP_LOCAL)
-                        : Qwen35BatchKernels.deltaSharedEligible(config.headValueDim())
                                 ? WorkerGridFactory.genericWorker(
-                                        config.numberOfValueHeads() * config.headValueDim(),
-                                        Qwen35BatchKernels.DELTA_SHARED_COLUMNS)
-                                : WorkerGridFactory.genericWorker(
-                                        config.numberOfValueHeads() * config.headValueDim(),
-                                        ELEMENTWISE_LOCAL);
+                                        Qwen35BatchKernels.deltaWarpThreads(
+                                                config.numberOfValueHeads(), config.headValueDim()),
+                                        Qwen35BatchKernels.DELTA_WARP_LOCAL)
+                                : Qwen35BatchKernels.deltaSharedEligible(config.headValueDim())
+                                        ? WorkerGridFactory.genericWorker(
+                                                config.numberOfValueHeads() * config.headValueDim(),
+                                                Qwen35BatchKernels.DELTA_SHARED_COLUMNS)
+                                        : WorkerGridFactory.genericWorker(
+                                                config.numberOfValueHeads() * config.headValueDim(),
+                                                ELEMENTWISE_LOCAL);
         WorkerGrid keyDim =
                 WorkerGridFactory.genericWorker(
                         batchSize * config.deltaNetKeyDim(), ELEMENTWISE_LOCAL);

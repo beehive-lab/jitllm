@@ -17,10 +17,9 @@
  */
 package org.beehive.jitllm.backend.tornado.layers;
 
-import org.beehive.jitllm.runtime.backend.BackendId;
-import org.beehive.jitllm.backend.tornado.device.TornadoDevices;
 import java.util.List;
 import java.util.function.UnaryOperator;
+import org.beehive.jitllm.backend.tornado.device.TornadoDevices;
 import org.beehive.jitllm.backend.tornado.kernels.Lfm2Kernels;
 import org.beehive.jitllm.backend.tornado.kernels.Qwen35MoeKernels;
 import org.beehive.jitllm.backend.tornado.kernels.Qwen4ExpKernels;
@@ -32,6 +31,7 @@ import org.beehive.jitllm.backend.tornado.tensor.TornadoTensor;
 import org.beehive.jitllm.backend.tornado.workspace.TornadoWorkspace;
 import org.beehive.jitllm.inference.weights.Qwen35ExpertWeights;
 import org.beehive.jitllm.model.qwen35moe.Qwen35Experts;
+import org.beehive.jitllm.runtime.backend.BackendId;
 import org.beehive.jitllm.runtime.tensor.DataType;
 import uk.ac.manchester.tornado.api.GridScheduler;
 import uk.ac.manchester.tornado.api.KernelContext;
@@ -725,9 +725,9 @@ public final class Qwen4ExpFeedForward implements Qwen35FeedForward {
 
     /**
      * The routed gate/up kernel for {@code type}, chosen per layer since a quantizer may mix types
-     * across layers: the IQ4_XS warp kernel everywhere, the K-quant warp-per-row kernels on
-     * Metal, and elsewhere the warp kernels where {@code lfm2moe} runs them (the 32-lane shuffle
-     * for Q4_K, CUDA for Q5_K).
+     * across layers: the IQ4_XS warp kernel everywhere, the K-quant warp-per-row kernels on Metal,
+     * and elsewhere the warp kernels where {@code lfm2moe} runs them (the 32-lane shuffle for Q4_K,
+     * CUDA for Q5_K).
      */
     private RoutedGateUp routedGateUp(DataType type) {
         if (warpPerRow()) {

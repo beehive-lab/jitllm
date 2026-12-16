@@ -363,30 +363,21 @@ public final class GGUF {
     }
 
     /**
-     * Loads GGUF tensor data in a layout a device backend's native arrays can be built over.
+     * Loads GGUF tensor data for a device backend: each tensor memory-mapped on its own from the
+     * underlying {@link FileChannel}, so that a native array can be built over it and, on a device
+     * that shares memory with the host, read in place.
      *
-     * <p>This method parses the GGUF tensor list and memory-maps each tensor directly from the
-     * underlying {@link FileChannel}. The mapping is {@link FileChannel.MapMode#PRIVATE}, so a
-     * write to it never reaches the GGUF file.
+     * <p>The mapping is {@link FileChannel.MapMode#PRIVATE}, or {@link
+     * FileChannel.MapMode#READ_ONLY} when {@code readOnly}, for a device that reads it in place
+     * ({@link org.beehive.jitllm.runtime.backend.Device#readsReadOnlyMappings}). Nothing writes to
+     * either.
      *
      * @param fileChannel the channel from which tensor storage is read
      * @param tensorDataOffset the absolute byte offset of the GGUF tensor-data section
      * @param tensorInfos metadata describing all GGUF tensors
-     * @return a map from tensor name to {@link GGMLTensorEntry} containing memory segments a native
-     *     array can wrap
+     * @param readOnly whether to map the tensors read-only
+     * @return a map from tensor name to {@link GGMLTensorEntry} containing each tensor's mapping
      * @throws IOException if memory mapping fails or the channel cannot be read
-     */
-    public static Map<String, GGMLTensorEntry> loadTensorsTornado(
-            FileChannel fileChannel, long tensorDataOffset, Map<String, GGUFTensorInfo> tensorInfos)
-            throws IOException {
-        return loadTensorsTornado(fileChannel, tensorDataOffset, tensorInfos, false);
-    }
-
-    /**
-     * {@link #loadTensorsTornado(FileChannel, long, Map)}, each tensor mapped {@link
-     * FileChannel.MapMode#READ_ONLY} when {@code readOnly}: shared with the file and never written.
-     * For a device that reads the mapping in place ({@link
-     * org.beehive.jitllm.runtime.backend.Device#readsReadOnlyMappings}).
      */
     public static Map<String, GGMLTensorEntry> loadTensorsTornado(
             FileChannel fileChannel,
@@ -438,17 +429,17 @@ public final class GGUF {
             if (path != null) {
                 MappedWeightFiles.record(memorySegment.address(), path, mappingOffset);
             }
+
             // a part of the values can be mapped again on its own (a tensor split's shards)
-            MappedFileRegions.record(memorySegment, fileChannel, mappingOffset);
+            MappedFileRegions.record(memorySegment, channel, mappingOffset);
 
             if (ti.fileType() != ti.ggmlType()) {
-                long loadedBytes = GGMLRepack.byteSize(ti.ggmlType(), ti.elements());
-                MemorySegment loaded = arena.allocate(loadedBytes, 16);
+                MemorySegment loaded =
+                        arena.allocate(GGMLRepack.byteSize(ti.ggmlType(), ti.elements()), 16);
                 GGMLRepack.repack(ti.fileType(), memorySegment, loaded, ti.elements());
                 memorySegment = loaded;
             }
 
-            // store the device-compatible segment
             tensorEntries.put(
                     ti.name(),
                     new GGMLTensorEntry(
