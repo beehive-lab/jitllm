@@ -374,8 +374,32 @@ public final class Qwen4ExpModelLoader extends Qwen35MoeModelLoader {
                                     DataTypeMapping.sourceType(table.ggmlType())),
                             tableScale);
         }
+        Qwen4ExpTornadoWeights.Indexer[] indexer = new Qwen4ExpTornadoWeights.Indexer[layers];
+        if (config.contextLength() > hp.indexerTopK()) {
+            for (int l = 0; l < layers; l++) {
+                if (hp.isSparseAttention(l)) {
+                    String blk = "blk." + l + ".indexer.";
+                    indexer[l] =
+                            new Qwen4ExpTornadoWeights.Indexer(
+                                    floats(tensorEntries, blk + "q_proj.weight"),
+                                    floats(tensorEntries, blk + "k_proj.weight"),
+                                    floats(tensorEntries, blk + "q_norm.weight"),
+                                    floats(tensorEntries, blk + "k_norm.weight"));
+                }
+            }
+        }
         return new Qwen4ExpTornadoWeights(
-                trunk, hcAttn, hcFfn, hcHead, ple, residentBytes(tensorEntries, layers));
+                trunk, hcAttn, hcFfn, hcHead, indexer, ple, residentBytes(tensorEntries, layers));
+    }
+
+    /** A small tensor as device floats, whatever the file stores it in (BF16 for the indexer). */
+    private static TornadoTensor floats(Map<String, GGMLTensorEntry> entries, String name) {
+        FloatTensor source = ModelLoader.loadTensor(entry(entries, name));
+        float[] values = new float[source.size()];
+        for (int i = 0; i < values.length; i++) {
+            values[i] = source.getFloat(i);
+        }
+        return TornadoTensorLoader.fromFloats(values);
     }
 
     // @formatter:off

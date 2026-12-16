@@ -64,6 +64,31 @@ public interface Qwen35LayerFrame {
      */
     default void batchProjector(BatchProjector projector) {}
 
+    /**
+     * A paged key/value sequence as the attention kernels address one: which positions, through
+     * which block table, in which layer and with which block geometry.
+     */
+    record KeyValuePages(
+            uk.ac.manchester.tornado.api.types.arrays.IntArray positionHolder,
+            uk.ac.manchester.tornado.api.types.arrays.IntArray blockTable,
+            int layer,
+            int blockCfg,
+            int blockStride) {}
+
+    /**
+     * What layer {@code layerIndex}'s decode attention reads, given the {@code cache} it appended
+     * to: the cache itself, or, for a family whose attention is sparse, the positions chosen by
+     * tasks appended here, which read the block input.
+     */
+    default KeyValuePages appendSelection(
+            TaskGraph layer,
+            KernelContext context,
+            int layerIndex,
+            KeyValuePages cache,
+            UnaryOperator<String> tn) {
+        return cache;
+    }
+
     /** Before layer {@code layerIndex}'s mixer ({@code feedForward} false) or feed-forward. */
     void appendBlockInput(
             TaskGraph layer,

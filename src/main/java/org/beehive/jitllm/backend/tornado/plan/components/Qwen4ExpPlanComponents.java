@@ -120,6 +120,18 @@ public final class Qwen4ExpPlanComponents extends Qwen35MoePlanComponents {
 
     @Override
     protected Qwen35BatchFeedForward batchFeedForward(int batchSize) {
+        int topK = model.hyperparameters().indexerTopK();
+        if (state.workspace.wrapIndexTable != null) {
+            throw new UnsupportedOperationException(
+                    "qwen4exp's batched prefill attends densely, which is exact only up to its"
+                            + " top-k of "
+                            + topK
+                            + " keys; use --no-batch-prefill, or a context of at most "
+                            + topK
+                            + " (-c "
+                            + topK
+                            + ")");
+        }
         return new Qwen4ExpBatchFeedForward(
                 new Qwen35MoeBatchFeedForward(
                         state.workspace,
