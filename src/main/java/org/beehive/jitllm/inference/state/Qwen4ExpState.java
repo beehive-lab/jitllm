@@ -229,6 +229,19 @@ public final class Qwen4ExpState extends Qwen35MoeState {
         ws.wrapPleQueryBatch = TornadoWorkspaces.floats(batch * hcDim);
         ws.wrapPleGatedBatch = TornadoWorkspaces.floats(batch * hcDim);
         ws.wrapPleNormalizedBatch = TornadoWorkspaces.floats(batch * hcDim);
+        if (ws.wrapIndexScores != null) {
+            int headDim = hp.indexerHeadDim();
+            ws.wrapIndexQueryBatch =
+                    TornadoWorkspaces.floats(batch * hp.indexerHeads() * headDim);
+            ws.wrapIndexKeyBatch = TornadoWorkspaces.floats(batch * headDim);
+            ws.wrapIndexScoresBatch =
+                    TornadoWorkspaces.floats(
+                            Math.toIntExact((long) batch * ws.wrapIndexScores.getSize()));
+            ws.wrapIndexTableBatch =
+                    TornadoWorkspaces.ints(batch * ws.wrapIndexTable.getSize());
+            ws.wrapIndexSelectedBatch = TornadoWorkspaces.ints(batch);
+            ws.wrapIndexDenseRows = TornadoWorkspaces.ints(3);
+        }
     }
 
     @Override

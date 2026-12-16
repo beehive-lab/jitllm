@@ -20,6 +20,7 @@ package org.beehive.jitllm.backend.tornado.layers;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.function.UnaryOperator;
+import org.beehive.jitllm.backend.tornado.kernels.Glm5NextBatchKernels;
 import org.beehive.jitllm.backend.tornado.kernels.Glm5NextKernels;
 import org.beehive.jitllm.backend.tornado.kernels.Qwen4ExpIndexerKernels;
 import org.beehive.jitllm.backend.tornado.scheduling.WorkerGridFactory;
@@ -275,7 +276,7 @@ public final class Qwen4ExpFrame implements Qwen35LayerFrame {
 
     /** Whether layer {@code layerIndex} chooses the positions it attends to. */
     private boolean selects(int layerIndex) {
-        return !batch && weights.indexer[layerIndex] != null;
+        return weights.indexer[layerIndex] != null;
     }
 
     @Override
@@ -285,7 +286,7 @@ public final class Qwen4ExpFrame implements Qwen35LayerFrame {
             int layerIndex,
             KeyValuePages cache,
             UnaryOperator<String> tn) {
-        if (!selects(layerIndex)) {
+        if (batch || !selects(layerIndex)) {
             return cache;
         }
         Qwen4ExpTornadoWeights.Indexer w = weights.indexer[layerIndex];
@@ -294,8 +295,8 @@ public final class Qwen4ExpFrame implements Qwen35LayerFrame {
         int ratio = hp.compressRatio(layerIndex);
         int budget = hp.indexerTopK() / ratio;
         int kvDim = config.kvDim();
-        int keyOffset = sparseIndex[layerIndex] * indexBlocks * headDim;
-        int ringOffset = sparseIndex[layerIndex] * (ws.wrapIndexRing.getSize() / sparseLayers());
+        int keyOffset = indexKeyOffset(layerIndex);
+        int ringOffset = indexRingOffset(layerIndex);
         FloatArray re = weights.freq_cis_realFlat.asFloatArray();
         FloatArray im = weights.freq_cis_imagFlat.asFloatArray();
         layer.task(
@@ -380,6 +381,155 @@ public final class Qwen4ExpFrame implements Qwen35LayerFrame {
                 0,
                 ratio | ((budget + 1) << 16),
                 ratio * kvDim);
+    }
+
+    @Override
+    public IntArray denseRows(int layerIndex, IntArray chunk) {
+        return selects(layerIndex) ? ws.wrapIndexDenseRows : chunk;
+    }
+
+    @Override
+    public void appendSparseAttention(
+            TaskGraph layer, KernelContext context, int layerIndex, KeyValuePages cache) {
+        if (!selects(layerIndex)) {
+            return;
+        }
+        if (ws.wrapKeyCacheFP16 == null || config.headSize() != 256) {
+            throw new UnsupportedOperationException(
+                    "qwen4exp's batched prefill over "
+                            + hp.indexerTopK()
+                            + " tokens needs the FP16 key/value cache; drop --fp32-kv-cache, or use"
+                            + " --no-batch-prefill");
+        }
+        Qwen4ExpTornadoWeights.Indexer w = weights.indexer[layerIndex];
+        int headDim = hp.indexerHeadDim();
+        int heads = hp.indexerHeads();
+        int ratio = hp.compressRatio(layerIndex);
+        int budget = hp.indexerTopK() / ratio;
+        int keyOffset = indexKeyOffset(layerIndex);
+        int ringOffset = indexRingOffset(layerIndex);
+        IntArray chunk = cache.positionHolder();
+        FloatArray re = weights.freq_cis_realFlat.asFloatArray();
+        FloatArray im = weights.freq_cis_imagFlat.asFloatArray();
+        layer.task(
+                "index_key_proj",
+                Glm5NextBatchKernels::projectF32,
+                context,
+                blockInput,
+                w.key().asFloatArray(),
+                ws.wrapIndexKeyBatch,
+                dim,
+                headDim,
+                rows);
+        layer.task(
+                "index_block_key",
+                Qwen4ExpIndexerKernels::blockKeysBatch,
+                context,
+                ws.wrapIndexKeyBatch,
+                ws.wrapIndexRing,
+                w.keyNorm().asFloatArray(),
+                re,
+                im,
+                ws.wrapIndexBlockKeys,
+                chunk,
+                headDim,
+                ratio,
+                config.ropeDimensionCount(),
+                ringOffset,
+                keyOffset,
+                eps);
+        layer.task(
+                "index_ring",
+                Qwen4ExpIndexerKernels::ringBatch,
+                context,
+                ws.wrapIndexKeyBatch,
+                ws.wrapIndexRing,
+                chunk,
+                headDim,
+                ratio,
+                ringOffset);
+        layer.task(
+                "index_query_proj",
+                Glm5NextBatchKernels::projectF32,
+                context,
+                blockInput,
+                w.query().asFloatArray(),
+                ws.wrapIndexQueryBatch,
+                dim,
+                heads * headDim,
+                rows);
+        layer.task(
+                "index_query",
+                Qwen4ExpIndexerKernels::queryBatch,
+                context,
+                ws.wrapIndexQueryBatch,
+                w.queryNorm().asFloatArray(),
+                re,
+                im,
+                chunk,
+                ws.wrapIndexDenseRows,
+                heads,
+                headDim,
+                config.ropeDimensionCount(),
+                eps);
+        layer.task(
+                "index_scores",
+                Qwen4ExpIndexerKernels::scoresBatch,
+                context,
+                ws.wrapIndexQueryBatch,
+                ws.wrapIndexBlockKeys,
+                ws.wrapIndexScoresBatch,
+                chunk,
+                ws.wrapIndexDenseRows,
+                heads,
+                headDim,
+                ratio,
+                budget,
+                indexBlocks,
+                keyOffset);
+        layer.task(
+                "index_select",
+                Qwen4ExpIndexerKernels::selectBatch,
+                context,
+                ws.wrapIndexScoresBatch,
+                chunk,
+                ws.wrapIndexDenseRows,
+                cache.blockTable(),
+                ws.wrapIndexTableBatch,
+                ws.wrapIndexSelectedBatch,
+                ratio,
+                budget,
+                indexBlocks,
+                cache.layer(),
+                config.kvDim(),
+                cache.blockCfg(),
+                cache.blockStride());
+        layer.task(
+                "index_attention",
+                Qwen4ExpIndexerKernels::attentionBatch,
+                context,
+                chunk,
+                ws.wrapIndexDenseRows,
+                ws.wrapAttnQBatch,
+                ws.wrapKeyCacheFP16,
+                ws.wrapValueCacheFP16,
+                ws.wrapIndexTableBatch,
+                ws.wrapIndexSelectedBatch,
+                ws.wrapXbBatch,
+                config.numberOfHeads(),
+                config.headSize(),
+                config.kvDim(),
+                config.kvMul(),
+                ratio,
+                budget);
+    }
+
+    private int indexKeyOffset(int layerIndex) {
+        return sparseIndex[layerIndex] * indexBlocks * hp.indexerHeadDim();
+    }
+
+    private int indexRingOffset(int layerIndex) {
+        return sparseIndex[layerIndex] * (ws.wrapIndexRing.getSize() / sparseLayers());
     }
 
     private int sparseLayers() {
@@ -616,10 +766,18 @@ public final class Qwen4ExpFrame implements Qwen35LayerFrame {
             pleNormalized,
             pleHistory
         };
-        if (batch || indexBlocks == 0) {
+        if (indexBlocks == 0) {
             return frame;
         }
-        Object[] index = {
+        Object[] index = batch ? new Object[] {
+            ws.wrapIndexQueryBatch,
+            ws.wrapIndexKeyBatch,
+            ws.wrapIndexRing,
+            ws.wrapIndexBlockKeys,
+            ws.wrapIndexScoresBatch,
+            ws.wrapIndexTableBatch,
+            ws.wrapIndexSelectedBatch
+        } : new Object[] {
             ws.wrapIndexQuery,
             ws.wrapIndexKey,
             ws.wrapIndexRing,
@@ -636,17 +794,25 @@ public final class Qwen4ExpFrame implements Qwen35LayerFrame {
     @Override
     public Object[] perExecution() {
         // The chunk's position and width already travel in batchStartPosHolder.
-        return batch ? new Object[] {pleEmbedding} : new Object[] {pleEmbedding, info};
+        if (batch) {
+            return indexBlocks > 0
+                    ? new Object[] {pleEmbedding, ws.wrapIndexDenseRows}
+                    : new Object[] {pleEmbedding};
+        }
+        return new Object[] {pleEmbedding, info};
     }
 
     @Override
     public Object[] recurrent() {
+        if (indexBlocks > 0) {
+            return new Object[] {pleHistory, ws.wrapIndexRing, ws.wrapIndexBlockKeys};
+        }
         return new Object[] {pleHistory};
     }
 
     @Override
     public Object[] persisted() {
-        if (!batch && indexBlocks > 0) {
+        if (indexBlocks > 0) {
             return new Object[] {
                 residual, pleHistory, ws.wrapIndexRing, ws.wrapIndexBlockKeys
             };
@@ -704,22 +870,34 @@ public final class Qwen4ExpFrame implements Qwen35LayerFrame {
             }
         }
         if (selects(layerIndex)) {
+            // One row for a token, the padded chunk otherwise.
             int local = Qwen4ExpIndexerKernels.LOCAL;
-            int heads = hp.indexerHeads();
+            int heads = rows * hp.indexerHeads();
+            if (batch) {
+                int ratio = hp.compressRatio(layerIndex);
+                scheduler.addWorkerGrid(
+                        prefix + "index_ring",
+                        Qwen4ExpTasks.elementwise(ratio * hp.indexerHeadDim()));
+                scheduler.addWorkerGrid(
+                        prefix + "index_attention",
+                        WorkerGridFactory.genericWorker(rows * config.numberOfHeads() * 32, 32));
+            }
             scheduler.addWorkerGrid(
                     prefix + "index_key_proj",
-                    WorkerGridFactory.genericWorker(hp.indexerHeadDim() * 32, 32));
+                    WorkerGridFactory.genericWorker(rows * hp.indexerHeadDim() * 32, 32));
             scheduler.addWorkerGrid(
                     prefix + "index_query_proj",
                     WorkerGridFactory.genericWorker(heads * hp.indexerHeadDim() * 32, 32));
             scheduler.addWorkerGrid(
-                    prefix + "index_block_key", WorkerGridFactory.genericWorker(local, local));
+                    prefix + "index_block_key",
+                    WorkerGridFactory.genericWorker(
+                            (batch ? rows / hp.compressRatio(layerIndex) + 1 : 1) * local, local));
             scheduler.addWorkerGrid(
                     prefix + "index_query", WorkerGridFactory.genericWorker(heads * local, local));
             scheduler.addWorkerGrid(
-                    prefix + "index_scores", Qwen4ExpTasks.elementwise(indexBlocks));
+                    prefix + "index_scores", Qwen4ExpTasks.elementwise(rows * indexBlocks));
             scheduler.addWorkerGrid(
-                    prefix + "index_select", WorkerGridFactory.genericWorker(local, local));
+                    prefix + "index_select", WorkerGridFactory.genericWorker(rows * local, local));
         }
         if (pleAt(layerIndex)) {
             projectionGrid(

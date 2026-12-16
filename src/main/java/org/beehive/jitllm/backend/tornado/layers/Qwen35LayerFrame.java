@@ -89,6 +89,21 @@ public interface Qwen35LayerFrame {
         return cache;
     }
 
+    /**
+     * What a chunk's dense attention covers in layer {@code layerIndex}: the chunk's own holder,
+     * {@code [first position, rows, slot]}, or one with fewer rows, for a family that attends
+     * sparsely past a limit and appends the attention of the others in {@link
+     * #appendSparseAttention}.
+     */
+    default uk.ac.manchester.tornado.api.types.arrays.IntArray denseRows(
+            int layerIndex, uk.ac.manchester.tornado.api.types.arrays.IntArray chunk) {
+        return chunk;
+    }
+
+    /** After a chunk's dense attention, the attention of the rows it left out. */
+    default void appendSparseAttention(
+            TaskGraph layer, KernelContext context, int layerIndex, KeyValuePages cache) {}
+
     /** Before layer {@code layerIndex}'s mixer ({@code feedForward} false) or feed-forward. */
     void appendBlockInput(
             TaskGraph layer,

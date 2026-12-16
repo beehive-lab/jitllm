@@ -66,8 +66,92 @@ public record Qwen35Configuration(
         int contextLengthModel,
         int contextLength,
         float rmsNormEps,
-        float ropeTheta)
+        float ropeTheta,
+        int denseAttentionLimit)
         implements Configuration {
+
+    /** A model whose attention is dense over its whole context. */
+    public Qwen35Configuration(
+            String quantization,
+            int dim,
+            int hiddenDim,
+            int numberOfLayers,
+            int numberOfNextnLayers,
+            int numberOfHeads,
+            int numberOfKeyValueHeads,
+            int numberOfHeadsKey,
+            int numberOfHeadsValue,
+            int fullAttentionInterval,
+            int ssmConvKernel,
+            int ssmStateSize,
+            int ssmGroupCount,
+            int ssmTimeStepRank,
+            int ssmInnerSize,
+            int ropeDimensionCount,
+            int vocabularySize,
+            int contextLengthModel,
+            int contextLength,
+            float rmsNormEps,
+            float ropeTheta) {
+        this(
+                quantization,
+                dim,
+                hiddenDim,
+                numberOfLayers,
+                numberOfNextnLayers,
+                numberOfHeads,
+                numberOfKeyValueHeads,
+                numberOfHeadsKey,
+                numberOfHeadsValue,
+                fullAttentionInterval,
+                ssmConvKernel,
+                ssmStateSize,
+                ssmGroupCount,
+                ssmTimeStepRank,
+                ssmInnerSize,
+                ropeDimensionCount,
+                vocabularySize,
+                contextLengthModel,
+                contextLength,
+                rmsNormEps,
+                ropeTheta,
+                Integer.MAX_VALUE);
+    }
+
+    /**
+     * This configuration with attention dense only up to {@code limit} positions: Qwen4 chooses
+     * which positions to attend to past 2048.
+     */
+    public Qwen35Configuration withDenseAttentionLimit(int limit) {
+        return new Qwen35Configuration(
+                quantization,
+                dim,
+                hiddenDim,
+                numberOfLayers,
+                numberOfNextnLayers,
+                numberOfHeads,
+                numberOfKeyValueHeads,
+                numberOfHeadsKey,
+                numberOfHeadsValue,
+                fullAttentionInterval,
+                ssmConvKernel,
+                ssmStateSize,
+                ssmGroupCount,
+                ssmTimeStepRank,
+                ssmInnerSize,
+                ropeDimensionCount,
+                vocabularySize,
+                contextLengthModel,
+                contextLength,
+                rmsNormEps,
+                ropeTheta,
+                limit);
+    }
+
+    /** The most positions a dense attention kernel is asked to cover. */
+    public int denseAttentionContext() {
+        return Math.min(contextLength, denseAttentionLimit);
+    }
 
     @Override
     public String quantization() {
@@ -295,9 +379,9 @@ public record Qwen35Configuration(
                         + 2L * deltaNetKeyDim() // the split queries and keys
                         + deltaNetValueDim(); // the split values
         // The attention scores of the batched FP16 key/value path, a span per (row, head) over
-        // the context capacity rounded up to whole key tiles. Counted whether or not that path is
+        // the dense context rounded up to whole key tiles. Counted whether or not that path is
         // built: the prediction has to hold for the widest state this width can allocate.
-        perRow += (long) numberOfHeads() * attentionScoreKeys(contextLength());
+        perRow += (long) numberOfHeads() * attentionScoreKeys(denseAttentionContext());
         long bytes = perRow * batchSize * Float.BYTES;
         // The tensor-core attention's FP16 staging, per (16-query tile, head).
         bytes += 2L * attentionStageHalves(batchSize, numberOfHeads());

@@ -2747,8 +2747,12 @@ public class Qwen35BatchPrefillLayers
                     state.kvBlockStride);
         }
 
+        IntArray attentionRows =
+                frame() == null
+                        ? state.workspace.batchStartPosHolder
+                        : frame().denseRows(layerIndex, state.workspace.batchStartPosHolder);
         if (fragmentAttention(headDim)) {
-            appendFragmentAttention(layer, kvLayer);
+            appendFragmentAttention(layer, kvLayer, attentionRows);
         } else if (scoredAttention()) {
             // Each dot product once, kept in the state's score scratch for the two later passes.
             // The span stride is the context capacity the scratch was sized to. The warp form
@@ -2768,7 +2772,7 @@ public class Qwen35BatchPrefillLayers
                                 ? Qwen35BatchKernels::attentionBatchFP16PagedTensorCoreT32
                                 : Qwen35BatchKernels::attentionBatchFP16PagedTensorCoreT,
                         context,
-                        state.workspace.batchStartPosHolder,
+                        attentionRows,
                         state.workspace.wrapAttnQBatch,
                         state.workspace.wrapKeyCacheFP16,
                         state.workspace.wrapValueCacheFP16,
@@ -2783,7 +2787,7 @@ public class Qwen35BatchPrefillLayers
                         state.kvBlockStride,
                         wideTensorCoreAttention() ? TC32_LOCAL : ATTENTION_LOCAL,
                         state.workspace.wrapAttnScoresBatch,
-                        config.contextLength(),
+                        config.denseAttentionContext(),
                         state.workspace.wrapAttnStageFP16);
             } else {
                 layer.task(
@@ -2792,7 +2796,7 @@ public class Qwen35BatchPrefillLayers
                                 ? Qwen35BatchKernels::attentionBatchFP16PagedScoredWarp
                                 : Qwen35BatchKernels::attentionBatchFP16PagedScoredStagedWide,
                         context,
-                        state.workspace.batchStartPosHolder,
+                        attentionRows,
                         state.workspace.wrapAttnQBatch,
                         state.workspace.wrapKeyCacheFP16,
                         state.workspace.wrapValueCacheFP16,
@@ -2807,7 +2811,7 @@ public class Qwen35BatchPrefillLayers
                         state.kvBlockStride,
                         ATTENTION_LOCAL,
                         state.workspace.wrapAttnScoresBatch,
-                        config.contextLength());
+                        config.denseAttentionContext());
             }
         } else if (simdgroupAttention(headDim)) {
             // Eight queries of a head per workgroup, scores and value sums on SIMD-group matrices.
@@ -2815,7 +2819,7 @@ public class Qwen35BatchPrefillLayers
                     "attention",
                     Qwen35BatchPrefillSimdgroupAttentionKernels::attentionBatchFP16PagedHead256,
                     context,
-                    state.workspace.batchStartPosHolder,
+                    attentionRows,
                     state.workspace.wrapAttnQBatch,
                     state.workspace.wrapKeyCacheFP16,
                     state.workspace.wrapValueCacheFP16,
@@ -2833,7 +2837,7 @@ public class Qwen35BatchPrefillLayers
                     "attention",
                     Qwen35BatchKernels::attentionBatchFP16Paged,
                     context,
-                    state.workspace.batchStartPosHolder,
+                    attentionRows,
                     state.workspace.wrapAttnQBatch,
                     state.workspace.wrapKeyCacheFP16,
                     state.workspace.wrapValueCacheFP16,
@@ -2852,7 +2856,7 @@ public class Qwen35BatchPrefillLayers
                     "attention",
                     Qwen35BatchKernels::attentionBatchPaged,
                     context,
-                    state.workspace.batchStartPosHolder,
+                    attentionRows,
                     state.workspace.wrapAttnQBatch,
                     state.workspace.wrapKeyCache,
                     state.workspace.wrapValueCache,
@@ -2866,6 +2870,19 @@ public class Qwen35BatchPrefillLayers
                     state.kvBlockCfg,
                     state.kvBlockStride,
                     ATTENTION_LOCAL);
+        }
+
+        if (frame() != null) {
+            frame().appendSparseAttention(
+                            layer,
+                            context,
+                            layerIndex,
+                            new Qwen35LayerFrame.KeyValuePages(
+                                    state.workspace.batchStartPosHolder,
+                                    state.workspace.wrapBlockTable,
+                                    kvLayer,
+                                    state.kvBlockCfg,
+                                    state.kvBlockStride));
         }
 
         layer.task(
@@ -3489,7 +3506,7 @@ public class Qwen35BatchPrefillLayers
      * The fragment attention: the queries to FP16, one flash pass per (64-row block, head, key
      * share) over the paged cache, and the shares merged into {@code wrapXbBatch}.
      */
-    private void appendFragmentAttention(TaskGraph layer, int kvLayer) {
+    private void appendFragmentAttention(TaskGraph layer, int kvLayer, IntArray rows) {
         int heads = config.numberOfHeads();
         int qDim = heads * 256;
         int splits = FRAGMENT_ATTENTION_SPLITS;
@@ -3511,7 +3528,7 @@ public class Qwen35BatchPrefillLayers
                 "attn_vtail",
                 FragmentAttentionKernels::zeroPagedValueTail,
                 context,
-                state.workspace.batchStartPosHolder,
+                rows,
                 state.workspace.wrapValueCacheFP16,
                 kvLayer,
                 config.kvDim(),
@@ -3522,7 +3539,7 @@ public class Qwen35BatchPrefillLayers
                 "attention",
                 FragmentAttentionKernels::flashHead256Paged,
                 context,
-                state.workspace.batchStartPosHolder,
+                rows,
                 fragmentQueries,
                 state.workspace.wrapKeyCacheFP16,
                 state.workspace.wrapValueCacheFP16,
@@ -3543,7 +3560,7 @@ public class Qwen35BatchPrefillLayers
                 "attn_combine",
                 FragmentAttentionKernels::combineFloat,
                 context,
-                state.workspace.batchStartPosHolder,
+                rows,
                 fragmentPartialO,
                 fragmentPartialML,
                 state.workspace.wrapXbBatch,
@@ -3567,7 +3584,7 @@ public class Qwen35BatchPrefillLayers
         return scoredAttention()
                 && state.workspace.wrapAttnStageFP16 != null
                 && Qwen35BatchKernels.attentionTensorCoreEligible(
-                        headDim, ATTENTION_LOCAL, batchSize, config.contextLength())
+                        headDim, ATTENTION_LOCAL, batchSize, config.denseAttentionContext())
                 && TensorCoreSupport.isTensorCoreCapableBackend();
     }
 

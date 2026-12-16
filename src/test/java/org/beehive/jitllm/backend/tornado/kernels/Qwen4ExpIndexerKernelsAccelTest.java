@@ -33,7 +33,9 @@ import uk.ac.manchester.tornado.api.TaskGraph;
 import uk.ac.manchester.tornado.api.TornadoExecutionPlan;
 import uk.ac.manchester.tornado.api.WorkerGrid1D;
 import uk.ac.manchester.tornado.api.enums.DataTransferMode;
+import uk.ac.manchester.tornado.api.types.HalfFloat;
 import uk.ac.manchester.tornado.api.types.arrays.FloatArray;
+import uk.ac.manchester.tornado.api.types.arrays.HalfFloatArray;
 import uk.ac.manchester.tornado.api.types.arrays.IntArray;
 
 /** The qwen4exp indexer's kernels against a host reference in position order. */
@@ -339,5 +341,141 @@ public class Qwen4ExpIndexerKernelsAccelTest {
         }
         assertEquals(want[0], scores.get(0), 1e-3);
         assertEquals(want[1], scores.get(1), 1e-3);
+    }
+
+    /**
+     * A chunk whose first rows attend densely: each later row's table is the one its own position
+     * selects, and its attention is the softmax over exactly those positions.
+     */
+    @Test
+    public void aChunkSelectsAndAttendsRowByRow() throws Exception {
+        int rows = 24;
+        int dense = 5;
+        int start = 59;
+        int budget = 8;
+        int heads = 4;
+        int kvMul = 2;
+        int kvDim = 2 * 256;
+        int layer = 1;
+        int blocks = 24;
+        int pages = 6;
+        FloatArray scores = new FloatArray(rows * blocks);
+        for (int i = 0; i < scores.getSize(); i++) {
+            scores.set(i, Math.max(0f, (float) Math.floor(random.nextGaussian() * 6)));
+        }
+        IntArray blockTable = IntArray.fromElements(3, 0, 5, 1, 4, 2);
+        // The last two rows are padding.
+        IntArray chunk = IntArray.fromElements(start, rows - 2, 0);
+        IntArray denseInfo = IntArray.fromElements(start, dense, 0);
+        IntArray table = new IntArray(rows * (budget + 1));
+        IntArray selected = new IntArray(rows);
+        int stride = KV_LAYERS * KV_BLOCK * kvDim;
+        HalfFloatArray keys = new HalfFloatArray(pages * stride);
+        HalfFloatArray values = new HalfFloatArray(pages * stride);
+        for (int i = 0; i < keys.getSize(); i++) {
+            keys.set(i, new HalfFloat((float) random.nextGaussian()));
+            values.set(i, new HalfFloat((float) random.nextGaussian()));
+        }
+        FloatArray q = floats(rows * heads * 256, 1);
+        FloatArray out = new FloatArray(rows * heads * 256);
+        out.init(-7f);
+        TaskGraph graph =
+                new TaskGraph("index")
+                        .transferToDevice(
+                                DataTransferMode.EVERY_EXECUTION,
+                                scores,
+                                chunk,
+                                denseInfo,
+                                blockTable,
+                                table,
+                                selected,
+                                q,
+                                keys,
+                                values,
+                                out)
+                        .task(
+                                "select",
+                                Qwen4ExpIndexerKernels::selectBatch,
+                                new KernelContext(),
+                                scores,
+                                chunk,
+                                denseInfo,
+                                blockTable,
+                                table,
+                                selected,
+                                RATIO,
+                                budget,
+                                blocks,
+                                layer,
+                                kvDim,
+                                KV_BLOCK | (pages << 16),
+                                stride)
+                        .task(
+                                "attention",
+                                Qwen4ExpIndexerKernels::attentionBatch,
+                                new KernelContext(),
+                                chunk,
+                                denseInfo,
+                                q,
+                                keys,
+                                values,
+                                table,
+                                selected,
+                                out,
+                                heads,
+                                256,
+                                kvDim,
+                                kvMul,
+                                RATIO,
+                                budget)
+                        .transferToHost(DataTransferMode.EVERY_EXECUTION, table, selected, out);
+        int local = Qwen4ExpIndexerKernels.LOCAL;
+        GridScheduler scheduler = new GridScheduler();
+        scheduler.addWorkerGrid("index.select", grid(rows * local, local));
+        scheduler.addWorkerGrid("index.attention", grid(rows * heads * 32, 32));
+        try (TornadoExecutionPlan plan = new TornadoExecutionPlan(graph.snapshot())) {
+            plan.withGridScheduler(scheduler).execute();
+        }
+        for (int b = 0; b < rows; b++) {
+            if (b < dense || b >= rows - 2) {
+                assertEquals("row " + b + " is not this kernel's", -7f, out.get(b * heads * 256), 0f);
+                continue;
+            }
+            FloatArray own = new FloatArray(blocks);
+            for (int i = 0; i < blocks; i++) {
+                own.set(i, scores.get(b * blocks + i));
+            }
+            int[] want = expected(own, start + b, budget, layer, blockTable);
+            for (int i = 0; i < want.length - 1; i++) {
+                assertEquals("row " + b + " block " + i, want[i], table.get(b * (budget + 1) + i));
+            }
+            int positions = want[want.length - 1] + 1;
+            assertEquals(positions - 1, selected.get(b));
+            for (int h = 0; h < heads; h++) {
+                int qAt = (b * heads + h) * 256;
+                double[] score = new double[positions];
+                double max = Double.NEGATIVE_INFINITY;
+                for (int p = 0; p < positions; p++) {
+                    int at = (want[p / RATIO] * RATIO + p % RATIO) * kvDim + h / kvMul * 256;
+                    for (int i = 0; i < 256; i++) {
+                        score[p] += q.get(qAt + i) * (double) keys.get(at + i).getFloat32() / 16;
+                    }
+                    max = Math.max(max, score[p]);
+                }
+                double total = 0;
+                double[] sum = new double[256];
+                for (int p = 0; p < positions; p++) {
+                    int at = (want[p / RATIO] * RATIO + p % RATIO) * kvDim + h / kvMul * 256;
+                    double e = Math.exp(score[p] - max);
+                    total += e;
+                    for (int i = 0; i < 256; i++) {
+                        sum[i] += e * values.get(at + i).getFloat32();
+                    }
+                }
+                for (int i = 0; i < 256; i++) {
+                    assertEquals("row " + b + " head " + h, sum[i] / total, out.get(qAt + i), 1e-4);
+                }
+            }
+        }
     }
 }

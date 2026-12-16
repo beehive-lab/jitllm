@@ -459,6 +459,18 @@ public final class TornadoWorkspace {
     public IntArray wrapIndexTable;
     public IntArray wrapIndexSelected;
 
+    /**
+     * Their twins a chunk wide, and {@code [first position, rows, slot]} of the chunk's leading
+     * rows that still attend densely, staged with every chunk.
+     */
+    public FloatArray wrapIndexQueryBatch;
+
+    public FloatArray wrapIndexKeyBatch;
+    public FloatArray wrapIndexScoresBatch;
+    public IntArray wrapIndexTableBatch;
+    public IntArray wrapIndexSelectedBatch;
+    public IntArray wrapIndexDenseRows;
+
     public FloatArray wrapHcResidualBatch;
     public FloatArray wrapHcNormedBatch;
     public FloatArray wrapHcLowBatch;
