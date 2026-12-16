@@ -52,6 +52,7 @@ public class Qwen35NarrowAllocationAccelTest {
 
     static {
         System.setProperty("tornado.print.bytecodes", "True");
+        System.setProperty("tornado.print.bytecodes.style", "legacy");
     }
 
     private static final Pattern ANSI = Pattern.compile("\u001B\\[[0-9;]*m");
