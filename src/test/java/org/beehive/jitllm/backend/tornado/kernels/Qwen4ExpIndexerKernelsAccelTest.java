@@ -438,7 +438,8 @@ public class Qwen4ExpIndexerKernelsAccelTest {
         }
         for (int b = 0; b < rows; b++) {
             if (b < dense || b >= rows - 2) {
-                assertEquals("row " + b + " is not this kernel's", -7f, out.get(b * heads * 256), 0f);
+                assertEquals(
+                        "row " + b + " is not this kernel's", -7f, out.get(b * heads * 256), 0f);
                 continue;
             }
             FloatArray own = new FloatArray(blocks);

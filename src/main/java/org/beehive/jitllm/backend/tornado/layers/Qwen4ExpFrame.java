@@ -23,8 +23,8 @@ import java.util.function.UnaryOperator;
 import org.beehive.jitllm.backend.tornado.kernels.Glm5NextBatchKernels;
 import org.beehive.jitllm.backend.tornado.kernels.Glm5NextKernels;
 import org.beehive.jitllm.backend.tornado.kernels.Qwen4ExpIndexerKernels;
-import org.beehive.jitllm.backend.tornado.scheduling.WorkerGridFactory;
 import org.beehive.jitllm.backend.tornado.kernels.Qwen4ExpKernels;
+import org.beehive.jitllm.backend.tornado.scheduling.WorkerGridFactory;
 import org.beehive.jitllm.backend.tornado.tensor.TornadoTensor;
 import org.beehive.jitllm.backend.tornado.workspace.TornadoWorkspace;
 import org.beehive.jitllm.inference.weights.tornado.Qwen4ExpTornadoWeights;
@@ -769,23 +769,26 @@ public final class Qwen4ExpFrame implements Qwen35LayerFrame {
         if (indexBlocks == 0) {
             return frame;
         }
-        Object[] index = batch ? new Object[] {
-            ws.wrapIndexQueryBatch,
-            ws.wrapIndexKeyBatch,
-            ws.wrapIndexRing,
-            ws.wrapIndexBlockKeys,
-            ws.wrapIndexScoresBatch,
-            ws.wrapIndexTableBatch,
-            ws.wrapIndexSelectedBatch
-        } : new Object[] {
-            ws.wrapIndexQuery,
-            ws.wrapIndexKey,
-            ws.wrapIndexRing,
-            ws.wrapIndexBlockKeys,
-            ws.wrapIndexScores,
-            ws.wrapIndexTable,
-            ws.wrapIndexSelected
-        };
+        Object[] index =
+                batch
+                        ? new Object[] {
+                            ws.wrapIndexQueryBatch,
+                            ws.wrapIndexKeyBatch,
+                            ws.wrapIndexRing,
+                            ws.wrapIndexBlockKeys,
+                            ws.wrapIndexScoresBatch,
+                            ws.wrapIndexTableBatch,
+                            ws.wrapIndexSelectedBatch
+                        }
+                        : new Object[] {
+                            ws.wrapIndexQuery,
+                            ws.wrapIndexKey,
+                            ws.wrapIndexRing,
+                            ws.wrapIndexBlockKeys,
+                            ws.wrapIndexScores,
+                            ws.wrapIndexTable,
+                            ws.wrapIndexSelected
+                        };
         Object[] all = java.util.Arrays.copyOf(frame, frame.length + index.length);
         System.arraycopy(index, 0, all, frame.length, index.length);
         return all;
@@ -813,9 +816,7 @@ public final class Qwen4ExpFrame implements Qwen35LayerFrame {
     @Override
     public Object[] persisted() {
         if (indexBlocks > 0) {
-            return new Object[] {
-                residual, pleHistory, ws.wrapIndexRing, ws.wrapIndexBlockKeys
-            };
+            return new Object[] {residual, pleHistory, ws.wrapIndexRing, ws.wrapIndexBlockKeys};
         }
         return new Object[] {residual, pleHistory};
     }

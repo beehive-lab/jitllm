@@ -19,15 +19,15 @@ package org.beehive.jitllm.backend.tornado.kernels;
 
 import uk.ac.manchester.tornado.api.KernelContext;
 import uk.ac.manchester.tornado.api.math.TornadoMath;
-import uk.ac.manchester.tornado.api.types.vectors.Half2;
 import uk.ac.manchester.tornado.api.types.arrays.FloatArray;
 import uk.ac.manchester.tornado.api.types.arrays.HalfFloatArray;
 import uk.ac.manchester.tornado.api.types.arrays.IntArray;
+import uk.ac.manchester.tornado.api.types.vectors.Half2;
 
 // @formatter:off
 /**
- * {@code qwen4exp}'s block-sparse attention indexer: which blocks of {@code
- * ratio} positions the token attends to, written as a block table the paged attention kernels read.
+ * {@code qwen4exp}'s block-sparse attention indexer: which blocks of {@code ratio} positions the
+ * token attends to, written as a block table the paged attention kernels read.
  *
  * <p>Example: at position 9000 with a ratio of 4 and a budget of 512 blocks, 2250 blocks are
  * complete. The 512 of highest score and the incomplete block go into the table in position order,
@@ -62,8 +62,8 @@ public final class Qwen4ExpIndexerKernels {
     // @formatter:off
     /**
      * Stores the token's raw key in the layer's ring of {@code ratio} rows and, when it completes a
-     * block, writes the block's key: the mean of the ring, RMS-normalized and rotated at the block's
-     * first position. One workgroup of {@link #LOCAL} lanes.
+     * block, writes the block's key: the mean of the ring, RMS-normalized and rotated at the
+     * block's first position. One workgroup of {@link #LOCAL} lanes.
      */
     // @formatter:on
     public static void blockKey(
@@ -206,17 +206,17 @@ public final class Qwen4ExpIndexerKernels {
 
     // @formatter:off
     /**
-     * The token's attention as a paged sequence of its own: {@code table} lists the chosen blocks in
-     * position order and then the incomplete one, and {@code selected} holds {@code [positions - 1,
-     * 0]}, the position holder of a sequence that long.
+     * The token's attention as a paged sequence of its own: {@code table} lists the chosen blocks
+     * in position order and then the incomplete one, and {@code selected} holds {@code [positions -
+     * 1, 0]}, the position holder of a sequence that long.
      *
      * <p>The table counts in blocks of {@code ratio} positions of this layer, {@code ratio * kvDim}
      * elements each, so the attention kernels read it with a block size of {@code ratio}, a block
      * stride of {@code ratio * kvDim} and layer 0.
      *
      * <p>A bisection finds the score that {@code budget} blocks reach; blocks above it are chosen,
-     * and those that tie on it are taken in block order. One workgroup of {@link #LOCAL} lanes, each
-     * over its own run of blocks, so that a prefix sum gives each lane its place in the table.
+     * and those that tie on it are taken in block order. One workgroup of {@link #LOCAL} lanes,
+     * each over its own run of blocks, so that a prefix sum gives each lane its place in the table.
      */
     // @formatter:on
     public static void select(
@@ -373,11 +373,13 @@ public final class Qwen4ExpIndexerKernels {
         if (tid == 0) {
             if (tail > 0) {
                 int phys = blockTable.get(slotBlocks + complete / perBlock);
-                table.set(tableOffset + chosen, phys * perStride + layerOffset + complete % perBlock);
+                table.set(
+                        tableOffset + chosen, phys * perStride + layerOffset + complete % perBlock);
             }
             selected.set(tableOffset / (budget + 1), chosen * ratio + tail - 1);
         }
     }
+
     // ── a chunk of rows ───────────────────────────────────────────────────────
 
     /*
@@ -614,8 +616,9 @@ public final class Qwen4ExpIndexerKernels {
     // @formatter:off
     /**
      * Attention of every selecting row over the positions of its own table, a warp per (row, head):
-     * {@code TransformerPagedKvKernels.processHeadsFlashAttentionSplitKVFP16PagedWarp} unsplit. Each
-     * lane holds eight elements of a 256-wide head and runs the online softmax over the positions.
+     * {@code TransformerPagedKvKernels.processHeadsFlashAttentionSplitKVFP16PagedWarp} unsplit.
+     * Each lane holds eight elements of a 256-wide head and runs the online softmax over the
+     * positions.
      */
     // @formatter:on
     public static void attentionBatch(

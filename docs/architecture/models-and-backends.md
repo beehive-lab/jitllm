@@ -410,6 +410,12 @@ Recorded external limitations, each with its named cause:
   `-Djitllm.qwen4exp.stageExperts=false` binds them whole). Bound whole, the 19 GiB of weights do
   not stay resident on a 24 GiB Mac and are read from disk every token (0.15 tok/s on an M4 Pro);
   staged, it decodes 11-14 tok/s.
+- **Qwen4 (`qwen4exp`) past 2048 tokens** — its full-attention layers then attend to 512 chosen
+  blocks of 4 positions and the open block, as the model was trained to (`Qwen4ExpIndexerKernels`).
+  Decode runs the usual paged attention kernels over a block table of the chosen blocks. In a
+  batched prefill the rows up to position 2048 keep the dense kernel and the later ones attend row
+  by row, which needs the FP16 key/value cache. The memory preflight does not count the index
+  arrays (about 60 MB at a context of 32768 and a chunk of 512).
 - **Gemma 4 Q4_0 batched prefill on Metal** — refused by `BatchPrefillSupport`: the Metal
   SIMD-group projections decode Q8_0 blocks for this family, and the Q4_0 file also carries
   Q4_1 tensors. The tensor-core kernels (`gemmMMAQKV` and siblings) remain CUDA-only:

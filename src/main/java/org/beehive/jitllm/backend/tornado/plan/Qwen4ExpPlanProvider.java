@@ -34,8 +34,8 @@ import org.beehive.jitllm.runtime.tensor.DataType;
 /**
  * The {@code qwen4exp} plan components: {@code qwen35moe}'s layers inside hyper-connections. The
  * trunk projections are Q8_0 or Q5_K/Q6_K, the experts IQ4_XS or a K-quant, the hyper-connection
- * projections Q8_0/Q6_K/F16; the quantized self-attention runs dense, which it is exactly up to its
- * top-k, so the context is held to that.
+ * projections Q8_0/Q6_K/F16. Self-attention runs dense up to the indexer's top-k, and past it over
+ * the positions the indexer chooses ({@code Qwen4ExpIndexerKernels}).
  */
 public final class Qwen4ExpPlanProvider implements TornadoPlanProvider {
 
