@@ -28,11 +28,15 @@ import org.beehive.jitllm.backend.tornado.layers.Qwen4ExpFrame;
 import org.beehive.jitllm.backend.tornado.layers.Qwen4ExpLogitsLayer;
 import org.beehive.jitllm.backend.tornado.layers.Qwen4ExpPrefillStaging;
 import org.beehive.jitllm.backend.tornado.scheduling.SchedulerDetectionService;
+import org.beehive.jitllm.backend.tornado.tensor.TornadoTensor;
+import org.beehive.jitllm.backend.tornado.workspace.TornadoWorkspace;
 import org.beehive.jitllm.inference.state.Qwen4ExpState;
+import org.beehive.jitllm.inference.weights.Qwen35ExpertWeights;
 import org.beehive.jitllm.inference.weights.tornado.Qwen4ExpTornadoWeights;
 import org.beehive.jitllm.model.Model;
 import org.beehive.jitllm.model.qwen35.Qwen35Configuration;
 import org.beehive.jitllm.model.qwen4exp.Qwen4Exp;
+import uk.ac.manchester.tornado.api.types.arrays.TornadoNativeArray;
 
 /**
  * The {@code qwen4exp} plan components: {@code qwen35moe}'s layer graphs with the hyper-connection
@@ -85,11 +89,46 @@ public final class Qwen4ExpPlanComponents extends Qwen35MoePlanComponents {
                         weights.experts(),
                         layers,
                         weights.residentBytes,
+                        reservedBytes(),
                         model.experts().count(),
                         model.experts().used());
         return staged == null
                 ? null
                 : new Qwen4ExpExpertStaging(weights.experts(), model.experts(), staged);
+    }
+
+    /**
+     * What the plan keeps on the device besides weights and fixed workspace: the key/value cache,
+     * the attention index and, in a batched plan, the prefill copy of one staged layer's experts.
+     */
+    private long reservedBytes() {
+        TornadoWorkspace ws = state.workspace;
+        long bytes = 0;
+        for (TornadoNativeArray array :
+                new TornadoNativeArray[] {
+                    ws.wrapKeyCache,
+                    ws.wrapValueCache,
+                    ws.wrapKeyCacheFP16,
+                    ws.wrapValueCacheFP16,
+                    ws.wrapIndexBlockKeys,
+                    ws.wrapIndexScoresBatch
+                }) {
+            bytes += array == null ? 0 : array.getNumBytesOfSegment();
+        }
+        if (ws.batchStartPosHolder != null) {
+            Qwen35ExpertWeights<TornadoTensor> experts = weights.experts();
+            long largest = 0;
+            for (int l = 0; l < config().numberOfLayers(); l++) {
+                largest =
+                        Math.max(
+                                largest,
+                                Qwen4ExpExpertStaging.bytes(experts.gateExperts()[l])
+                                        + Qwen4ExpExpertStaging.bytes(experts.upExperts()[l])
+                                        + Qwen4ExpExpertStaging.bytes(experts.downExperts()[l]));
+            }
+            bytes += largest;
+        }
+        return bytes;
     }
 
     private Qwen4ExpPrefillStaging prefillStaging;
@@ -108,6 +147,7 @@ public final class Qwen4ExpPlanComponents extends Qwen35MoePlanComponents {
                                 weights.experts(),
                                 config().numberOfLayers(),
                                 weights.residentBytes,
+                                reservedBytes(),
                                 model.experts().count(),
                                 model.experts().used());
                 if (staged != null) {

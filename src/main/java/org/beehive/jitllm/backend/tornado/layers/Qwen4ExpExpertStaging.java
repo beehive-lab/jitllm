@@ -17,13 +17,23 @@
  */
 package org.beehive.jitllm.backend.tornado.layers;
 
+import java.io.EOFException;
+import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import org.beehive.jitllm.auxiliary.Parallel;
 import org.beehive.jitllm.backend.tornado.plan.UnifiedMemoryWeights;
 import org.beehive.jitllm.backend.tornado.tensor.TornadoTensor;
 import org.beehive.jitllm.inference.weights.Qwen35ExpertWeights;
 import org.beehive.jitllm.model.qwen35moe.Qwen35Experts;
+import org.beehive.jitllm.runtime.memory.MappedWeightFiles;
 import uk.ac.manchester.tornado.api.runtime.TornadoRuntimeProvider;
 import uk.ac.manchester.tornado.api.types.arrays.ByteArray;
 import uk.ac.manchester.tornado.api.types.arrays.IntArray;
@@ -52,8 +62,9 @@ public final class Qwen4ExpExpertStaging {
     public static final String RESIDENT_LAYERS = "jitllm.qwen4exp.residentExpertLayers";
 
     /**
-     * What the budget leaves free on the device besides the weights: the workspace, the key/value
-     * cache and the system's own margin. llama.cpp's fit keeps 1 GiB free.
+     * What the budget leaves free on the device besides the weights and what {@link #stagedLayers}
+     * is told is reserved: the workspace and the system's own margin. llama.cpp's fit keeps 1 GiB
+     * free.
      */
     private static final long MARGIN = 3L << 29;
 
@@ -86,6 +97,8 @@ public final class Qwen4ExpExpertStaging {
 
     /** Per staged layer: expert to slot, least recently used first. */
     private final java.util.LinkedHashMap<Integer, Integer>[] cached;
+
+    private final Map<Path, FileChannel> files = new ConcurrentHashMap<>();
 
     /**
      * Whether a plan stages its experts: on a device that shares memory with the host, unless
@@ -237,21 +250,49 @@ public final class Qwen4ExpExpertStaging {
         return slotOfSelected[layer];
     }
 
+    // @formatter:off
+    /**
+     * One expert of {@code source} into {@code slot}. Read from the file rather than copied from
+     * its mapping: from memory the two cost the same, but after a long prefill the staged layers'
+     * pages are gone, and a copy then takes one page fault at a time, 12 ms a token where reads
+     * take 4 (M4 Pro, Qwen4-35B-A3B).
+     */
+    // @formatter:on
     private void copy(TornadoTensor source, ByteArray pool, int expert, int slot) {
         long stride = stride(source);
-        MemorySegment.copy(
-                source.asByteArray().getSegment(),
-                expert * stride,
-                pool.getSegment(),
-                slot * stride,
-                stride);
+        MemorySegment experts = source.asByteArray().getSegment();
+        MappedWeightFiles.Range range = MappedWeightFiles.of(experts.address());
+        if (range == null) {
+            MemorySegment.copy(experts, expert * stride, pool.getSegment(), slot * stride, stride);
+            return;
+        }
+        ByteBuffer target = pool.getSegment().asSlice(slot * stride, stride).asByteBuffer();
+        long start = range.offset() + expert * stride;
+        try {
+            FileChannel channel = files.computeIfAbsent(range.path(), Qwen4ExpExpertStaging::open);
+            while (target.hasRemaining()) {
+                if (channel.read(target, start + target.position()) < 0) {
+                    throw new EOFException(range.path() + " ends inside an expert");
+                }
+            }
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+    }
+
+    private static FileChannel open(Path path) {
+        try {
+            return FileChannel.open(path, StandardOpenOption.READ);
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
     }
 
     private long stride(TornadoTensor perExperts) {
         return perExperts.asByteArray().getSegment().byteSize() / count;
     }
 
-    private static long bytes(TornadoTensor t) {
+    public static long bytes(TornadoTensor t) {
         return t.asByteArray().getSegment().byteSize();
     }
 
@@ -266,14 +307,20 @@ public final class Qwen4ExpExpertStaging {
      * while they fit the device's memory with the tensors that are always mapped ({@code
      * residentBytes}), and the rest are staged. {@code null} when every layer fits.
      *
-     * <p>Example: on a 24 GiB M4 Pro the device reports 17.8 GB, the rest of Qwen4-35B-A3B takes
-     * about 2.4 GiB and a layer's experts 0.42 GiB, so about 33 of 40 layers stay resident.
+     * <p>{@code reservedBytes} is what else the plan keeps on the device and can size: the
+     * key/value cache, the attention index and the prefill copy of a staged layer. One layer too
+     * many does not fail, it makes Metal wire and unwire memory all the time: at a context of 8328,
+     * 33 resident layers decode Qwen4-35B-A3B at 4 tok/s and 31 at 22.
+     *
+     * <p>Example: on a 24 GiB M4 Pro the device reports 17.8 GiB, the rest of Qwen4-35B-A3B takes
+     * 2.3 GiB and a layer's experts 0.41 GiB, so 31 or 32 of 40 layers stay resident.
      */
     // @formatter:on
     public static boolean[] stagedLayers(
             Qwen35ExpertWeights<TornadoTensor> tensors,
             int layers,
             long residentBytes,
+            long reservedBytes,
             int experts,
             int used) {
         int resident = 0;
@@ -286,7 +333,8 @@ public final class Qwen4ExpExpertStaging {
                                     .getDefaultDevice()
                                     .getMaxGlobalMemory()
                             - MARGIN
-                            - residentBytes;
+                            - residentBytes
+                            - reservedBytes;
             // Every layer staged first, then layers made resident from the front while the budget
             // holds: a resident layer gives up its slots and maps its whole experts.
             long[] whole = new long[layers];
