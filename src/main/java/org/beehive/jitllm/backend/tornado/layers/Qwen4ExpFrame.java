@@ -20,6 +20,9 @@ package org.beehive.jitllm.backend.tornado.layers;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.function.UnaryOperator;
+import org.beehive.jitllm.backend.tornado.kernels.Glm5NextKernels;
+import org.beehive.jitllm.backend.tornado.kernels.Qwen4ExpIndexerKernels;
+import org.beehive.jitllm.backend.tornado.scheduling.WorkerGridFactory;
 import org.beehive.jitllm.backend.tornado.kernels.Qwen4ExpKernels;
 import org.beehive.jitllm.backend.tornado.tensor.TornadoTensor;
 import org.beehive.jitllm.backend.tornado.workspace.TornadoWorkspace;
@@ -80,6 +83,17 @@ public final class Qwen4ExpFrame implements Qwen35LayerFrame {
     private final FloatArray pleNormalized;
     private final FloatArray pleHistory;
 
+    private final Qwen35Configuration config;
+
+    /** Holds the sparse attention's arrays, {@code wrapIndex*}; null in a dense plan. */
+    private final TornadoWorkspace ws;
+
+    /** Each layer's place among the sparse ones, or -1. */
+    private final int[] sparseIndex;
+
+    /** Blocks a layer's index keys have room for; 0 in a dense plan. */
+    private final int indexBlocks;
+
     /** The single-token frame. */
     public static Qwen4ExpFrame token(
             TornadoWorkspace ws,
@@ -106,7 +120,8 @@ public final class Qwen4ExpFrame implements Qwen35LayerFrame {
                 ws.wrapPleQuery,
                 ws.wrapPleGated,
                 ws.wrapPleNormalized,
-                ws.wrapPleHistory);
+                ws.wrapPleHistory,
+                ws);
     }
 
     /** The frame of a chunk {@code rows} wide. */
@@ -136,7 +151,8 @@ public final class Qwen4ExpFrame implements Qwen35LayerFrame {
                 ws.wrapPleQueryBatch,
                 ws.wrapPleGatedBatch,
                 ws.wrapPleNormalizedBatch,
-                ws.wrapPleHistory);
+                ws.wrapPleHistory,
+                ws);
     }
 
     private Qwen4ExpFrame(
@@ -159,7 +175,8 @@ public final class Qwen4ExpFrame implements Qwen35LayerFrame {
             FloatArray pleQuery,
             FloatArray pleGated,
             FloatArray pleNormalized,
-            FloatArray pleHistory) {
+            FloatArray pleHistory,
+            TornadoWorkspace ws) {
         if (residual == null || (batch && blockInput == null)) {
             throw new IllegalStateException("qwen4exp device scratch was not allocated");
         }
@@ -184,6 +201,15 @@ public final class Qwen4ExpFrame implements Qwen35LayerFrame {
         this.pleGated = pleGated;
         this.pleNormalized = pleNormalized;
         this.pleHistory = pleHistory;
+        this.config = config;
+        this.ws = ws;
+        int[] dense = new int[config.numberOfLayers()];
+        int next = 0;
+        for (int l = 0; l < dense.length; l++) {
+            dense[l] = hp.isSparseAttention(l) ? next++ : -1;
+        }
+        this.sparseIndex = dense;
+        this.indexBlocks = ws.wrapIndexScores == null ? 0 : ws.wrapIndexScores.getSize();
     }
 
     private int hc() {
@@ -245,6 +271,123 @@ public final class Qwen4ExpFrame implements Qwen35LayerFrame {
                 eps,
                 info,
                 Qwen4ExpTasks.normLocal(batch));
+    }
+
+    /** Whether layer {@code layerIndex} chooses the positions it attends to. */
+    private boolean selects(int layerIndex) {
+        return !batch && weights.indexer[layerIndex] != null;
+    }
+
+    @Override
+    public KeyValuePages appendSelection(
+            TaskGraph layer,
+            KernelContext context,
+            int layerIndex,
+            KeyValuePages cache,
+            UnaryOperator<String> tn) {
+        if (!selects(layerIndex)) {
+            return cache;
+        }
+        Qwen4ExpTornadoWeights.Indexer w = weights.indexer[layerIndex];
+        int headDim = hp.indexerHeadDim();
+        int heads = hp.indexerHeads();
+        int ratio = hp.compressRatio(layerIndex);
+        int budget = hp.indexerTopK() / ratio;
+        int kvDim = config.kvDim();
+        int keyOffset = sparseIndex[layerIndex] * indexBlocks * headDim;
+        int ringOffset = sparseIndex[layerIndex] * (ws.wrapIndexRing.getSize() / sparseLayers());
+        FloatArray re = weights.freq_cis_realFlat.asFloatArray();
+        FloatArray im = weights.freq_cis_imagFlat.asFloatArray();
+        layer.task(
+                tn.apply("index_key_proj"),
+                Glm5NextKernels::projectF32,
+                context,
+                blockInput,
+                w.key().asFloatArray(),
+                ws.wrapIndexKey,
+                dim,
+                headDim);
+        layer.task(
+                tn.apply("index_block_key"),
+                Qwen4ExpIndexerKernels::blockKey,
+                context,
+                ws.wrapIndexKey,
+                ws.wrapIndexRing,
+                w.keyNorm().asFloatArray(),
+                re,
+                im,
+                ws.wrapIndexBlockKeys,
+                cache.positionHolder(),
+                headDim,
+                ratio,
+                config.ropeDimensionCount(),
+                ringOffset,
+                keyOffset,
+                eps);
+        layer.task(
+                tn.apply("index_query_proj"),
+                Glm5NextKernels::projectF32,
+                context,
+                blockInput,
+                w.query().asFloatArray(),
+                ws.wrapIndexQuery,
+                dim,
+                heads * headDim);
+        layer.task(
+                tn.apply("index_query"),
+                Qwen4ExpIndexerKernels::query,
+                context,
+                ws.wrapIndexQuery,
+                w.queryNorm().asFloatArray(),
+                re,
+                im,
+                cache.positionHolder(),
+                heads,
+                headDim,
+                config.ropeDimensionCount(),
+                eps);
+        layer.task(
+                tn.apply("index_scores"),
+                Qwen4ExpIndexerKernels::scores,
+                context,
+                ws.wrapIndexQuery,
+                ws.wrapIndexBlockKeys,
+                ws.wrapIndexScores,
+                cache.positionHolder(),
+                heads,
+                headDim,
+                ratio,
+                budget,
+                keyOffset);
+        layer.task(
+                tn.apply("index_select"),
+                Qwen4ExpIndexerKernels::select,
+                context,
+                ws.wrapIndexScores,
+                cache.positionHolder(),
+                cache.blockTable(),
+                ws.wrapIndexTable,
+                ws.wrapIndexSelected,
+                ratio,
+                budget,
+                cache.layer(),
+                kvDim,
+                cache.blockCfg(),
+                cache.blockStride());
+        return new KeyValuePages(
+                ws.wrapIndexSelected,
+                ws.wrapIndexTable,
+                0,
+                ratio | ((budget + 1) << 16),
+                ratio * kvDim);
+    }
+
+    private int sparseLayers() {
+        int count = 0;
+        for (int index : sparseIndex) {
+            count = Math.max(count, index + 1);
+        }
+        return count;
     }
 
     @Override
@@ -439,6 +582,13 @@ public final class Qwen4ExpFrame implements Qwen35LayerFrame {
             tensors.add(w.up());
             tensors.add(w.inject());
         }
+        if (selects(layerIndex)) {
+            Qwen4ExpTornadoWeights.Indexer index = weights.indexer[layerIndex];
+            tensors.add(index.query().asFloatArray());
+            tensors.add(index.key().asFloatArray());
+            tensors.add(index.queryNorm().asFloatArray());
+            tensors.add(index.keyNorm().asFloatArray());
+        }
         if (pleAt(layerIndex)) {
             Qwen4ExpTornadoWeights.Ple ple = weights.ple;
             tensors.add(ple.key());
@@ -453,7 +603,7 @@ public final class Qwen4ExpFrame implements Qwen35LayerFrame {
 
     @Override
     public Object[] scratch() {
-        return new Object[] {
+        Object[] frame = {
             residual,
             normed,
             low,
@@ -466,6 +616,21 @@ public final class Qwen4ExpFrame implements Qwen35LayerFrame {
             pleNormalized,
             pleHistory
         };
+        if (batch || indexBlocks == 0) {
+            return frame;
+        }
+        Object[] index = {
+            ws.wrapIndexQuery,
+            ws.wrapIndexKey,
+            ws.wrapIndexRing,
+            ws.wrapIndexBlockKeys,
+            ws.wrapIndexScores,
+            ws.wrapIndexTable,
+            ws.wrapIndexSelected
+        };
+        Object[] all = java.util.Arrays.copyOf(frame, frame.length + index.length);
+        System.arraycopy(index, 0, all, frame.length, index.length);
+        return all;
     }
 
     @Override
@@ -481,6 +646,11 @@ public final class Qwen4ExpFrame implements Qwen35LayerFrame {
 
     @Override
     public Object[] persisted() {
+        if (!batch && indexBlocks > 0) {
+            return new Object[] {
+                residual, pleHistory, ws.wrapIndexRing, ws.wrapIndexBlockKeys
+            };
+        }
         return new Object[] {residual, pleHistory};
     }
 
@@ -532,6 +702,24 @@ public final class Qwen4ExpFrame implements Qwen35LayerFrame {
                 scheduler.addWorkerGrid(
                         prefix + p + "combine", Qwen4ExpTasks.elementwise(rows * hcDim()));
             }
+        }
+        if (selects(layerIndex)) {
+            int local = Qwen4ExpIndexerKernels.LOCAL;
+            int heads = hp.indexerHeads();
+            scheduler.addWorkerGrid(
+                    prefix + "index_key_proj",
+                    WorkerGridFactory.genericWorker(hp.indexerHeadDim() * 32, 32));
+            scheduler.addWorkerGrid(
+                    prefix + "index_query_proj",
+                    WorkerGridFactory.genericWorker(heads * hp.indexerHeadDim() * 32, 32));
+            scheduler.addWorkerGrid(
+                    prefix + "index_block_key", WorkerGridFactory.genericWorker(local, local));
+            scheduler.addWorkerGrid(
+                    prefix + "index_query", WorkerGridFactory.genericWorker(heads * local, local));
+            scheduler.addWorkerGrid(
+                    prefix + "index_scores", Qwen4ExpTasks.elementwise(indexBlocks));
+            scheduler.addWorkerGrid(
+                    prefix + "index_select", WorkerGridFactory.genericWorker(local, local));
         }
         if (pleAt(layerIndex)) {
             projectionGrid(

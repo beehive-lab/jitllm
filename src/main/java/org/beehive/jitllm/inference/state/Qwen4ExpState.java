@@ -122,7 +122,8 @@ public final class Qwen4ExpState extends Qwen35MoeState {
         this.indexerBlockKeys = new float[layers][];
         int maxBlocks = 1;
         for (int l = 0; l < layers; l++) {
-            if (hp.isSparseAttention(l)) {
+            // The device keeps its own (allocateIndexer).
+            if (hp.isSparseAttention(l) && workspace.wrapX == null) {
                 int blocks = context / hp.compressRatio(l) + 1;
                 indexerKeys[l] = new float[context * hp.indexerHeadDim()];
                 indexerBlockKeys[l] = new float[blocks * hp.indexerHeadDim()];
@@ -136,6 +137,7 @@ public final class Qwen4ExpState extends Qwen35MoeState {
 
         if (workspace.wrapX != null) {
             allocateDevice(workspace, dim, experts, hp);
+            allocateIndexer(workspace, config, hp);
             if (prefillBatchWidth > 1) {
                 allocateDeviceBatch(workspace, config, hp, prefillBatchWidth);
             }
@@ -164,6 +166,35 @@ public final class Qwen4ExpState extends Qwen35MoeState {
         ws.wrapQwen4SharedWeight = TornadoWorkspaces.floats(1);
         // [position, 1], staged with every token by Qwen4ExpDeviceStaging.
         ws.wrapQwen4TokenInfo = TornadoWorkspaces.ints(2);
+    }
+
+    /** The sparse attention's device arrays, where the context is long enough to need them. */
+    private static void allocateIndexer(
+            TornadoWorkspace ws, Configuration config, Qwen4ExpHyperparameters hp) {
+        int context = config.contextLength();
+        int sparse = 0;
+        int ratio = 0;
+        int blocks = 0;
+        for (int l = 0; l < config.numberOfLayers(); l++) {
+            if (hp.isSparseAttention(l)) {
+                sparse++;
+                ratio = Math.max(ratio, hp.compressRatio(l));
+                blocks = Math.max(blocks, context / hp.compressRatio(l));
+            }
+        }
+        if (sparse == 0 || context <= hp.indexerTopK()) {
+            return;
+        }
+        int headDim = hp.indexerHeadDim();
+        ws.wrapIndexQuery = TornadoWorkspaces.floats(hp.indexerHeads() * headDim);
+        ws.wrapIndexKey = TornadoWorkspaces.floats(headDim);
+        ws.wrapIndexRing = TornadoWorkspaces.floats(sparse * ratio * headDim);
+        ws.wrapIndexBlockKeys =
+                TornadoWorkspaces.floats(
+                        Math.toIntExact((long) sparse * (blocks + 1) * headDim));
+        ws.wrapIndexScores = TornadoWorkspaces.floats(blocks + 1);
+        ws.wrapIndexTable = TornadoWorkspaces.ints(hp.indexerTopK() / 2 + 1);
+        ws.wrapIndexSelected = TornadoWorkspaces.ints(2);
     }
 
     /** The same scratch a chunk wide, row-major. */

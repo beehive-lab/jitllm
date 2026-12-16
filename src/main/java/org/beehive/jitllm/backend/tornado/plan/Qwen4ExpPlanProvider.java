@@ -74,23 +74,6 @@ public final class Qwen4ExpPlanProvider implements TornadoPlanProvider {
     @Override
     public SingleTokenForwardPlanComponents components(DataType weights, State state, Model model) {
         Qwen4ExpState typed = PlanStates.expect(Qwen4ExpState.class, state, ID);
-        var hp = typed.hyperparameters;
-        int topK = hp.indexerTopK();
-        boolean sparse = false;
-        for (int l = 0; l < model.configuration().numberOfLayers(); l++) {
-            sparse |= hp.isSparseAttention(l);
-        }
-        if (sparse && model.configuration().contextLength() > topK) {
-            throw new UnsupportedOperationException(
-                    "qwen4exp on the accelerator runs its quantized self-attention dense, which is"
-                            + " exact only up to its top-k of "
-                            + topK
-                            + " keys; use a context of at most "
-                            + topK
-                            + " (-c "
-                            + topK
-                            + ")");
-        }
         return new Qwen4ExpPlanComponents(typed, model);
     }
 

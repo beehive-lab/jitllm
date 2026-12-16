@@ -1931,6 +1931,16 @@ public class Qwen35FFNLayers
         // the head width; the shared 128-wide split-KV kernel of the other families cannot take
         // this family's head.
         // @formatter:on
+        Qwen35LayerFrame.KeyValuePages pages =
+                new Qwen35LayerFrame.KeyValuePages(
+                        qwen35State.workspace.positionHolder,
+                        qwen35State.workspace.wrapBlockTable,
+                        kvLayer,
+                        qwen35State.kvBlockCfg,
+                        qwen35State.kvBlockStride);
+        if (frame() != null) {
+            pages = frame().appendSelection(layer, context, layerIndex, pages, this::tn);
+        }
         int splits = attentionSplits();
         if (splits > 1 && laneHead256Attention()) {
             // Phase 1 on Metal: several warps per (head, split), each streaming its own subset of
@@ -1949,11 +1959,11 @@ public class Qwen35FFNLayers
                         headDim,
                         kvDim,
                         config.kvMul(),
-                        qwen35State.workspace.positionHolder,
-                        kvLayer,
-                        qwen35State.workspace.wrapBlockTable,
-                        qwen35State.kvBlockCfg,
-                        qwen35State.kvBlockStride,
+                        pages.positionHolder(),
+                        pages.layer(),
+                        pages.blockTable(),
+                        pages.blockCfg(),
+                        pages.blockStride(),
                         splits);
             } else {
                 layer.task(
@@ -1969,11 +1979,11 @@ public class Qwen35FFNLayers
                         headDim,
                         kvDim,
                         config.kvMul(),
-                        qwen35State.workspace.positionHolder,
-                        kvLayer,
-                        qwen35State.workspace.wrapBlockTable,
-                        qwen35State.kvBlockCfg,
-                        qwen35State.kvBlockStride,
+                        pages.positionHolder(),
+                        pages.layer(),
+                        pages.blockTable(),
+                        pages.blockCfg(),
+                        pages.blockStride(),
                         splits);
             }
             layer.task(
@@ -2000,11 +2010,11 @@ public class Qwen35FFNLayers
                     headDim,
                     kvDim,
                     config.kvMul(),
-                    qwen35State.workspace.positionHolder,
-                    kvLayer,
-                    qwen35State.workspace.wrapBlockTable,
-                    qwen35State.kvBlockCfg,
-                    qwen35State.kvBlockStride,
+                    pages.positionHolder(),
+                    pages.layer(),
+                    pages.blockTable(),
+                    pages.blockCfg(),
+                    pages.blockStride(),
                     splits);
             // Phase 2: merge the per-head partials into wrapXb, where the per-head kernel would
             // have written directly.
@@ -2032,11 +2042,11 @@ public class Qwen35FFNLayers
                     headDim,
                     kvDim,
                     config.kvMul(),
-                    qwen35State.workspace.positionHolder,
-                    kvLayer,
-                    qwen35State.workspace.wrapBlockTable,
-                    qwen35State.kvBlockCfg,
-                    qwen35State.kvBlockStride);
+                    pages.positionHolder(),
+                    pages.layer(),
+                    pages.blockTable(),
+                    pages.blockCfg(),
+                    pages.blockStride());
         } else {
             layer.task(
                     tn("attention"),
@@ -2052,11 +2062,11 @@ public class Qwen35FFNLayers
                     headDim,
                     kvDim,
                     config.kvMul(),
-                    qwen35State.workspace.positionHolder,
-                    kvLayer,
-                    qwen35State.workspace.wrapBlockTable,
-                    qwen35State.kvBlockCfg,
-                    qwen35State.kvBlockStride);
+                    pages.positionHolder(),
+                    pages.layer(),
+                    pages.blockTable(),
+                    pages.blockCfg(),
+                    pages.blockStride());
         }
 
         // A logistic, not a SiLU: reusing the SwiGLU kernel would multiply by the gate twice.

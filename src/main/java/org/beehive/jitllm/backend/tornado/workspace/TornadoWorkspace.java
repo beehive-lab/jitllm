@@ -444,6 +444,21 @@ public final class TornadoWorkspace {
     /** {@code [position, 1]}: the single-token twin of {@link #batchStartPosHolder}. */
     public IntArray wrapQwen4TokenInfo;
 
+    /**
+     * Qwen4's block-sparse attention, only for a context longer than its indexer's top-k: the
+     * token's index query and raw key, per layer the raw keys of the open block and every complete
+     * block's key, the block scores, and the chosen positions as a block table with its position
+     * holder ({@code Qwen4ExpIndexerKernels}).
+     */
+    public FloatArray wrapIndexQuery;
+
+    public FloatArray wrapIndexKey;
+    public FloatArray wrapIndexRing;
+    public FloatArray wrapIndexBlockKeys;
+    public FloatArray wrapIndexScores;
+    public IntArray wrapIndexTable;
+    public IntArray wrapIndexSelected;
+
     public FloatArray wrapHcResidualBatch;
     public FloatArray wrapHcNormedBatch;
     public FloatArray wrapHcLowBatch;
