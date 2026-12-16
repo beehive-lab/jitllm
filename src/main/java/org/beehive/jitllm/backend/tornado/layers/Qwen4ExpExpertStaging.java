@@ -252,17 +252,17 @@ public final class Qwen4ExpExpertStaging {
 
     // @formatter:off
     /**
-     * One expert of {@code source} into {@code slot}. Read from the file rather than copied from
-     * its mapping: from memory the two cost the same, but after a long prefill the staged layers'
-     * pages are gone, and a copy then takes one page fault at a time, 12 ms a token where reads
-     * take 4 (M4 Pro, Qwen4-35B-A3B).
+     * One expert of {@code source} into {@code slot}: copied from the mapping when its pages are in
+     * memory, and otherwise read from the file. Measured on an M4 Pro with Qwen4-35B-A3B, an expert
+     * in memory takes 0.05 ms to copy and 0.3 ms to read, and one that is not takes about 1 ms to
+     * copy, a page fault at a time.
      */
     // @formatter:on
     private void copy(TornadoTensor source, ByteArray pool, int expert, int slot) {
         long stride = stride(source);
         MemorySegment experts = source.asByteArray().getSegment();
         MappedWeightFiles.Range range = MappedWeightFiles.of(experts.address());
-        if (range == null) {
+        if (range == null || experts.asSlice(expert * stride, stride).isLoaded()) {
             MemorySegment.copy(experts, expert * stride, pool.getSegment(), slot * stride, stride);
             return;
         }
@@ -303,9 +303,10 @@ public final class Qwen4ExpExpertStaging {
 
     // @formatter:off
     /**
-     * Which of {@code layers} layers stage their experts: the first ones keep theirs mapped whole
-     * while they fit the device's memory with the tensors that are always mapped ({@code
-     * residentBytes}), and the rest are staged. {@code null} when every layer fits.
+     * Which of {@code layers} layers stage their experts: as many as fit the device's memory with
+     * the tensors that are always mapped ({@code residentBytes}) keep theirs mapped whole, and the
+     * rest, spread over the model ({@link #spread}), are staged. {@code null} when every layer
+     * fits.
      *
      * <p>{@code reservedBytes} is what else the plan keeps on the device and can size: the
      * key/value cache, the attention index and the prefill copy of a staged layer. One layer too
@@ -356,9 +357,20 @@ public final class Qwen4ExpExpertStaging {
         if (resident == layers) {
             return null;
         }
+        return spread(layers, layers - resident);
+    }
+
+    // @formatter:off
+    /**
+     * {@code count} of {@code layers} layers, evenly spaced and ending with the last, so that the
+     * device has other layers to run while the host reads a staged one's experts. Example: 9 of 40
+     * are layers 3, 7, 12, 16, 21, 25, 30, 34 and 39.
+     */
+    // @formatter:on
+    static boolean[] spread(int layers, int count) {
         boolean[] staged = new boolean[layers];
-        for (int l = resident; l < layers; l++) {
-            staged[l] = true;
+        for (int k = 1; k <= count; k++) {
+            staged[k * layers / count - 1] = true;
         }
         return staged;
     }

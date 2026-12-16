@@ -56,7 +56,7 @@ public final class Qwen4ExpBatchFeedForward implements Qwen35BatchFeedForward {
     public void appendTasks(TaskGraph layer, KernelContext context, int layerIndex) {
         boolean staged = staging != null && staging.stages(layerIndex);
         if (staged) {
-            layer.consumeFromUnifiedMemory(staging.arrays());
+            layer.consumeFromUnifiedMemory(staging.arrays(layerIndex));
             layer.transferToDevice(DataTransferMode.FIRST_EXECUTION, staging.fence());
         }
         experts.appendTasks(layer, context, layerIndex);
@@ -78,7 +78,7 @@ public final class Qwen4ExpBatchFeedForward implements Qwen35BatchFeedForward {
     @Override
     public void beforeLayerGraph(int layerIndex) {
         if (staging != null) {
-            staging.fill(layerIndex);
+            staging.beforeLayer(layerIndex);
         }
     }
 
