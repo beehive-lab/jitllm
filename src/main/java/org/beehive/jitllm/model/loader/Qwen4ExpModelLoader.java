@@ -50,9 +50,8 @@ import org.beehive.jitllm.tokenizer.Tokenizer;
  * keys, without the trunk's RMSNorm weights, plus the hyper-connection, indexer and PLE tensors.
  *
  * <p>On the accelerator the fused projections are copied into tensors of their own, the PLE table
- * stays on the host, and the indexer is not loaded: the device graphs attend densely, which is
- * exactly the selection while every complete block fits the budget, and the plan refuses a context
- * past that.
+ * stays on the host, and the indexer is loaded only for a context longer than its top-k: up to
+ * that, every complete block fits the budget and dense attention is exactly the selection.
  *
  * <p>Mirrors llama.cpp's {@code llama_model_qwen4exp::load_arch_hparams} and {@code
  * load_arch_tensors}, including the checks it makes before any weight is read.

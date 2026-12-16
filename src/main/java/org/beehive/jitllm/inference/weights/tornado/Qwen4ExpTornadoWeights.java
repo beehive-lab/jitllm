@@ -57,7 +57,10 @@ public final class Qwen4ExpTornadoWeights extends Qwen35MoeTornadoWeights {
      * gammas.
      */
     public record Indexer(
-            TornadoTensor query, TornadoTensor key, TornadoTensor queryNorm, TornadoTensor keyNorm) {}
+            TornadoTensor query,
+            TornadoTensor key,
+            TornadoTensor queryNorm,
+            TornadoTensor keyNorm) {}
 
     /**
      * Per layer, its indexer; {@code null} for a layer that attends densely, and for every layer
