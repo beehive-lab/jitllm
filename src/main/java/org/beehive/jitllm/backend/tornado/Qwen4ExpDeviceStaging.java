@@ -70,6 +70,13 @@ public final class Qwen4ExpDeviceStaging {
         for (int b = 0; b < chunkSize; b++) {
             state.tokenHistory[startPos + b] = tokens[b];
         }
+        if (state.workspace.wrapIndexDenseRows != null) {
+            // Positions 0 to topK - 1 see at most topK keys, which dense attention covers.
+            int dense = Math.max(0, Math.min(chunkSize, hp.indexerTopK() - startPos));
+            state.workspace.wrapIndexDenseRows.set(0, startPos);
+            state.workspace.wrapIndexDenseRows.set(1, dense);
+            state.workspace.wrapIndexDenseRows.set(2, state.kvSlot);
+        }
         if (!hp.hasPle()) {
             return;
         }

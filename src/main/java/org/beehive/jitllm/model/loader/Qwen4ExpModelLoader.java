@@ -80,7 +80,7 @@ public final class Qwen4ExpModelLoader extends Qwen35MoeModelLoader {
     protected Qwen35Configuration createConfiguration(Map<String, Object> metadata) {
         Qwen35Configuration config = super.createConfiguration(metadata);
         this.hyperparameters = readHyperparameters(metadata, config.numberOfLayers());
-        return config;
+        return config.withDenseAttentionLimit(hyperparameters.indexerTopK());
     }
 
     // @formatter:off
