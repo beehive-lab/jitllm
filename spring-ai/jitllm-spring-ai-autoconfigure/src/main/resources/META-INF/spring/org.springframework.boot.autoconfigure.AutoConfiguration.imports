@@ -1,1 +1,2 @@
 org.beehive.jitllm.springai.autoconfigure.JitLlmChatAutoConfiguration
+org.beehive.jitllm.springai.autoconfigure.JitLlmEmbeddingAutoConfiguration
