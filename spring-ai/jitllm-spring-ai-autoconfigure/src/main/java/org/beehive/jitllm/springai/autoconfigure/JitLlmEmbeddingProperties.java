@@ -31,7 +31,9 @@ public class JitLlmEmbeddingProperties {
 
     public static final String CONFIG_PREFIX = "spring.ai.jitllm.embedding";
 
-    /** The value of {@code spring.ai.model.embedding} that selects jitLLM as the embedding model. */
+    /**
+     * The value of {@code spring.ai.model.embedding} that selects jitLLM as the embedding model.
+     */
     public static final String MODEL_ID = "jitllm";
 
     /** The GGUF embedding model file to load, such as Qwen3-Embedding. Set this or model-url. */

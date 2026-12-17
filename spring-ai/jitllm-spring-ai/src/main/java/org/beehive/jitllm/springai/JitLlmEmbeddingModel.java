@@ -55,8 +55,8 @@ import org.springframework.util.Assert;
  * L2-normalised (last-token pooling), as embedding models such as Qwen3-Embedding are trained.
  *
  * <p>Embeddings run on the GPU only: the JVM must be started with {@code -Duse.tornadovm=true}.
- * Texts are embedded one after another; a text longer than the context length is truncated from
- * the end.
+ * Texts are embedded one after another; a text longer than the context length is truncated from the
+ * end.
  *
  * <pre>{@code
  * try (JitLlmEmbeddingModel embeddingModel =
@@ -223,8 +223,7 @@ public final class JitLlmEmbeddingModel implements EmbeddingModel, AutoCloseable
     }
 
     /** An {@link Embedder} over a jitLLM {@link EmbeddingSession}. */
-    private record SessionEmbedder(LocalModel model, EmbeddingSession session)
-            implements Embedder {
+    private record SessionEmbedder(LocalModel model, EmbeddingSession session) implements Embedder {
 
         @Override
         public int dimension() {
@@ -332,8 +331,8 @@ public final class JitLlmEmbeddingModel implements EmbeddingModel, AutoCloseable
         }
 
         /**
-         * The model name reported in response metadata and observations. Defaults to the model
-         * file name.
+         * The model name reported in response metadata and observations. Defaults to the model file
+         * name.
          *
          * @param modelName the model name
          * @return this builder

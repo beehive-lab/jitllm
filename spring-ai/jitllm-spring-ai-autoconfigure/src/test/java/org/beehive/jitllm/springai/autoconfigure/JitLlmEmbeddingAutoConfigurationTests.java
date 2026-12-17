@@ -24,7 +24,6 @@ import org.beehive.jitllm.springai.JitLlmChatModel;
 import org.beehive.jitllm.springai.JitLlmEmbeddingModel;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.DisabledIfSystemProperty;
-import org.junit.jupiter.api.io.TempDir;
 import org.springframework.ai.embedding.EmbeddingModel;
 import org.springframework.boot.autoconfigure.AutoConfigurations;
 import org.springframework.boot.context.properties.bind.Binder;
@@ -101,9 +100,7 @@ class JitLlmEmbeddingAutoConfigurationTests {
     void anApplicationEmbeddingModelBeanWins() {
         this.contextRunner
                 .withPropertyValues("spring.ai.jitllm.embedding.model-path=/models/embedding.gguf")
-                .withBean(
-                        JitLlmEmbeddingModel.class,
-                        () -> mock(JitLlmEmbeddingModel.class))
+                .withBean(JitLlmEmbeddingModel.class, () -> mock(JitLlmEmbeddingModel.class))
                 .run(context -> assertThat(context).hasSingleBean(JitLlmEmbeddingModel.class));
     }
 
@@ -124,7 +121,9 @@ class JitLlmEmbeddingAutoConfigurationTests {
 
         JitLlmEmbeddingProperties properties =
                 new Binder(new MapConfigurationPropertySource(source))
-                        .bind(JitLlmEmbeddingProperties.CONFIG_PREFIX, JitLlmEmbeddingProperties.class)
+                        .bind(
+                                JitLlmEmbeddingProperties.CONFIG_PREFIX,
+                                JitLlmEmbeddingProperties.class)
                         .get();
 
         assertThat(properties.getModelUrl())

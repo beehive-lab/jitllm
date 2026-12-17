@@ -56,7 +56,8 @@ class JitLlmEmbeddingAutoConfigurationIT {
                     List<float[]> vectors =
                             embeddingModel.embed(List.of("a dog", "a puppy", "a tax return"));
 
-                    assertThat(vectors).allSatisfy(v -> assertThat(v).hasSize(embeddingModel.dimensions()));
+                    assertThat(vectors)
+                            .allSatisfy(v -> assertThat(v).hasSize(embeddingModel.dimensions()));
                     assertThat(dot(vectors.get(0), vectors.get(0))).isCloseTo(1.0, within(1e-3));
                     assertThat(dot(vectors.get(0), vectors.get(1)))
                             .isGreaterThan(dot(vectors.get(0), vectors.get(2)));
@@ -64,16 +65,22 @@ class JitLlmEmbeddingAutoConfigurationIT {
                     SimpleVectorStore store = SimpleVectorStore.builder(embeddingModel).build();
                     store.add(
                             List.of(
-                                    new Document("Dr. Ortega treats cats and dogs' teeth: dentistry."),
+                                    new Document(
+                                            "Dr. Ortega treats cats and dogs' teeth: dentistry."),
                                     new Document("Dr. Leary specialises in radiology and X-rays."),
-                                    new Document("Dr. Douglas performs surgery on large animals.")));
+                                    new Document(
+                                            "Dr. Douglas performs surgery on large animals.")));
                     List<Document> found =
                             store.similaritySearch(
                                     SearchRequest.builder()
                                             .query("Which vet can clean my dog's teeth?")
                                             .topK(1)
                                             .build());
-                    assertThat(found).extracting(Document::getText).singleElement().asString().contains("dentistry");
+                    assertThat(found)
+                            .extracting(Document::getText)
+                            .singleElement()
+                            .asString()
+                            .contains("dentistry");
                 });
     }
 
@@ -96,7 +103,8 @@ class JitLlmEmbeddingAutoConfigurationIT {
                             assertThat(
                                             ChatClient.create(context.getBean(ChatModel.class))
                                                     .prompt()
-                                                    .user("What is the capital of France? Answer in one word.")
+                                                    .user(
+                                                            "What is the capital of France? Answer in one word.")
                                                     .call()
                                                     .content())
                                     .containsIgnoringCase("Paris");
