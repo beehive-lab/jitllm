@@ -15,7 +15,7 @@
  */
 
 /**
- * Auto-configuration for the jitLLM chat model.
+ * Auto-configuration for the jitLLM chat and embedding models.
  *
  * @since 3.1.1
  */
