@@ -17,12 +17,9 @@
  */
 package org.beehive.jitllm.model.loader;
 
-import java.lang.foreign.Arena;
-import java.lang.foreign.MemorySegment;
 import java.nio.channels.FileChannel;
 import java.util.Map;
 import org.beehive.jitllm.auxiliary.Pair;
-import org.beehive.jitllm.backend.tornado.device.TornadoDevices;
 import org.beehive.jitllm.backend.tornado.tensor.TornadoTensor;
 import org.beehive.jitllm.backend.tornado.tensor.TornadoTensorLoader;
 import org.beehive.jitllm.format.DataTypeMapping;
@@ -53,9 +50,8 @@ import org.beehive.jitllm.tokenizer.Tokenizer;
  * keys, without the trunk's RMSNorm weights, plus the hyper-connection, indexer and PLE tensors.
  *
  * <p>On the accelerator the fused projections are copied into tensors of their own, the PLE table
- * stays on the host, and the indexer is not loaded: the device graphs attend densely, which is
- * exactly the selection while every complete block fits the budget, and the plan refuses a context
- * past that.
+ * stays on the host, and the indexer is loaded only for a context longer than its top-k: up to
+ * that, every complete block fits the budget and dense attention is exactly the selection.
  *
  * <p>Mirrors llama.cpp's {@code llama_model_qwen4exp::load_arch_hparams} and {@code
  * load_arch_tensors}, including the checks it makes before any weight is read.
@@ -73,11 +69,17 @@ public final class Qwen4ExpModelLoader extends Qwen35MoeModelLoader {
         super(fileChannel, gguf, contextLength, useTornadovm);
     }
 
+    /** Its 19 GiB of weights fit a 24 GiB Mac only as the file's own pages. */
+    @Override
+    protected boolean mapsWeightsReadOnly() {
+        return true;
+    }
+
     @Override
     protected Qwen35Configuration createConfiguration(Map<String, Object> metadata) {
         Qwen35Configuration config = super.createConfiguration(metadata);
         this.hyperparameters = readHyperparameters(metadata, config.numberOfLayers());
-        return config;
+        return config.withDenseAttentionLimit(hyperparameters.indexerTopK());
     }
 
     // @formatter:off
@@ -265,7 +267,7 @@ public final class Qwen4ExpModelLoader extends Qwen35MoeModelLoader {
             Pair<float[], float[]> ropeFreqs,
             GGMLTensorEntry tokenEmbeddings,
             GGMLTensorEntry outputWeight) {
-        tensorEntries = withMergedProjectionsSplit(tensorEntries, config, 0);
+        tensorEntries = withMergedProjectionsSplit(tensorEntries, config);
         var trunk =
                 (Qwen35MoeStandardWeights)
                         super.createStandardWeights(
@@ -325,8 +327,7 @@ public final class Qwen4ExpModelLoader extends Qwen35MoeModelLoader {
             Pair<float[], float[]> ropeFreqs,
             GGMLTensorEntry tokenEmbeddings,
             GGMLTensorEntry outputWeight) {
-        long header = TornadoDevices.current().nativeArrayHeaderBytes();
-        tensorEntries = withMergedProjectionsSplit(tensorEntries, config, header);
+        tensorEntries = withMergedProjectionsSplit(tensorEntries, config);
         var trunk =
                 (Qwen35MoeTornadoWeights)
                         super.createTornadoVMWeights(
@@ -351,9 +352,9 @@ public final class Qwen4ExpModelLoader extends Qwen35MoeModelLoader {
             String blk = "blk." + hp.pleLayer() + ".";
             GGMLTensorEntry table = entry(tensorEntries, "per_layer_token_embd.weight");
             GGMLTensorEntry scale = tensorEntries.get("per_layer_token_embd.scale");
-            float tableScale = scale == null ? 1f : ModelLoader.rawTensorData(scale).getFloat(0);
+            float tableScale = scale == null ? 1f : ModelLoader.loadTensor(scale).getFloat(0);
             FloatTensor conv =
-                    ModelLoader.rawTensorData(entry(tensorEntries, blk + "ple_conv1d.weight"));
+                    ModelLoader.loadTensor(entry(tensorEntries, blk + "ple_conv1d.weight"));
             float[] convFloats = new float[conv.size()];
             for (int i = 0; i < convFloats.length; i++) {
                 convFloats[i] = conv.getFloat(i);
@@ -366,13 +367,83 @@ public final class Qwen4ExpModelLoader extends Qwen35MoeModelLoader {
                             device(tensorEntries, blk + "ple_norm_query.weight"),
                             device(tensorEntries, blk + "ple_norm_conv.weight"),
                             TornadoTensorLoader.fromFloats(convFloats),
-                            // Gathered on the host: the table's data, past the array header.
+                            // Gathered on the host.
                             new LongIndexedTensor(
-                                    table.memorySegment().asSlice(header),
+                                    table.memorySegment(),
                                     DataTypeMapping.sourceType(table.ggmlType())),
                             tableScale);
         }
-        return new Qwen4ExpTornadoWeights(trunk, hcAttn, hcFfn, hcHead, ple);
+        Qwen4ExpTornadoWeights.Indexer[] indexer = new Qwen4ExpTornadoWeights.Indexer[layers];
+        if (config.contextLength() > hp.indexerTopK()) {
+            for (int l = 0; l < layers; l++) {
+                if (hp.isSparseAttention(l)) {
+                    String blk = "blk." + l + ".indexer.";
+                    indexer[l] =
+                            new Qwen4ExpTornadoWeights.Indexer(
+                                    floats(tensorEntries, blk + "q_proj.weight"),
+                                    floats(tensorEntries, blk + "k_proj.weight"),
+                                    floats(tensorEntries, blk + "q_norm.weight"),
+                                    floats(tensorEntries, blk + "k_norm.weight"));
+                }
+            }
+        }
+        return new Qwen4ExpTornadoWeights(
+                trunk, hcAttn, hcFfn, hcHead, indexer, ple, residentBytes(tensorEntries, layers));
+    }
+
+    /** A small tensor as device floats, whatever the file stores it in (BF16 for the indexer). */
+    private static TornadoTensor floats(Map<String, GGMLTensorEntry> entries, String name) {
+        FloatTensor source = ModelLoader.loadTensor(entry(entries, name));
+        float[] values = new float[source.size()];
+        for (int i = 0; i < values.length; i++) {
+            values[i] = source.getFloat(i);
+        }
+        return TornadoTensorLoader.fromFloats(values);
+    }
+
+    // @formatter:off
+    /**
+     * The bytes of the tensors the device reads besides the routed experts: what stays mapped
+     * whatever number of layers keeps its experts resident. Leaves out the PLE table (gathered on
+     * the host), the multi-token-prediction block (never run) and each merged projection whose
+     * halves were split out above.
+     */
+    // @formatter:on
+    private static long residentBytes(Map<String, GGMLTensorEntry> entries, int layers) {
+        long bytes = 0;
+        for (GGMLTensorEntry e : entries.values()) {
+            String name = e.name();
+            if (name.contains("_exps.")
+                    || name.equals("per_layer_token_embd.weight")
+                    || (name.startsWith("blk.") && layerOf(name) >= layers)
+                    || isSplitMerged(name, entries)) {
+                continue;
+            }
+            bytes += e.memorySegment().byteSize();
+        }
+        return bytes;
+    }
+
+    private static int layerOf(String name) {
+        int end = name.indexOf('.', 4);
+        return Integer.parseInt(name.substring(4, end));
+    }
+
+    /** Whether {@code name} is a merged projection whose first half is its own entry. */
+    private static boolean isSplitMerged(String name, Map<String, GGMLTensorEntry> entries) {
+        for (String[] pair :
+                new String[][] {
+                    {"attn_qkv_gate", "attn_qkv"},
+                    {"ssm_beta_alpha", "ssm_beta"},
+                    {"hc_attn_down_inject", "hc_attn_down"},
+                    {"hc_ffn_down_inject", "hc_ffn_down"}
+                }) {
+            if (name.endsWith("." + pair[0] + ".weight")
+                    && entries.containsKey(name.replace(pair[0], pair[1]))) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static Qwen4ExpTornadoWeights.HyperConnection deviceHyperConnection(
@@ -406,7 +477,7 @@ public final class Qwen4ExpModelLoader extends Qwen35MoeModelLoader {
      */
     // @formatter:on
     private Map<String, GGMLTensorEntry> withMergedProjectionsSplit(
-            Map<String, GGMLTensorEntry> entries, Qwen35Configuration config, long header) {
+            Map<String, GGMLTensorEntry> entries, Qwen35Configuration config) {
         Map<String, GGMLTensorEntry> out = new java.util.HashMap<>(entries);
         int hc = hyperparameters.hcCount();
         int lowRank = hyperparameters.hcLowRank();
@@ -414,7 +485,6 @@ public final class Qwen4ExpModelLoader extends Qwen35MoeModelLoader {
             String blk = "blk." + l + ".";
             if (config.isRecurrentLayer(l)) {
                 splitRows(
-                        header,
                         out,
                         blk + "attn_qkv_gate",
                         blk + "attn_qkv",
@@ -422,7 +492,6 @@ public final class Qwen4ExpModelLoader extends Qwen35MoeModelLoader {
                         blk + "attn_gate",
                         config.deltaNetValueDim());
                 splitRows(
-                        header,
                         out,
                         blk + "ssm_beta_alpha",
                         blk + "ssm_beta",
@@ -431,7 +500,6 @@ public final class Qwen4ExpModelLoader extends Qwen35MoeModelLoader {
                         config.numberOfValueHeads());
             }
             splitRows(
-                    header,
                     out,
                     blk + "hc_attn_down_inject",
                     blk + "hc_attn_down",
@@ -439,7 +507,6 @@ public final class Qwen4ExpModelLoader extends Qwen35MoeModelLoader {
                     blk + "hc_attn_inject",
                     hc);
             splitRows(
-                    header,
                     out,
                     blk + "hc_ffn_down_inject",
                     blk + "hc_ffn_down",
@@ -452,7 +519,6 @@ public final class Qwen4ExpModelLoader extends Qwen35MoeModelLoader {
 
     /** Adds {@code first.weight} and {@code second.weight} as row slices of {@code merged}. */
     private static void splitRows(
-            long header,
             Map<String, GGMLTensorEntry> entries,
             String merged,
             String first,
@@ -479,28 +545,6 @@ public final class Qwen4ExpModelLoader extends Qwen35MoeModelLoader {
                 merged + " rows are not a whole number of " + type + " blocks");
         long rowBytes = (long) columns / type.getBlockSize() * type.getTypeSize();
         long splitAt = rowBytes * firstRows;
-        if (header > 0) {
-            // A device entry starts with the array header its own mapping made room for, and the
-            // second half has none in front of it: each half is copied out with one of its own.
-            MemorySegment data = whole.memorySegment().asSlice(header);
-            entries.put(
-                    first + ".weight",
-                    new GGMLTensorEntry(
-                            whole.mappedFile(),
-                            first + ".weight",
-                            type,
-                            new int[] {columns, firstRows},
-                            withHeader(data.asSlice(0, splitAt), header)));
-            entries.put(
-                    second + ".weight",
-                    new GGMLTensorEntry(
-                            whole.mappedFile(),
-                            second + ".weight",
-                            type,
-                            new int[] {columns, secondRows},
-                            withHeader(data.asSlice(splitAt, rowBytes * secondRows), header)));
-            return;
-        }
         entries.put(
                 first + ".weight",
                 new GGMLTensorEntry(
@@ -517,14 +561,6 @@ public final class Qwen4ExpModelLoader extends Qwen35MoeModelLoader {
                         type,
                         new int[] {columns, secondRows},
                         whole.memorySegment().asSlice(splitAt, rowBytes * secondRows)));
-    }
-
-    /** A copy of {@code data} behind {@code header} zeroed bytes, as a device entry carries it. */
-    private static MemorySegment withHeader(MemorySegment data, long header) {
-        MemorySegment copy = Arena.ofAuto().allocate(header + data.byteSize(), 16);
-        copy.asSlice(0, header).fill((byte) 0);
-        MemorySegment.copy(data, 0, copy, header, data.byteSize());
-        return copy;
     }
 
     private static HyperConnection hyperConnection(

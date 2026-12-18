@@ -220,7 +220,6 @@ The HIP options, set as JVM properties (for example `JAVA_TOOL_OPTIONS="-Djitllm
 | `-Dtornado.hip.graph.asyncLaunch=true` | off | off | Launch graphs without waiting for them. Needs a TornadoVM with [beehive-lab/TornadoVM#1433](https://github.com/beehive-lab/TornadoVM/pull/1433); TornadoVM 8.3.0 can replay a graph before its input is written. |
 | `-Djitllm.attention.laneWarps=N` | 16 | 16 | Warps per head and split in the 128-wide decode attention kernels (1 to 16). |
 | `-Djitllm.attention.splitKv.count=N` | 8 | 8 | Splits per head in the 256-wide decode attention kernels. |
-| `-Dtornado.hip.payloadAlignment=N` | 256 | 256 | TornadoVM's device-buffer payload alignment in bytes. |
 
 `jitllm bench serve` is a load generator for a running OpenAI-compatible server (`jitllm serve`, vLLM,
 llama.cpp), modelled on `vllm bench serve`: random, fixed or ShareGPT prompts (`--dataset-path`), a

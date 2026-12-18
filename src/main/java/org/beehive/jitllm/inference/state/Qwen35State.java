@@ -494,8 +494,9 @@ public class Qwen35State extends State {
                     TornadoWorkspaces.floats(
                             AttentionScoreAddressing.elements(
                                     batch * config.numberOfHeads(),
-                                    Qwen35Configuration.attentionScoreKeys(config.contextLength()),
-                                    config.contextLength()));
+                                    Qwen35Configuration.attentionScoreKeys(
+                                            config.denseAttentionContext()),
+                                    config.denseAttentionContext()));
             // The tensor-core attention's staging, at the widths its query tiles divide; the
             // kernel is dispatched from the same answer (Qwen35Configuration.attentionStageHalves).
             long stageHalves =

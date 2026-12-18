@@ -24,7 +24,8 @@ import uk.ac.manchester.tornado.api.types.arrays.TornadoNativeArray;
  */
 public class MappedTensorSlicesTest {
 
-    private static final int HEADER = (int) TornadoNativeArray.ARRAY_HEADER;
+    /** Where the values start in the file, as a tensor does after the metadata. */
+    private static final int DATA_OFFSET = 32;
 
     /** Q8_0 bytes of a row of 64 values: two blocks of a scale and 32 quants. */
     private static final int ROW = 2 * 34;
@@ -83,12 +84,12 @@ public class MappedTensorSlicesTest {
         return values(t).toArray(ValueLayout.JAVA_BYTE);
     }
 
-    /** A temporary file of a header's gap and random values, mapped as the loader maps a tensor. */
+    /** A temporary file of a gap and random values, mapped as the loader maps a tensor. */
     private record Mapped(Path file, FileChannel channel, MemorySegment segment)
             implements AutoCloseable {
 
         static Mapped of(int valueBytes) throws Exception {
-            byte[] content = new byte[HEADER + valueBytes];
+            byte[] content = new byte[DATA_OFFSET + valueBytes];
             new Random(7).nextBytes(content);
             Path file = Files.createTempFile("mapped-slices", ".bin");
             Files.write(file, content);
@@ -96,11 +97,9 @@ public class MappedTensorSlicesTest {
             FileChannel channel =
                     FileChannel.open(file, StandardOpenOption.READ, StandardOpenOption.WRITE);
             MemorySegment segment =
-                    channel.map(FileChannel.MapMode.PRIVATE, 0, content.length, Arena.ofAuto());
-            for (int i = 0; i < HEADER; i++) {
-                segment.set(ValueLayout.JAVA_BYTE, i, (byte) 0);
-            }
-            MappedFileRegions.record(segment.asSlice(HEADER), channel, HEADER);
+                    channel.map(
+                            FileChannel.MapMode.PRIVATE, DATA_OFFSET, valueBytes, Arena.ofAuto());
+            MappedFileRegions.record(segment, channel, DATA_OFFSET);
             return new Mapped(file, channel, segment);
         }
 
@@ -111,7 +110,7 @@ public class MappedTensorSlicesTest {
         byte[] fileBytes(int from, int count) throws Exception {
             byte[] all = Files.readAllBytes(file);
             byte[] out = new byte[count];
-            System.arraycopy(all, HEADER + from, out, 0, count);
+            System.arraycopy(all, DATA_OFFSET + from, out, 0, count);
             return out;
         }
 

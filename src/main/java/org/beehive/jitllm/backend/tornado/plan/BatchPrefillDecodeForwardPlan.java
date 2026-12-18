@@ -172,6 +172,7 @@ public class BatchPrefillDecodeForwardPlan extends ForwardPlan {
 
         TransformerLayerTaskGraphs decodeLayers = components.batchDecodeTransformerLayers();
         List<ImmutableTaskGraph> decodeLayerGraphs = decodeLayers.getFFNLayerImmutableTaskGraphs();
+        layers(decodeLayers);
         inference.addAll(decodeLayerGraphs);
         decodeLayers.updateGridScheduler(scheduler);
         AbstractLogitsTaskGraph logits =

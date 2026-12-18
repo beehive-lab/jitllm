@@ -52,6 +52,22 @@ public final class Qwen4ExpTornadoWeights extends Qwen35MoeTornadoWeights {
             LongIndexedTensor table,
             float tableScale) {}
 
+    /**
+     * One sparse layer's block indexer in F32: the query and key projections and their norms'
+     * gammas.
+     */
+    public record Indexer(
+            TornadoTensor query,
+            TornadoTensor key,
+            TornadoTensor queryNorm,
+            TornadoTensor keyNorm) {}
+
+    /**
+     * Per layer, its indexer; {@code null} for a layer that attends densely, and for every layer
+     * when the context is no longer than the indexer's top-k, where dense attention is exact.
+     */
+    public final Indexer[] indexer;
+
     public final HyperConnection[] hcAttn;
     public final HyperConnection[] hcFfn;
     public final HyperConnection hcHead;
@@ -59,13 +75,20 @@ public final class Qwen4ExpTornadoWeights extends Qwen35MoeTornadoWeights {
     /** The PLE module, or {@code null} for a model without one. */
     public final Ple ple;
 
+    /** Bytes of the device's tensors besides the routed experts, which always stay mapped. */
+    public final long residentBytes;
+
     public Qwen4ExpTornadoWeights(
             Qwen35MoeTornadoWeights trunk,
             HyperConnection[] hcAttn,
             HyperConnection[] hcFfn,
             HyperConnection hcHead,
-            Ple ple) {
+            Indexer[] indexer,
+            Ple ple,
+            long residentBytes) {
         super(trunk, trunk.experts());
+        this.residentBytes = residentBytes;
+        this.indexer = indexer;
         this.hcAttn = hcAttn;
         this.hcFfn = hcFfn;
         this.hcHead = hcHead;

@@ -4,7 +4,6 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
-import java.lang.foreign.ValueLayout;
 import java.nio.channels.FileChannel;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -16,13 +15,13 @@ import java.util.concurrent.ConcurrentHashMap;
  *
  * <p>A loader that maps a tensor's values from the file records them here; a backend that needs a
  * contiguous part of such a tensor (a run of a projection's rows, or of an expert stack's experts,
- * for one device of a tensor split) maps just that part, with room for its native array header in
- * front, and the bytes stay in the page cache instead of a second copy in memory. A tensor that was
- * not recorded, or whose file has since been closed, is not found, and the caller copies.
+ * for one device of a tensor split) maps just that part, and the bytes stay in the page cache
+ * instead of a second copy in memory. A tensor that was not recorded, or whose file has since been
+ * closed, is not found, and the caller copies.
  *
- * <p>A mapping's address keeps its file offset's place in the page, and the header in front of the
- * values is written as 8-byte words: only a run that starts at a multiple of {@value #ALIGNMENT}
- * bytes of the file can be mapped ({@link #mappable}); the caller copies any other.
+ * <p>A mapping's address keeps its file offset's place in the page, and a native array's storage
+ * must be aligned to its elements: only a run that starts at a multiple of {@value #ALIGNMENT}
+ * bytes of the file is mapped ({@link #mappable}); the caller copies any other.
  */
 // @formatter:on
 public final class MappedFileRegions {
@@ -51,40 +50,26 @@ public final class MappedFileRegions {
         return region;
     }
 
-    /**
-     * Whether the run of {@code region} from {@code from}, with {@code header} in front, can be
-     * mapped.
-     */
-    public static boolean mappable(Region region, long from, long header) {
-        return (region.offset() + from - header) % ALIGNMENT == 0;
+    /** Whether the run of {@code region} from {@code from} can be mapped. */
+    public static boolean mappable(Region region, long from) {
+        return (region.offset() + from) % ALIGNMENT == 0;
     }
 
-    // @formatter:off
-    /**
-     * Maps {@code bytes} of {@code region} from {@code from} on its own, preceded by {@code header}
-     * zeroed bytes: privately, so the header is written to the mapping and never to the file.
-     */
-    // @formatter:on
-    public static MemorySegment map(Region region, long from, long bytes, long header) {
-        if (from < 0 || from + bytes > region.bytes() || region.offset() + from < header) {
+    /** Maps {@code bytes} of {@code region} from {@code from} on its own, privately. */
+    public static MemorySegment map(Region region, long from, long bytes) {
+        if (from < 0 || from + bytes > region.bytes()) {
             throw new IllegalArgumentException(
                     "bytes " + from + ".." + (from + bytes) + " of a region of " + region.bytes());
         }
-        MemorySegment segment;
         try {
-            segment =
-                    region.channel()
-                            .map(
-                                    FileChannel.MapMode.PRIVATE,
-                                    region.offset() + from - header,
-                                    bytes + header,
-                                    Arena.ofAuto());
+            return region.channel()
+                    .map(
+                            FileChannel.MapMode.PRIVATE,
+                            region.offset() + from,
+                            bytes,
+                            Arena.ofAuto());
         } catch (IOException e) {
             throw new UncheckedIOException(e);
         }
-        for (long i = 0; i < header; i++) {
-            segment.set(ValueLayout.JAVA_BYTE, i, (byte) 0);
-        }
-        return segment;
     }
 }
