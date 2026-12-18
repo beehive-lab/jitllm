@@ -201,11 +201,17 @@ Spring AI's shared tool-calling suite (`AbstractToolCallingAdvisorIT`, in
 model that fills in the latitude and longitude its weather tool requires: Qwen3.8-27B passes it,
 while Qwen 3 up to 4B asks the user for them instead.
 
-To run the unit tests and the real-model ITs on a GPU:
+To run the unit tests and the real-model ITs on a GPU, with the TornadoVM that `./mvnw package`
+stages from Maven Central in `target/tornadovm` (`JITLLM_BACKEND=metal|cuda|opencl` picks the
+backend):
 
 ```bash
+./mvnw -q -DskipTests package
 .agents/skills/update-spring-ai-integration/scripts/validate-spring-ai-integration.sh \
-  . "$JAVA_HOME" "$TORNADOVM_HOME" /models/Qwen3-0.6B-F16.gguf
+  . "$JAVA_HOME" "" /models/Qwen3-0.6B-F16.gguf
 ```
+
+Without `target/tornadovm`, it runs from the TornadoVM SDK given in place of `""`, such as
+`"$TORNADOVM_HOME"`.
 
 CI runs both on every push, on CUDA and OpenCL on Linux, and on Metal on macOS.
