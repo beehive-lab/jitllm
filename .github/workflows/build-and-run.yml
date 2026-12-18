@@ -134,8 +134,13 @@ jobs:
   spring-ai-integration:
     if: github.repository == 'beehive-lab/jitllm'
     runs-on: [self-hosted, "${{ matrix.os }}", "${{ matrix.arch }}"]
-    needs: [build-linux, build-macos, resolve-tornadovm]
+    needs: [build-linux, build-macos]
     timeout-minutes: 45
+    # No SDK: TornadoVM from Maven Central, as the build jobs use it. TORNADOVM_HOME empty,
+    # whatever the runner's own environment exports.
+    env:
+      TORNADOVM_HOME: ''
+      JITLLM_BACKEND: ${{ matrix.backend }}
     strategy:
       fail-fast: false
       matrix:
@@ -160,14 +165,9 @@ jobs:
         with:
           java_version: ${{ matrix.jdk == '25' && env.JAVA_VERSION_25 || env.JAVA_VERSION }}
 
-      - name: Setup TornadoVM
-        uses: ./.github/actions/setup-tornadovm
-        with:
-          ref: ${{ needs.resolve-tornadovm.outputs.sha }}
-          backend: ${{ matrix.backend }}
-          jdk: ${{ matrix.jdk }}
-
-      # spring-ai/ depends on the jitllm in the local repository, so install this one first.
+      # spring-ai/ depends on the jitllm in the local repository, so install this one first. The
+      # build also stages TornadoVM from Maven Central in target/tornadovm, which the validation
+      # script starts the GPU JVM from.
       - name: Build jitllm
         run: ./mvnw -q -B clean install -DskipTests
 
@@ -178,7 +178,7 @@ jobs:
           set -euo pipefail
           ./mvnw -B -f spring-ai/pom.xml clean verify
           .agents/skills/update-spring-ai-integration/scripts/validate-spring-ai-integration.sh \
-            . "$JAVA_HOME" "$TORNADOVM_HOME" "$MODELS_DIR/Qwen3-0.6B-f16.gguf"
+            . "$JAVA_HOME" "" "$MODELS_DIR/Qwen3-0.6B-f16.gguf"
 
   # GraalVM native image of the CLI (docs/native-image.md), built and run on every backend.
   #
@@ -187,9 +187,9 @@ jobs:
   # makes its own. A backend missing from that file still builds; the image then fails on its
   # first device call and jitllm exits with "no accelerator device is available". A TornadoVM
   # upgrade can add or change downcalls, so the metadata goes stale without any build failing:
-  # this job is what notices. It runs on every run of this workflow, which follows TornadoVM
-  # develop, and on the TornadoVM release a bump PR names (bump-tornadovm-version.yml dispatches
-  # this workflow on its branch with the release's commit).
+  # this job is what notices. It uses TornadoVM from Maven Central, the release pom.xml names, as
+  # the build jobs do: a TornadoVM bump PR, which changes that version, runs it on the new release.
+  # TornadoVM develop is covered by the nightly accelerator tests.
   #
   # One matrix job, not one per OS like the build jobs: nothing depends on it, so a Mac runner
   # that is not available holds up only its own cell.
@@ -198,10 +198,14 @@ jobs:
   native-image:
     if: github.repository == 'beehive-lab/jitllm'
     runs-on: [self-hosted, "${{ matrix.os }}", "${{ matrix.arch }}"]
-    needs: [code-quality, resolve-tornadovm]
+    needs: [code-quality]
     continue-on-error: true
-    # The Mac usually builds the JDK 25 Metal SDK here first: build-macos only prepares JDK 21.
     timeout-minutes: 60
+    # No SDK: TornadoVM from Maven Central, staged in target/tornadovm by the build, for this
+    # backend. TORNADOVM_HOME empty, whatever the runner's own environment exports.
+    env:
+      TORNADOVM_HOME: ''
+      JITLLM_BACKEND: ${{ matrix.backend }}
     strategy:
       fail-fast: false
       matrix:
@@ -222,24 +226,18 @@ jobs:
         with:
           clean: false
 
-      # JDK 25 only: the image needs a jdk22plus TornadoVM SDK.
+      # JDK 25 only: the image needs the jdk22plus TornadoVM line.
       - name: Set up Java
         uses: ./.github/actions/setup-java
         with:
           java_version: ${{ env.JAVA_VERSION_25 }}
 
-      - name: Setup TornadoVM
-        uses: ./.github/actions/setup-tornadovm
-        with:
-          ref: ${{ needs.resolve-tornadovm.outputs.sha }}
-          backend: ${{ matrix.backend }}
-          jdk: '25'
-
       - name: Build the jar
         run: |
           set -euo pipefail
           # clean: the workspace is shared with the other jobs this runner takes, and their
-          # target/ may hold a JDK 21 build.
+          # target/ may hold a JDK 21 build. package stages TornadoVM from Maven Central in
+          # target/tornadovm, which scripts/native-image.sh and the JVM run below use.
           ./mvnw -B -DskipTests clean package
           # The JDK that built the jar runs the JVM side of the comparison below; a GraalVM set
           # up by the next steps may take over JAVA_HOME.
@@ -330,15 +328,13 @@ jobs:
             fi
           }
 
-          # The image takes the system properties the launcher would pass, plus the library path.
-          # TORNADOVM_HOME stays exported (setup-tornadovm put it in the environment): TornadoVM
-          # keeps its code cache under it.
-          export TORNADOVM_HOME
+          # The image takes the system properties the launcher would pass. TornadoVM from Maven
+          # Central needs no native library path, and keeps its kernel cache under ~/.tornadovm.
           run image ./target/jitllm -Duse.tornadovm=true \
-            -Djava.library.path="$TORNADOVM_HOME/lib" -Dtornado.tvm.maxbytecodesize=65536 \
-            "${ARGS[@]}"
-          # The same jar and properties on the JVM, with the SDK's own module setup.
-          run jvm "$JVM_JAVA_HOME/bin/java" @"$TORNADOVM_HOME/tornado-argfile" \
+            -Dtornado.tvm.maxbytecodesize=65536 "${ARGS[@]}"
+          # The same jar and properties on the JVM, with the staged TornadoVM's module setup for
+          # this backend, as the jitllm launcher starts it.
+          run jvm "$JVM_JAVA_HOME/bin/java" @"target/tornadovm/${{ matrix.backend }}.argfile" \
             --add-modules jdk.incubator.vector -Duse.tornadovm=true \
             -Dtornado.tvm.maxbytecodesize=65536 \
             -cp "$JAR" org.beehive.jitllm.JitllmApp "${ARGS[@]}"
