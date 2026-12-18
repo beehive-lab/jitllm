@@ -244,17 +244,20 @@ class StagedBackendSelection(unittest.TestCase):
 
 class StagedCommand(unittest.TestCase):
 
-    def command(self, backend, *flags):
+    def command(self, backend, *flags, version="8.2.0", tool_options=None):
         args = launcher.create_parser().parse_args(["--model", "stub.gguf", "--gpu", *flags])
         with tempfile.TemporaryDirectory() as root:
-            staged = stage(root)
+            staged = stage(root, backends=("metal", "cuda", "opencl", "hip"), version=version)
             runner = runner_for(root)
             runner.select_tornadovm_source(False)
             args.backend, args.installed_backends = backend, [backend]
             saved = os.environ.pop("JAVA_TOOL_OPTIONS", None)
+            if tool_options is not None:
+                os.environ["JAVA_TOOL_OPTIONS"] = tool_options
             try:
                 return runner._build_base_command(args), staged
             finally:
+                os.environ.pop("JAVA_TOOL_OPTIONS", None)
                 if saved is not None:
                     os.environ["JAVA_TOOL_OPTIONS"] = saved
 
@@ -273,6 +276,18 @@ class StagedCommand(unittest.TestCase):
         opencl, _ = self.command(Backend.OPENCL)
         self.assertTrue([a for a in opencl if a.startswith("-Dtornado.opencl.compiler.flags")])
         self.assertNotIn("-Dtornado.mlx.async=true", opencl)
+
+    def test_hip_graphs_launch_asynchronously_from_the_tornadovm_that_waits_for_host_copies(self):
+        flag = "-Dtornado.hip.graph.asyncLaunch=true"
+        self.assertIn(flag, self.command(Backend.HIP, version="8.3.1")[0])
+        self.assertIn(flag, self.command(Backend.HIP, version="8.4.0")[0])
+        self.assertNotIn(flag, self.command(Backend.HIP, version="8.3.0")[0])
+        self.assertNotIn(flag, self.command(Backend.CUDA, version="8.3.1")[0])
+
+    def test_hip_async_graph_launch_set_by_the_user_is_left_alone(self):
+        cmd = self.command(
+            Backend.HIP, version="8.3.1", tool_options="-Dtornado.hip.graph.asyncLaunch=false")[0]
+        self.assertNotIn("-Dtornado.hip.graph.asyncLaunch=true", cmd)
 
     def test_help_offers_the_sdk_override(self):
         self.assertIn("--tornadovm-sdk", launcher.create_parser().format_help())
