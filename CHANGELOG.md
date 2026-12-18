@@ -8,6 +8,76 @@ Releases up to and including 1.0.0 of 2026-07-28 are GPULlama3.java releases (ar
 `llama-tornado` and `llamaTornado` launchers are now `jitllm` and `jitllm4j`, and `-Dllama.*`
 properties are now `-Djitllm.*`.
 
+## [3.2.0] - 2026-12-15
+
+### Model Support
+
+- [feat][launcher] jitllm pull, and --model owner/repo[:QUANT] from Hugging Face ([#309](https://github.com/beehive-lab/jitllm/pull/309))
+- [hip] Mixed-quant qwen35 models on HIP: IQ4_NL/Q3_K/IQ3_S loading, IQ4_XS/Q5_K kernels ([#320](https://github.com/beehive-lab/jitllm/pull/320))
+
+### Other Changes
+
+- Turn on the verified HIP kernels, FP16 KV cache and graph replay on RDNA4 ([#362](https://github.com/beehive-lab/jitllm/pull/362))
+- Keep the packed-integer path off in the lowered Q8_0 parity test ([#361](https://github.com/beehive-lab/jitllm/pull/361))
+- Count Kimi-Linear weights once in the batched prefill memory plan ([#359](https://github.com/beehive-lab/jitllm/pull/359))
+- Correct the glm5-next batched prefill memory estimate ([#360](https://github.com/beehive-lab/jitllm/pull/360))
+- update-spring-ai-integration: bump the docs page and the examples after a release ([#325](https://github.com/beehive-lab/jitllm/pull/325))
+- [fix][tokenizer] encode(text, allowedSpecial) dropped every special token ([#307](https://github.com/beehive-lab/jitllm/pull/307))
+- Apply Llama 3.1/3.2 long-context RoPE scaling (rope_freqs.weight) ([#295](https://github.com/beehive-lab/jitllm/pull/295))
+- [fix][llama] Write the template's date lines in every conversation when the template does ([#308](https://github.com/beehive-lab/jitllm/pull/308))
+- [feat][server] OpenAI tool calling: tools, tool_choice, tool_calls (stream and non-stream) ([#333](https://github.com/beehive-lab/jitllm/pull/333))
+- [feat][server] OpenAI parity: tools, stop, structured output, sampling, embeddings, metrics ([#303](https://github.com/beehive-lab/jitllm/pull/303))
+- [feat][diagnostics] Performance-cliff warnings and JFR events ([#310](https://github.com/beehive-lab/jitllm/pull/310))
+- [ci] Post an AI review that starts on the reasoning's last line ([#357](https://github.com/beehive-lab/jitllm/pull/357))
+- [feat][api] Stop on stop sequences while generating, and never stream them ([#301](https://github.com/beehive-lab/jitllm/pull/301))
+- [feat][server] Reuse the KV cache across chat turns; fix continuing a truncated turn ([#304](https://github.com/beehive-lab/jitllm/pull/304))
+- [feat][template] Jinja chat-template renderer; opt-in rendering with the file's own template ([#306](https://github.com/beehive-lab/jitllm/pull/306))
+- [feat][server] POST /v1/rerank: yes/no relevance scoring on the decision session ([#305](https://github.com/beehive-lab/jitllm/pull/305))
+- Clear Qwen3.5 recurrent state on the device on session reset ([#347](https://github.com/beehive-lab/jitllm/pull/347))
+- [hip] Grant device capabilities on HIP on request (-Djitllm.hip.capabilities) ([#290](https://github.com/beehive-lab/jitllm/pull/290))
+- [feat][server] Prometheus /metrics endpoint ([#332](https://github.com/beehive-lab/jitllm/pull/332))
+- [feat][bench] jitllm bench serve: OpenAI-API load generator with TTFT/TPOT/ITL percentiles ([#340](https://github.com/beehive-lab/jitllm/pull/340))
+- [feat][engine] Priority scheduling policy ([#339](https://github.com/beehive-lab/jitllm/pull/339))
+- [fix][engine] Release per-request engine state when a request ends ([#337](https://github.com/beehive-lab/jitllm/pull/337))
+- [hip] Run gpt-oss on HIP ([#318](https://github.com/beehive-lab/jitllm/pull/318))
+- [hip] LFM2 on matrix fragments; Q8_0 decoded inside the fragment GEMM ([#317](https://github.com/beehive-lab/jitllm/pull/317))
+- [hip] Phi-3 96-wide heads on fragments; size Phi-3/Mistral/Granite prefill ([#316](https://github.com/beehive-lab/jitllm/pull/316))
+- [hip] Gemma 4 prefill on matrix fragments and faster decode on HIP ([#315](https://github.com/beehive-lab/jitllm/pull/315))
+- [feat][batch] On-device temperature/top-k/top-p/min-p sampling for continuous batching ([#338](https://github.com/beehive-lab/jitllm/pull/338))
+- [hip] Qwen3.5 prefill and decode on HIP ([#314](https://github.com/beehive-lab/jitllm/pull/314))
+- [hip] Batched prefill on matrix fragments and hipBLAS ([#313](https://github.com/beehive-lab/jitllm/pull/313))
+- [ci] Ask for the FP32 key/value cache on every Mac run ([#356](https://github.com/beehive-lab/jitllm/pull/356))
+- [ci] Start the AI review from its label with pull_request ([#354](https://github.com/beehive-lab/jitllm/pull/354))
+- [ci] Build only against TornadoVM from Maven Central ([#352](https://github.com/beehive-lab/jitllm/pull/352))
+- [ci] Keep Build & Run's Linux jobs off the AI review runner ([#355](https://github.com/beehive-lab/jitllm/pull/355))
+- Fix the three unit-test failures on main ([#353](https://github.com/beehive-lab/jitllm/pull/353))
+- [ci] Don't run Build & Run on merges to main ([#351](https://github.com/beehive-lab/jitllm/pull/351))
+- [ci] Faster pull request CI, nightly accelerator tests and an LLM code review ([#335](https://github.com/beehive-lab/jitllm/pull/335))
+- [fix][memory] Say what context fits when a long one runs out of memory ([#349](https://github.com/beehive-lab/jitllm/pull/349))
+- Speed up Qwen batched prefill on CUDA ([#343](https://github.com/beehive-lab/jitllm/pull/343))
+- Serve the longest context that fits instead of crashing on a long window ([#293](https://github.com/beehive-lab/jitllm/pull/293))
+- Plan Gemma 4's memory ([#294](https://github.com/beehive-lab/jitllm/pull/294))
+- Skip zero probabilities in host top-p sampling ([#348](https://github.com/beehive-lab/jitllm/pull/348))
+- Speed up CUDA decode kernels for Q4_0, Q8_0, K-quants and the delta rule ([#342](https://github.com/beehive-lab/jitllm/pull/342))
+- [docs][skills] jitllm-serving skill for the vLLM-parity serving features (#329-#340) ([#341](https://github.com/beehive-lab/jitllm/pull/341))
+- [feat][sampler] Structured outputs: pure-Java JSON-schema, regex and choice grammars ([#336](https://github.com/beehive-lab/jitllm/pull/336))
+- [hip] HIP graphs, FP16 KV cache and lane attention switches ([#319](https://github.com/beehive-lab/jitllm/pull/319))
+- [hip] Faster Q8_0/F16 GEMV and 64-wide-head decode attention on AMD ([#312](https://github.com/beehive-lab/jitllm/pull/312))
+- Add GLM-5.3-Flash (glm5next) on the CPU and CUDA ([#242](https://github.com/beehive-lab/jitllm/pull/242))
+- Update qwen35 accelerator tests to the current plans and defaults ([#241](https://github.com/beehive-lab/jitllm/pull/241))
+- [feat][sampler] LogitsProcessor SPI and full per-request SamplingParams ([#329](https://github.com/beehive-lab/jitllm/pull/329))
+- [feat][engine] Automatic prefix caching: hash-chained KV blocks, on by default ([#334](https://github.com/beehive-lab/jitllm/pull/334))
+- [feat][engine] Lazy KV block allocation and recompute preemption ([#331](https://github.com/beehive-lab/jitllm/pull/331))
+- [refactor][server] Split OpenAIServer into request parsers and endpoint handlers ([#330](https://github.com/beehive-lab/jitllm/pull/330))
+- Speed up host softmax for temperature sampling ([#346](https://github.com/beehive-lab/jitllm/pull/346))
+- Reuse the KV cache across chat calls ([#345](https://github.com/beehive-lab/jitllm/pull/345))
+- Speed up qwen4exp decode and prefill on CUDA ([#311](https://github.com/beehive-lab/jitllm/pull/311))
+- Add HIP and a Spring AI badge to the README ([#328](https://github.com/beehive-lab/jitllm/pull/328))
+- Depend on TornadoVM release 8.3.0 ([#327](https://github.com/beehive-lab/jitllm/pull/327))
+- Add an update-fornax4j-integration skill ([#326](https://github.com/beehive-lab/jitllm/pull/326))
+- [feat][inference] Grammar (GBNF) and JSON-schema constrained decoding ([#302](https://github.com/beehive-lab/jitllm/pull/302))
+- [feat][sampler] top-k, min-p and repeat/presence/frequency penalties ([#300](https://github.com/beehive-lab/jitllm/pull/300))
+
 ## [Unreleased]
 
 ### Engine

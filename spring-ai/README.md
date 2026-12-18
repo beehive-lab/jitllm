@@ -1,7 +1,7 @@
 # jitLLM for Spring AI
 
-A [Spring AI](https://docs.spring.io/spring-ai/reference/) `ChatModel` and `StreamingChatModel`
-backed by jitLLM, with Spring Boot auto-configuration and a starter. GGUF models run inside your
+A [Spring AI](https://docs.spring.io/spring-ai/reference/) `ChatModel`, `StreamingChatModel` and
+`EmbeddingModel` backed by jitLLM, with Spring Boot auto-configuration and a starter. GGUF models run inside your
 application's JVM, on the CPU or, through [TornadoVM](https://github.com/beehive-lab/TornadoVM),
 on a GPU (CUDA, OpenCL or Metal). It needs no inference server, container or Python runtime.
 
@@ -11,8 +11,8 @@ it as a community-maintained integration. Report problems in
 
 | Artifact | Contents |
 |---|---|
-| `io.github.beehive-lab:jitllm-spring-ai` | `JitLlmChatModel`, `JitLlmChatOptions` (package `org.beehive.jitllm.springai`) |
-| `io.github.beehive-lab:jitllm-spring-ai-autoconfigure` | auto-configuration, `spring.ai.jitllm.chat.*` |
+| `io.github.beehive-lab:jitllm-spring-ai` | `JitLlmChatModel`, `JitLlmChatOptions`, `JitLlmEmbeddingModel` (package `org.beehive.jitllm.springai`) |
+| `io.github.beehive-lab:jitllm-spring-ai-autoconfigure` | auto-configuration, `spring.ai.jitllm.chat.*` and `spring.ai.jitllm.embedding.*` |
 | `io.github.beehive-lab:jitllm-spring-ai-spring-boot-starter` | the two above, plus `ChatClient`, tool calling and chat memory auto-configuration |
 
 ## Prerequisites
@@ -41,7 +41,7 @@ Maven:
 ```xml
 <properties>
     <!-- the jitLLM release; -jdk21 on JDK 21 -->
-    <jitllm.version>3.1.1-jdk22plus</jitllm.version>
+    <jitllm.version>3.2.0-jdk22plus</jitllm.version>
 </properties>
 
 <dependencyManagement>
@@ -70,7 +70,7 @@ Gradle:
 ```groovy
 dependencies {
     implementation platform('org.springframework.ai:spring-ai-bom:2.1.0')
-    implementation 'io.github.beehive-lab:jitllm-spring-ai-spring-boot-starter:3.1.1-jdk22plus'
+    implementation 'io.github.beehive-lab:jitllm-spring-ai-spring-boot-starter:3.2.0-jdk22plus'
 }
 ```
 
@@ -83,7 +83,7 @@ the TornadoVM release jitLLM was built against, with `runtime` scope:
 <dependency>
     <groupId>io.github.beehive-lab</groupId>
     <artifactId>tornado-api</artifactId>
-    <version>8.2.0-jdk22plus</version> <!-- 8.2.0-jdk21 on JDK 21 -->
+    <version>8.3.0-jdk22plus</version> <!-- 8.3.0-jdk21 on JDK 21 -->
     <scope>runtime</scope>
 </dependency>
 ```
@@ -126,6 +126,47 @@ properties are fixed when the model loads.
 A downloaded model goes to `<cache-directory>/<owner>/<repository>/<file>`, or to
 `<cache-directory>/<host>/<path>` for an `https` URL. The download is written to a `.part` file
 first and moved into place only once it is complete. Later starts use the cached copy.
+
+## Embeddings
+
+The starter also provides an `EmbeddingModel`, so a `VectorStore` and retrieval-augmented
+generation work with jitLLM alone. Name an embedding model, such as Qwen3-Embedding, and Spring AI
+injects a `JitLlmEmbeddingModel` wherever an `EmbeddingModel` is needed:
+
+```properties
+spring.ai.jitllm.embedding.model-url=hf://Qwen/Qwen3-Embedding-0.6B-GGUF/Qwen3-Embedding-0.6B-Q8_0.gguf
+```
+
+```java
+@Bean
+VectorStore vectorStore(EmbeddingModel embeddingModel) {
+    return SimpleVectorStore.builder(embeddingModel).build();
+}
+```
+
+The embedding model is configured apart from the chat model, and each loads only when its own
+`model-path` or `model-url` is set. A text's vector is the model's final hidden state at its last
+token, L2-normalised (last-token pooling), as Qwen3-Embedding is trained. jitLLM computes
+embeddings **on the GPU only**: the JVM must be started through TornadoVM with
+`-Duse.tornadovm=true` (see [Running on a GPU](#running-on-a-gpu)). The chat and embedding models
+then share the GPU, so the device memory budget must hold both.
+
+### Embedding properties
+
+The prefix is `spring.ai.jitllm.embedding`.
+
+| Property | Description | Default |
+|---|---|---|
+| `spring.ai.model.embedding` | Selects the embedding model. Set it to `jitllm`, or leave it unset. Any other value disables this auto-configuration. | - |
+| `spring.ai.jitllm.embedding.model-path` | The GGUF embedding model file to load. Set this or `model-url`. | - |
+| `spring.ai.jitllm.embedding.model-url` | The GGUF model to download once into the cache directory, as for the chat model. Set this or `model-path`. | - |
+| `spring.ai.jitllm.embedding.cache-directory` | Where downloaded models are kept. | `~/.cache/jitllm/models` |
+| `spring.ai.jitllm.embedding.hugging-face-token` | A Hugging Face access token, for gated or private models. | - |
+| `spring.ai.jitllm.embedding.model-name` | The model name reported in response metadata and observations. | the model file name |
+| `spring.ai.jitllm.embedding.context-length` | The context length to allocate, in tokens: the longest text embedded whole. Longer texts are truncated. `0` uses the model's own, often 32K tokens, with device memory to match. | `2048` |
+
+Vectors have the model's own width (1024 for Qwen3-Embedding-0.6B). `EmbeddingOptions.dimensions`
+does not change it. Texts are embedded one at a time.
 
 ## Tool calling
 
@@ -201,11 +242,20 @@ Spring AI's shared tool-calling suite (`AbstractToolCallingAdvisorIT`, in
 model that fills in the latitude and longitude its weather tool requires: Qwen3.8-27B passes it,
 while Qwen 3 up to 4B asks the user for them instead.
 
-To run the unit tests and the real-model ITs on a GPU:
+To run the unit tests and the real-model ITs on a GPU, with the TornadoVM that `./mvnw package`
+stages from Maven Central in `target/tornadovm` (`JITLLM_BACKEND=metal|cuda|opencl` picks the
+backend):
 
 ```bash
+./mvnw -q -DskipTests package
 .agents/skills/update-spring-ai-integration/scripts/validate-spring-ai-integration.sh \
-  . "$JAVA_HOME" "$TORNADOVM_HOME" /models/Qwen3-0.6B-F16.gguf
+  . "$JAVA_HOME" "" /models/Qwen3-0.6B-F16.gguf
 ```
+
+Without `target/tornadovm`, it runs from the TornadoVM SDK given in place of `""`, such as
+`"$TORNADOVM_HOME"`.
+
+Export `EMBEDDING_MODEL=<embedding gguf>` as well (Qwen3-Embedding-0.6B, say) to run the embedding
+ITs, which need the GPU.
 
 CI runs both on every push, on CUDA and OpenCL on Linux, and on Metal on macOS.

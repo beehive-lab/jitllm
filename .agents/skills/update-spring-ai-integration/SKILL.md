@@ -17,7 +17,8 @@ Determine or ask for:
   mikepapadim/jitllm-spring-ai-examples checkout
 - exact GGUF paths (a small reasoning model such as `Qwen3-0.6B-F16` and a non-reasoning one such
   as `Llama-3.2-3B-Instruct-Q8_0`)
-- the TornadoVM SDKs to validate: one per JDK line (`jdk21`, `jdk22plus`) and per backend
+- the JDK lines (`jdk21`, `jdk22plus`) and backends to validate on: TornadoVM comes from Maven
+  Central (`./mvnw package` stages it in `target/tornadovm`); a TornadoVM SDK only to test one
 
 Never guess paths, versions, models, flags, or backends. To see which version each part names
 against the latest releases on Maven Central:
@@ -68,9 +69,10 @@ ls spring-ai/*/src/main/java/org/beehive/jitllm/springai
   builds `spring-ai/` under `-P release` (javadoc, signing) before uploading either, so a broken
   integration stops the release before jitllm is public. If an upload fails after jitllm is on
   Central, rerun the workflow with `spring_ai_only` to publish only `spring-ai/`.
-- **Tested with jitllm.** CI's `build-linux` (CUDA, OpenCL; JDK 21 and 25) and `build-macos`
-  (Metal) jobs run `./mvnw -f spring-ai/pom.xml verify` and then `validate-spring-ai-integration.sh`
-  on `Qwen3-0.6B-f16.gguf`, against the jitllm the job installed.
+- **Tested with jitllm.** CI's `spring-ai-integration` job (Linux CUDA and OpenCL on JDK 21 and
+  25, macOS Metal on JDK 21) runs `./mvnw -f spring-ai/pom.xml verify` and then
+  `validate-spring-ai-integration.sh` on `Qwen3-0.6B-f16.gguf`, against the jitllm the job
+  installed and the TornadoVM from Maven Central that build staged in `target/tornadovm`.
 - **Spring AI and Spring Boot** are `spring-ai.version` / `spring-boot.version` in
   `spring-ai/pom.xml`, as published releases, never snapshots.
 - **Property prefix:** `spring.ai.jitllm.chat.*`, and `spring.ai.model.chat=jitllm`
