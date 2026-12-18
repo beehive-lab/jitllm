@@ -319,6 +319,25 @@ abstract class CpuGpuParity {
     static final Bounds GEMMA4_Q4_0_BATCHED =
             new Bounds(1.7e-4, 1e-2, 0.08, 0.025, 0.99993, 0.09, 0.5);
 
+    // @formatter:off
+    /**
+     * Mistral 5 Nano's ({@code nemochonk}) <b>batched</b> prefill: its prompt rows go through
+     * tensor-core GEMMs with FP16 operands and FP32 accumulation, while the single-token path
+     * multiplies FP32 activations by the FP16 weights.
+     *
+     * <p>An envelope for that measured arithmetic, not a looser view of {@link #FP16}. Measured on
+     * NemoChonk-Nano-95B-A7B-Preview-BF16-MXFP4, CUDA, teacher-forced over 63 rows at a prefill
+     * width of 7 against the host: relative L2 1.58e-3, largest absolute difference 1.04e-2 of the
+     * reference RMS, 7 elementwise violations in 16.5 million, cosine 0.99999894, argmax 0/63,
+     * top-5 4.984/5. The rows at width 7 and width 32 are <b>bit-identical</b>, so the difference
+     * from the single-token path is the prefill arithmetic and not where the chunks break: the
+     * convolution windows, delta-rule state, cache and positions each chunk hands the next. The
+     * ceiling and the relative L2 carry about a factor of two; the others are {@link #FP16}'s.
+     */
+    // @formatter:on
+    static final Bounds NEMOCHONK_BATCHED =
+            new Bounds(5e-3, 1e-2, 2.1e-2, 3.2e-3, 0.99999, 1e-4, 0.5);
+
     /** The CPU reference against the accelerator running its default single-token path. */
     void assertParity(Fixture fixture, Bounds bounds) throws Exception {
         assertParity(fixture, bounds, 1);

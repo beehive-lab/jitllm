@@ -78,6 +78,12 @@ public final class TornadoWorkspace {
     /** The KDA decode arrays of a family that keeps them apart from its own; null otherwise. */
     public KdaDeviceArrays kda;
 
+    /** The {@code nemochonk} decode plan's own arrays; null for every other family. */
+    public NemochonkDeviceArrays nemochonk;
+
+    /** The {@code nemochonk} batched prefill's chunk-wide arrays; null without one. */
+    public NemochonkBatchArrays nemochonkBatch;
+
     /** The chunk-wide KDA arrays of such a family's batched prefill; null without one. */
     public KdaBatchArrays kdaBatch;
 

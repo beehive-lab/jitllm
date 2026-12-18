@@ -51,7 +51,31 @@ public class DevstralTokenizer implements Tokenizer {
     private static final String TEKKEN_PATTERN =
             "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
 
+    /** The {@code tokenizer.ggml.pre} value of the Tekken v15 vocabulary (Mistral 5). */
+    static final String TEKKEN_NUM3 = "tekken-num3";
+
+    /**
+     * Tekken v15's pre-tokenizer, as its {@code tekken.json} states it: words split at case
+     * boundaries, and numbers in groups of three digits aligned from the right, so {@code 1234567}
+     * is {@code 1|234|567}.
+     */
+    static final String TEKKEN_NUM3_PATTERN =
+            "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*"
+                    + "[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+"
+                    + "|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+"
+                    + "[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*"
+                    + "|\\p{N}{1,3}(?=(?:\\p{N}{3})*(?!\\p{N}))|\\p{N}{1,2}"
+                    + "| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
+
     private final Pattern compiledPattern;
+
+    /**
+     * Whether the pattern runs over the text itself, each piece then byte-encoded, as a byte-level
+     * BPE is specified. Only {@value #TEKKEN_NUM3} vocabularies do: the others keep the behaviour
+     * they were verified with, which runs the pattern over the byte-encoded text.
+     */
+    private final boolean splitsText;
+
     private final Vocabulary vocabulary;
     private final Map<Pair<Integer, Integer>, Integer> merges;
     private final Map<String, Integer> specialTokens;
@@ -59,7 +83,11 @@ public class DevstralTokenizer implements Tokenizer {
 
     public DevstralTokenizer(Map<String, Object> metadata, Vocabulary vocabulary) {
         this.vocabulary = vocabulary;
-        this.compiledPattern = Pattern.compile(TEKKEN_PATTERN);
+        this.splitsText = TEKKEN_NUM3.equals(metadata.get("tokenizer.ggml.pre"));
+        this.compiledPattern =
+                splitsText
+                        ? Pattern.compile(TEKKEN_NUM3_PATTERN, Pattern.UNICODE_CHARACTER_CLASS)
+                        : Pattern.compile(TEKKEN_PATTERN);
 
         // Load token types for special token detection
         this.tokenTypes = (int[]) metadata.get("tokenizer.ggml.token_type");
@@ -177,6 +205,9 @@ public class DevstralTokenizer implements Tokenizer {
     }
 
     public int[] encode(String text) {
+        if (splitsText) {
+            return encodeOrdinary(text).stream().mapToInt(i -> i).toArray();
+        }
         StringBuilder sb = new StringBuilder();
         byte[] bytes = text.getBytes(StandardCharsets.UTF_8);
         for (byte b : bytes) {
@@ -218,9 +249,22 @@ public class DevstralTokenizer implements Tokenizer {
         List<String> textChunks = findAll(compiledPattern, text);
         List<Integer> ids = new ArrayList<>();
         for (String chunk : textChunks) {
-            ids.addAll(encodeChunk(chunk));
+            ids.addAll(encodeChunk(splitsText ? byteEncoded(chunk) : chunk));
         }
         return ids;
+    }
+
+    /** The pieces the pre-tokenizer cuts {@code text} into, before any merge. */
+    List<String> preTokenize(String text) {
+        return findAll(compiledPattern, text);
+    }
+
+    private static String byteEncoded(String text) {
+        StringBuilder sb = new StringBuilder();
+        for (byte b : text.getBytes(StandardCharsets.UTF_8)) {
+            sb.appendCodePoint(BYTE_ENCODER.get(Byte.toUnsignedInt(b)));
+        }
+        return sb.toString();
     }
 
     private List<Integer> encodeChunk(String chunk) {

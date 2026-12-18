@@ -441,6 +441,10 @@
             ─────────────────────────────────────────────────────────────────────── -->
         <profile>
             <id>accel-tests</id>
+            <properties>
+                <!-- Raised with -Daccel.device.memory for a model larger than the budget. -->
+                <accel.device.memory>20GB</accel.device.memory>
+            </properties>
             <build>
                 <plugins>
                     <plugin>
@@ -511,7 +515,7 @@
                                     -da:tornado.graal...
                                     -Dtornado.recover.bailout=False
                                     -Djitllm.deviceSample=false
-                                    -Dtornado.device.memory=20GB
+                                    -Dtornado.device.memory=${accel.device.memory}
                                     -Dtornado.cuda.priority=100
                                     -Dtornado.opencl.priority=0</argLine>
                         </configuration>

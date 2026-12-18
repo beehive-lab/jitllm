@@ -27,8 +27,8 @@ mapped to the nearest family.
 
 Registered architectures today: Llama, Mistral, Qwen2, Qwen2-MoE, Qwen3, DeepSeek-R1-Distill-Qwen,
 Granite, Phi-3, Gemma-4, Devstral, Qwen3.5 / 3.6 / 3.8 (`qwen35`), Qwen3.6 MoE (`qwen35moe`),
-GLM-4.7-Flash (`deepseek2`), LFM2-8B-A1B / LFM2.5-24B-A2B (`lfm2moe`) and gpt-oss-20b /
-gpt-oss-120b (`gpt-oss`).
+GLM-4.7-Flash (`deepseek2`), LFM2-8B-A1B / LFM2.5-24B-A2B (`lfm2moe`), gpt-oss-20b /
+gpt-oss-120b (`gpt-oss`) and Mistral 5 Nano (`nemochonk`, the CPU and CUDA).
 
 `qwen35` needed no recognition case at all — the file declares that architecture, nothing
 else claims the name, and the pass-through branch resolved it. A provider class and one
@@ -63,6 +63,54 @@ E2M1 values sharing an E8M0 exponent), the attention and vocabulary Q8_0. The to
 message the template always writes, the caller's system prompt as the developer message, and
 answers the model writes in an `analysis` channel and then a `final` one, ended by `<|return|>`.
 
+Mistral 5 (`nemochonk`, the `NemoChonk-Nano-95B-A7B` files llama.cpp converts) runs on the CPU
+and on CUDA (`NemochonkPlanProvider`), where the prompt is prefilled in chunks on the tensor cores
+and then decoded one token at a time: the file's BF16 projections are
+narrowed to F16 when loaded and its routed experts stay MXFP4, about 60 GB on the device, so it
+needs `--gpu-memory` of that order. Its 40 blocks mix
+positions two ways: 32 with a gated delta-product recurrence and 8 with multi-query attention (16
+query heads of 256 over one key/value head) that has no position encoding at all. A delta-product
+block runs three delta-rule updates per token on one state of 128-wide keys by 64-wide values per
+head, the decay on the first update only and the read-out on the last. The residual is three
+streams rather than one: every sub-layer reads a weighted sum of them through an RMS norm, and
+writes back a learned 3×3 mix of the streams plus its own share of the output. Feed-forwards are
+an ungated squared ReLU, its input soft-clamped to (-16, 16) by a tanh: the first two and last two
+blocks have a dense one 12288 wide, 8 delta-product blocks have none, and the other 28 blocks have
+a mixture of 512 experts (top 10, sigmoid router with a selection bias, weights normalized and
+scaled by 3.16) that run in a 768-wide latent space and are joined by one shared expert reading
+the full width. The router and the latent experts read the streams as they were before the block's mixer
+wrote to them. Every constant the file states is read from it; the three updates per token and
+the clamp are stated by llama.cpp's loader rather than the file, and taken from there. The
+tokenizer is Tekken v15, Devstral's byte-level BPE with its own pre-tokenizer (`tekken-num3`):
+words split at case boundaries and numbers in groups of three digits aligned from the right. Attention is dense up to the 2048 positions the file's
+sparse-attention indexer keeps, and the indexer only masks beyond that, so a context of 2048 is
+exact and the default; a longer one is refused with `GPUL-MEM-002` rather than run without the
+mask.
+
+Its batched prefill (`NemochonkBatchPrefillLayers`) runs every block over a chunk of the prompt
+in one graph. The projections are tensor-core GEMMs over the F16 weights with FP16 operands,
+skipping the row tiles past the chunk's last row. The convolution takes a lane per (row, channel):
+with four taps, every row is independent once the window the chunk started with is known. The
+delta-product update walks the chunk's rows in order inside the kernel, sixteen lanes to each
+value column of a head, its key rows held in registers and summed by warp shuffles, so no row
+waits on a barrier and the chunk width cannot change the answer. Attention over the FP16 cache
+runs on the tensor cores, a workgroup per 32 queries and head. The routed experts are sorted by
+expert and cut into tiles of one expert, and each tile's up and down projections are a
+tensor-core GEMM over the MXFP4 codes: a few integer operations place each code in an FP16
+exactly, and each block's scale is applied in FP32. The router stays FP32, eight rows sharing
+each read of its weights. The decode graphs take the weights, the key/value cache and the
+recurrent state from the prefill graph, so the plan holds the model once. On an A100 a 361-token
+prompt prefills at 2020 tokens per second rather than 68 one token at a time, a 985-token one at
+2460 and a 1801-token one at 2370; llama.cpp's prefill on the same file runs at about 2140 at 512
+tokens. A 25-token prompt runs at 210: the chunk's GEMMs then launch too few workgroups to fill
+the device.
+
+Its decode attention splits each query head's cached positions into 32 slices, each scanned by its
+own workgroup, and then merges them: a warp per slice over the FP16 cache, eight per slice over
+the FP32 one. One workgroup per head would leave the device nearly idle at this family's 16 heads,
+and its cost grows with the context. On an A100, decode after a 1801-token prompt runs at 78
+tokens per second rather than 23, and after a 25-token one at 81 rather than 75.
+
 ### Tool calling per family
 
 Each family's tool rendering follows the chat template embedded in its GGUF. The unit tests
@@ -83,6 +131,7 @@ compare the encoder's output with that template rendered by Jinja2
 | Phi-3 mini | no | no tools in the template (GGUF or upstream) |
 | GLM-4.7-Flash (`deepseek2`) | no | `Glm4ChatFormat` implements no tool format |
 | LFM2 / LFM2.5 MoE (`lfm2moe`) | yes | `List of tools: [...]` in the system turn; calls as a Python-style list of keyword calls between `<\|tool_call_start\|>` and `<\|tool_call_end\|>`; `tool` turns. LFM2-8B-A1B wraps the list in `<\|tool_list_start\|>…<\|tool_list_end\|>` and each result in `<\|tool_response_start\|>…<\|tool_response_end\|>` |
+| Mistral 5 (`nemochonk`) | no, for now | `NemochonkChatFormat` renders no tool format |
 | gpt-oss | no, for now | Harmony declares tools as a TypeScript-like namespace in the developer message and calls them in the `commentary` channel; `HarmonyChatFormat` does not render that yet |
 | Mistral v0.3, Devstral | no, for now | the Mistral v0.3 GGUF template has no tools; the upstream one does (`[AVAILABLE_TOOLS]`), but it needs this format's non-tool turns reworked first |
 
@@ -219,7 +268,7 @@ batched; greedy text is identical in every row:
 On CUDA every family has a batched prefill on the tensor cores: Llama (F16, Q8_0, Q4_0),
 Mistral, Qwen2 / DeepSeek-R1-Distill-Qwen, Qwen3, Phi-3, Granite, Devstral (F16, Q8_0, Q4_K),
 Qwen2-MoE, Gemma 4, Qwen3.5 / 3.6 / 3.8, deepseek2, gpt-oss (in chunks that are a multiple of
-128) and `lfm2moe`, whose experts are grouped by expert and run `GroupedExpertMmaKernels` over
+128), Mistral 5 (`nemochonk`) and `lfm2moe`, whose experts are grouped by expert and run `GroupedExpertMmaKernels` over
 the weights' integer codes, each group's scale applied in FP32. It is the default,
 in chunks of 512, wherever the family's batched prefill builds on the device; elsewhere the
 single-token plan runs. `--with-prefill-decode --batch-prefill-size N` chooses the chunk, and an

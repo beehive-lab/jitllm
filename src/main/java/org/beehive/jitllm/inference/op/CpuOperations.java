@@ -101,6 +101,62 @@ public final class CpuOperations {
     }
 
     /**
+     * One product of a {@link #matVecs} group: {@code out[outOffset + r] = weight[weightOffset + r
+     * * columns ..] · in[inOffset ..]} for every row {@code r} below {@code rows}.
+     */
+    public record MatVec(
+            FloatTensor weight,
+            int weightOffset,
+            FloatTensor in,
+            int inOffset,
+            FloatTensor out,
+            int outOffset,
+            int rows,
+            int columns) {
+
+        /** A whole matrix times a whole vector, into the start of {@code out}. */
+        public static MatVec of(
+                FloatTensor weight, FloatTensor in, FloatTensor out, int rows, int columns) {
+            return new MatVec(weight, 0, in, 0, out, 0, rows, columns);
+        }
+    }
+
+    /**
+     * {@code MatMul} for several independent products in a single parallel loop over all their
+     * rows.
+     *
+     * <p>Each row is the same dot product {@link #matVec} computes, so the results are identical;
+     * what changes is that the group pays for one fork and join instead of one per product. That
+     * matters at decode, where many products are too small to amortize waking every worker.
+     */
+    public static void matVecs(MatVec... products) {
+        int[] starts = new int[products.length + 1];
+        for (int p = 0; p < products.length; p++) {
+            starts[p + 1] = starts[p] + products[p].rows();
+        }
+        Parallel.parallelFor(
+                0,
+                starts[products.length],
+                r -> {
+                    int p = 0;
+                    while (r >= starts[p + 1]) {
+                        p++;
+                    }
+                    MatVec m = products[p];
+                    int row = r - starts[p];
+                    m.out()
+                            .setFloat(
+                                    m.outOffset() + row,
+                                    m.weight()
+                                            .dot(
+                                                    m.weightOffset() + row * m.columns(),
+                                                    m.in(),
+                                                    m.inOffset(),
+                                                    m.columns()));
+                });
+    }
+
+    /**
      * {@code RoPE} — rotate the query and key projections in place, interleaved pairs.
      *
      * <p>Reads the precomputed sine and cosine tables rather than computing angles inline, which is
@@ -432,6 +488,27 @@ public final class CpuOperations {
     }
 
     /**
+     * {@code L2Norm} with {@code eps} added under the root rather than used as a floor: {@code x /
+     * √(Σx² + eps)}.
+     *
+     * <p>Mistral 5's delta-product layers normalize this way: llama.cpp forms it as an RMS norm
+     * with {@code eps / size} and then scales by {@code 1/√size}, and this follows that order. The
+     * two forms of {@link #l2Norm} differ only once {@code Σx²} approaches {@code eps}.
+     *
+     * @param values the buffer holding the slice
+     * @param offset where the slice starts
+     * @param size how many elements it spans
+     * @param eps the term added to the sum of squares
+     */
+    public static void l2NormEpsilonUnderRoot(FloatTensor values, int offset, int size, float eps) {
+        float ss = values.reduce(offset, size, 0f, (acc, xi) -> acc + xi * xi);
+        final float inv =
+                (1.0f / (float) Math.sqrt(ss / size + eps / size))
+                        * (1.0f / (float) Math.sqrt(size));
+        values.mapWithIndexInPlace(offset, size, (value, index) -> inv * value);
+    }
+
+    /**
      * {@code CausalConv1d} — one step of a depthwise causal convolution, advancing its window.
      *
      * <p>Depthwise: each channel is convolved with its own taps and never mixes with another, so
@@ -537,23 +614,62 @@ public final class CpuOperations {
             int valueHeads,
             int keyHeads,
             int stateDim) {
-        final float[] correction = new float[stateDim];
+        deltaRuleUpdate(q, k, v, decay, beta, state, out, valueHeads, keyHeads, stateDim, stateDim);
+    }
+
+    /**
+     * {@link #deltaRuleUpdate(FloatTensor, FloatTensor, FloatTensor, FloatTensor, FloatTensor,
+     * FloatTensor, FloatTensor, int, int, int)} for heads whose keys and values differ in width.
+     *
+     * <p>The same arithmetic in the same order: with {@code keyDim == valueDim} the two are
+     * bit-identical. Mistral 5's delta-product layers read 128-wide keys into 64-wide values; the
+     * state is then {@code keyDim × valueDim} per head rather than a square padded with columns
+     * that stay zero, which is what ggml does to reuse its square kernel.
+     *
+     * <p>State layout is {@code (h * keyDim + i) * valueDim + j}: row {@code i} indexes the key
+     * dimension and column {@code j} the value dimension.
+     *
+     * @param q queries, {@code keyHeads * keyDim}, already normalized and scaled
+     * @param k keys, {@code keyHeads * keyDim}, already normalized
+     * @param v values, {@code valueHeads * valueDim}
+     * @param decay per value head, already exponentiated
+     * @param beta per value head, already through the logistic
+     * @param state the retained matrices, {@code valueHeads * keyDim * valueDim}, updated in place
+     * @param out the readout, {@code valueHeads * valueDim}
+     * @param valueHeads how many value heads
+     * @param keyHeads how many key heads there are to cycle through
+     * @param keyDim the width of a query or key head
+     * @param valueDim the width of a value head
+     */
+    public static void deltaRuleUpdate(
+            FloatTensor q,
+            FloatTensor k,
+            FloatTensor v,
+            FloatTensor decay,
+            FloatTensor beta,
+            FloatTensor state,
+            FloatTensor out,
+            int valueHeads,
+            int keyHeads,
+            int keyDim,
+            int valueDim) {
+        final float[] correction = new float[valueDim];
         for (int h = 0; h < valueHeads; h++) {
-            final int stateBase = h * stateDim * stateDim;
-            final int kvBase = (h % keyHeads) * stateDim;
-            final int vBase = h * stateDim;
+            final int stateBase = h * keyDim * valueDim;
+            final int kvBase = (h % keyHeads) * keyDim;
+            final int vBase = h * valueDim;
             final float g = decay.getFloat(h);
             final float b = beta.getFloat(h);
 
             // Forget, and read what the state already predicts for this key, in one sweep: the
             // decayed state is what the prediction must be taken against.
-            for (int j = 0; j < stateDim; j++) {
+            for (int j = 0; j < valueDim; j++) {
                 correction[j] = 0f;
             }
-            for (int i = 0; i < stateDim; i++) {
+            for (int i = 0; i < keyDim; i++) {
                 final float ki = k.getFloat(kvBase + i);
-                final int row = stateBase + i * stateDim;
-                for (int j = 0; j < stateDim; j++) {
+                final int row = stateBase + i * valueDim;
+                for (int j = 0; j < valueDim; j++) {
                     float decayed = state.getFloat(row + j) * g;
                     state.setFloat(row + j, decayed);
                     correction[j] += decayed * ki;
@@ -561,20 +677,20 @@ public final class CpuOperations {
             }
 
             // The delta: how far the value is from that prediction, scaled by beta.
-            for (int j = 0; j < stateDim; j++) {
+            for (int j = 0; j < valueDim; j++) {
                 correction[j] = (v.getFloat(vBase + j) - correction[j]) * b;
             }
 
             // Write the outer product, and read the state back out against the query in the same
             // sweep — the readout must see the updated state.
-            for (int j = 0; j < stateDim; j++) {
+            for (int j = 0; j < valueDim; j++) {
                 out.setFloat(vBase + j, 0f);
             }
-            for (int i = 0; i < stateDim; i++) {
+            for (int i = 0; i < keyDim; i++) {
                 final float ki = k.getFloat(kvBase + i);
                 final float qi = q.getFloat(kvBase + i);
-                final int row = stateBase + i * stateDim;
-                for (int j = 0; j < stateDim; j++) {
+                final int row = stateBase + i * valueDim;
+                for (int j = 0; j < valueDim; j++) {
                     float updated = state.getFloat(row + j) + ki * correction[j];
                     state.setFloat(row + j, updated);
                     out.setFloat(vBase + j, out.getFloat(vBase + j) + updated * qi);
@@ -616,6 +732,69 @@ public final class CpuOperations {
                         base + i, weight.getFloat(i) * (inv * values.getFloat(base + i)) * silu);
             }
         }
+    }
+
+    /**
+     * {@code GateThenNorm} — {@code rms_norm(x * silu(gate)) * weight}, per head: Mamba2's output
+     * gate.
+     *
+     * <p>Not {@link #gatedNorm} with its arguments moved. That normalizes and then gates, so the
+     * gate's magnitude survives; this gates and then normalizes, so only the gate's pattern across
+     * a head does. And the weight here spans every channel of every head rather than one head's
+     * width.
+     *
+     * @param values the branch output, {@code heads * headDim}, gated and normalized in place
+     * @param gate the gate projection, the same shape, read through a SiLU
+     * @param weight the learned scale, {@code heads * headDim} long, one per channel
+     * @param heads how many heads
+     * @param headDim the width normalization runs over
+     */
+    public static void gateThenRmsNorm(
+            FloatTensor values,
+            FloatTensor gate,
+            FloatTensor weight,
+            int heads,
+            int headDim,
+            float rmsNormEps) {
+        for (int h = 0; h < heads; h++) {
+            final int base = h * headDim;
+            for (int i = 0; i < headDim; i++) {
+                float z = gate.getFloat(base + i);
+                float silu = z / (float) (1.0 + Math.exp(-z));
+                values.setFloat(base + i, values.getFloat(base + i) * silu);
+            }
+            float ss = values.reduce(base, headDim, 0f, (acc, xi) -> acc + xi * xi);
+            ss /= headDim;
+            ss += rmsNormEps;
+            final float inv = (float) (1.0 / Math.sqrt(ss));
+            for (int i = 0; i < headDim; i++) {
+                values.setFloat(
+                        base + i, weight.getFloat(base + i) * (inv * values.getFloat(base + i)));
+            }
+        }
+    }
+
+    /**
+     * {@code SquaredRelu} — {@code relu(x)²}, with the input first soft-clamped to {@code (-limit,
+     * limit)} by {@code limit · tanh(x / limit)}.
+     *
+     * <p>The clamp bounds what the square can produce, which is what makes the activation safe to
+     * run in low precision. {@code limit <= 0} is the plain squared ReLU.
+     *
+     * @param values the buffer, activated in place
+     * @param offset where the slice starts
+     * @param size how many elements it spans
+     * @param limit the soft clamp, or zero for none
+     */
+    public static void squaredRelu(FloatTensor values, int offset, int size, float limit) {
+        values.mapWithIndexInPlace(
+                offset,
+                size,
+                (value, index) -> {
+                    float x = limit > 0f ? limit * (float) Math.tanh(value / limit) : value;
+                    float r = Math.max(x, 0f);
+                    return r * r;
+                });
     }
 
     /** The softplus {@code log(1 + exp(x))}, evaluated so a large argument does not overflow. */
@@ -697,6 +876,21 @@ public final class CpuOperations {
             int topK,
             int dim) {
         routerWeight.matmul(input, scores, numberOfExperts, dim);
+        moeSelectSigmoid(
+                scores, selectionBias, selectedIds, selectedWeights, numberOfExperts, topK);
+    }
+
+    /**
+     * The selection half of {@link #moeRouterSigmoid}, for router logits already in {@code scores}:
+     * replaces them with their logistic, then selects and weights exactly as that method documents.
+     */
+    public static void moeSelectSigmoid(
+            FloatTensor scores,
+            FloatTensor selectionBias,
+            int[] selectedIds,
+            float[] selectedWeights,
+            int numberOfExperts,
+            int topK) {
         for (int e = 0; e < numberOfExperts; e++) {
             scores.setFloat(e, logistic(scores.getFloat(e)));
         }
