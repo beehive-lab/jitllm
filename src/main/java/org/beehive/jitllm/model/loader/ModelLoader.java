@@ -313,8 +313,7 @@ public final class ModelLoader {
             case MXFP4 ->
                     MXFP4TornadoTensor.fromTornadoMemorySegment(
                             entry.memorySegment(), shapeOf(entry));
-            case BF16 ->
-                    TornadoTensorLoader.convertBF16ToFP16(rawTensorData(entry), shapeOf(entry));
+            case BF16 -> TornadoTensorLoader.convertBF16ToFP16(loadTensor(entry), shapeOf(entry));
             default ->
                     throw new ModelLoadException(
                             DiagnosticCode.MODEL_MALFORMED.prefix()
@@ -363,23 +362,5 @@ public final class ModelLoader {
     /** The dimensions the file gives {@code entry}, recorded on the device tensor built from it. */
     private static Shape shapeOf(GGMLTensorEntry entry) {
         return Shape.of(entry.shape());
-    }
-
-    /**
-     * The entry's tensor data, read as a CPU tensor, past the device array header.
-     *
-     * <p>An entry loaded for the device is prefixed with TornadoVM's array header; how wide that is
-     * is the backend's knowledge, so the slice comes from there.
-     */
-    /** A device-loaded entry's data as a host tensor, its array header skipped. */
-    static FloatTensor rawTensorData(GGMLTensorEntry entry) {
-        GGMLTensorEntry dataEntry =
-                new GGMLTensorEntry(
-                        entry.mappedFile(),
-                        entry.name(),
-                        entry.ggmlType(),
-                        entry.shape(),
-                        TornadoTensorLoader.withoutArrayHeader(entry.memorySegment()));
-        return loadTensor(dataEntry);
     }
 }

@@ -281,11 +281,7 @@ public class Gemma4ModelLoader extends AbstractModelLoader<Gemma4, Gemma4Configu
                         loadArrayOfTornadoTensorsNullable(
                                 nl,
                                 i -> tensorEntries.get("blk." + i + ".layer_output_scale.weight")),
-                        ple
-                                ? longIndexed(
-                                        stripTornadoArrayHeader(
-                                                tensorEntries.get("per_layer_token_embd.weight")))
-                                : null,
+                        ple ? longIndexed(tensorEntries.get("per_layer_token_embd.weight")) : null,
                         ple
                                 ? loadTornadoTensorNative(
                                         tensorEntries.get("per_layer_model_proj.weight"))
@@ -308,26 +304,6 @@ public class Gemma4ModelLoader extends AbstractModelLoader<Gemma4, Gemma4Configu
     }
 
     // @formatter:on
-
-    /**
-     * Tensor entries produced by {@link GGUF#loadTensorsTornado} prefix every {@code
-     * memorySegment()} with a 16-byte TornadoVM array header (so the data can be wrapped as a
-     * native array without copying) -- but {@code per_layer_token_embd} is kept as a raw entry and
-     * addressed with byte-offset arithmetic that assumes the segment starts at the tensor's actual
-     * data, mirroring the CPU path's {@link ModelLoader#copyEmbeddingRow} over a {@link
-     * GGUF#loadTensorsStandard}-produced entry, which has no such header. Slice past the header so
-     * both code paths see the same layout.
-     *
-     * <p>How wide that header is is the backend's knowledge, not this loader's.
-     */
-    private static GGMLTensorEntry stripTornadoArrayHeader(GGMLTensorEntry entry) {
-        return new GGMLTensorEntry(
-                entry.mappedFile(),
-                entry.name(),
-                entry.ggmlType(),
-                entry.shape(),
-                TornadoTensorLoader.withoutArrayHeader(entry.memorySegment()));
-    }
 
     /**
      * Like {@link ModelLoader#loadArrayOfTornadoTensorsNative}, but tolerates missing entries

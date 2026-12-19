@@ -29,37 +29,10 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Map;
 import org.beehive.jitllm.format.GGUF.GGUFTensorInfo;
-import org.beehive.jitllm.runtime.backend.BackendId;
-import org.beehive.jitllm.runtime.backend.Device;
-import org.beehive.jitllm.runtime.backend.DeviceCapabilities;
-import org.beehive.jitllm.runtime.backend.DeviceId;
 import org.junit.Test;
 
 /** Mapping a tensor for a device never writes the model file. */
 public class GGUFTensorBoundsTest {
-
-    private static final Device DEVICE =
-            new Device() {
-                @Override
-                public DeviceId id() {
-                    return DeviceId.of(BackendId.METAL, "0");
-                }
-
-                @Override
-                public DeviceCapabilities capabilities() {
-                    return DeviceCapabilities.of();
-                }
-
-                @Override
-                public String displayName() {
-                    return "test";
-                }
-
-                @Override
-                public long nativeArrayHeaderBytes() {
-                    return 16;
-                }
-            };
 
     @Test
     public void aTypeWithNoLayoutIsRefusedAndTheFileKeepsItsSize() throws IOException {
@@ -83,7 +56,7 @@ public class GGUFTensorBoundsTest {
                                 Exception.class,
                                 () ->
                                         GGUF.loadTensorsTornado(
-                                                channel, 64, Map.of(info.name(), info), DEVICE));
+                                                channel, 64, Map.of(info.name(), info)));
                 assertTrue(e.getMessage(), e.getMessage().contains(info.name()));
             }
             assertEquals(128, Files.size(file));

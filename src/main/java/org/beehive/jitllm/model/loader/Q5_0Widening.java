@@ -40,19 +40,16 @@ public final class Q5_0Widening {
     /**
      * @param source the Q5_0 data, starting at {@code sourceOffset}
      * @param elements values in the tensor, a multiple of 32
-     * @param headerBytes zeroed bytes to leave in front of the result, for a device array header
      */
-    public static MemorySegment toQ8_0(
-            MemorySegment source, long sourceOffset, long elements, long headerBytes) {
+    public static MemorySegment toQ8_0(MemorySegment source, long sourceOffset, long elements) {
         if (elements % BLOCK != 0) {
             throw new IllegalArgumentException("Q5_0 tensor of " + elements + " values");
         }
         long blocks = elements / BLOCK;
-        MemorySegment out = Arena.ofAuto().allocate(headerBytes + blocks * Q8_0_BLOCK_BYTES, 4);
-        out.asSlice(0, headerBytes).fill((byte) 0);
+        MemorySegment out = Arena.ofAuto().allocate(blocks * Q8_0_BLOCK_BYTES, 4);
         for (long b = 0; b < blocks; b++) {
             long in = sourceOffset + b * Q5_0_BLOCK_BYTES;
-            long o = headerBytes + b * Q8_0_BLOCK_BYTES;
+            long o = b * Q8_0_BLOCK_BYTES;
             out.set(
                     ValueLayout.JAVA_SHORT_UNALIGNED,
                     o,

@@ -26,7 +26,6 @@ import java.util.HashMap;
 import java.util.Map;
 import org.beehive.jitllm.auxiliary.Pair;
 import org.beehive.jitllm.backend.tornado.TornadoVMMasterPlan;
-import org.beehive.jitllm.backend.tornado.device.TornadoDevices;
 import org.beehive.jitllm.format.DataTypeMapping;
 import org.beehive.jitllm.format.GGMLTensorEntry;
 import org.beehive.jitllm.format.GGMLType;
@@ -152,10 +151,7 @@ public abstract class AbstractModelLoader<M extends Model, C extends Configurati
             if (useTornadovm) {
                 tensorEntries =
                         GGUF.loadTensorsTornado(
-                                fileChannel,
-                                gguf.getTensorDataOffset(),
-                                gguf.getTensorInfos(),
-                                TornadoDevices.current());
+                                fileChannel, gguf.getTensorDataOffset(), gguf.getTensorInfos());
             } else {
                 tensorEntries =
                         GGUF.loadTensorsStandard(

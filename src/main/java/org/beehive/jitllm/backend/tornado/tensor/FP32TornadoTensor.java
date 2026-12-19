@@ -31,7 +31,7 @@ public class FP32TornadoTensor extends TornadoTensor {
     }
 
     public static FP32TornadoTensor fromTornadoMemorySegment(MemorySegment segment, Shape shape) {
-        return new FP32TornadoTensor(NativeArrays.floats(segment), shape);
+        return new FP32TornadoTensor(FloatArray.wrap(segment), shape);
     }
 
     @Override

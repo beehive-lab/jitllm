@@ -21,7 +21,6 @@ import java.util.HashSet;
 import java.util.Locale;
 import java.util.Set;
 import java.util.function.Supplier;
-import org.beehive.jitllm.backend.tornado.tensor.NativeArrays;
 import org.beehive.jitllm.runtime.backend.BackendId;
 import org.beehive.jitllm.runtime.backend.Device;
 import org.beehive.jitllm.runtime.backend.DeviceCapabilities;
@@ -123,7 +122,6 @@ public final class TornadoDevices {
                 DeviceId.of(backendId(type), platformName),
                 platformName,
                 capabilitiesOf(type, platformName, deviceInfo),
-                NativeArrays.HEADER_BYTES,
                 maxWorkGroup,
                 computeUnits,
                 localMemory);
@@ -138,9 +136,7 @@ public final class TornadoDevices {
                 return describe(backend.getBackendType(), backend.getDefaultDevice());
             } catch (RuntimeException | LinkageError e) {
                 // No accelerator present. The identity still has to be stable and comparable.
-                // No accelerator: no native-array header either, which is what a caller mapping
-                // for it should reserve.
-                return new ResolvedDevice(BackendId.CPU, UNAVAILABLE, DeviceCapabilities.NONE, 0L);
+                return new ResolvedDevice(BackendId.CPU, UNAVAILABLE, DeviceCapabilities.NONE);
             }
         }
     }
@@ -435,25 +431,13 @@ public final class TornadoDevices {
             DeviceId id,
             String displayName,
             DeviceCapabilities capabilities,
-            long nativeArrayHeaderBytes,
             long maxWorkGroupSize,
             int computeUnits,
             long localMemoryBytes)
             implements Device {
 
-        ResolvedDevice(
-                BackendId backend,
-                String platformName,
-                DeviceCapabilities capabilities,
-                long nativeArrayHeaderBytes) {
-            this(
-                    DeviceId.of(backend, platformName),
-                    platformName,
-                    capabilities,
-                    nativeArrayHeaderBytes,
-                    0L,
-                    0,
-                    0L);
+        ResolvedDevice(BackendId backend, String platformName, DeviceCapabilities capabilities) {
+            this(DeviceId.of(backend, platformName), platformName, capabilities, 0L, 0, 0L);
         }
     }
 }

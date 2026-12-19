@@ -23,7 +23,6 @@ import static org.junit.Assert.assertThrows;
 
 import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
-import org.beehive.jitllm.backend.tornado.tensor.NativeArrays;
 import org.beehive.jitllm.backend.tornado.tensor.Q4_0TornadoTensor;
 import org.beehive.jitllm.backend.tornado.tensor.TornadoTensor;
 import org.beehive.jitllm.backend.tornado.tensor.TornadoTensorLoader;
@@ -38,8 +37,7 @@ import uk.ac.manchester.tornado.api.types.arrays.ByteArray;
  * A device tensor read from a file records the dimensions the file gives it, so that what happens
  * to it on the device can be decided from the tensor itself.
  *
- * <p>No model file and no device: the entries are synthesized with TornadoVM's array header in
- * front, as the loader receives them.
+ * <p>No model file and no device: the entries are synthesized.
  */
 public class DeviceTensorShapeTest {
 
@@ -50,9 +48,8 @@ public class DeviceTensorShapeTest {
 
     private static GGMLTensorEntry entry(Arena arena, GGMLType type) {
         long dataBytes = type.byteSizeFor(ELEMENTS);
-        long header = NativeArrays.HEADER_BYTES;
-        MemorySegment withHeader = arena.allocate(header + dataBytes);
-        return new GGMLTensorEntry(withHeader, "blk.0.ffn_up.weight", type, SHAPE, withHeader);
+        MemorySegment data = arena.allocate(dataBytes, 4);
+        return new GGMLTensorEntry(data, "blk.0.ffn_up.weight", type, SHAPE, data);
     }
 
     private static void assertShape(TornadoTensor tensor) {

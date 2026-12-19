@@ -26,9 +26,8 @@ import uk.ac.manchester.tornado.api.types.arrays.TornadoNativeArray;
  *
  * <p>A run of a matrix's rows, or of a stack's experts, is contiguous: when the tensor was mapped
  * from the model file ({@link MappedFileRegions}), the shard is that run mapped again on its own,
- * the native array header TornadoVM needs in a private page in front of it, and nothing is copied.
- * Every other shard, and every shard of a tensor not mapped from the file, is a copy in its own
- * array.
+ * and nothing is copied. Every other shard, and every shard of a tensor not mapped from the file,
+ * is a copy in its own array.
  */
 // @formatter:on
 public final class TensorSlices {
@@ -162,17 +161,15 @@ public final class TensorSlices {
      */
     private static TornadoTensor mapped(TornadoTensor tensor, long from, long bytes, Shape shape) {
         MappedFileRegions.Region region = MappedFileRegions.of(data(tensor));
-        if (region == null
-                || !MappedFileRegions.mappable(region, from, NativeArrays.HEADER_BYTES)) {
+        if (region == null || !MappedFileRegions.mappable(region, from)) {
             return null;
         }
-        MemorySegment segment =
-                MappedFileRegions.map(region, from, bytes, NativeArrays.HEADER_BYTES);
+        MemorySegment segment = MappedFileRegions.map(region, from, bytes);
         return switch (tensor.dataType()) {
-            case F32 -> new FP32TornadoTensor(NativeArrays.floats(segment), shape);
-            case F16 -> new FP16TornadoTensor(NativeArrays.halfFloats(segment), shape);
-            case Q8_0 -> new Q8_0TornadoTensor(NativeArrays.bytes(segment), shape);
-            case Q4_0 -> new Q4_0TornadoTensor(NativeArrays.bytes(segment), shape);
+            case F32 -> new FP32TornadoTensor(FloatArray.wrap(segment), shape);
+            case F16 -> new FP16TornadoTensor(HalfFloatArray.wrap(segment), shape);
+            case Q8_0 -> new Q8_0TornadoTensor(ByteArray.wrap(segment), shape);
+            case Q4_0 -> new Q4_0TornadoTensor(ByteArray.wrap(segment), shape);
             default -> null;
         };
     }
@@ -194,7 +191,7 @@ public final class TensorSlices {
         };
     }
 
-    /** The tensor's values, without the native array header. */
+    /** The tensor's values. */
     private static MemorySegment data(TornadoTensor tensor) {
         return ((TornadoNativeArray) tensor.deviceArray()).getSegment();
     }

@@ -31,7 +31,7 @@ public class FP16TornadoTensor extends TornadoTensor {
     }
 
     public static FP16TornadoTensor fromTornadoMemorySegment(MemorySegment segment, Shape shape) {
-        return new FP16TornadoTensor(NativeArrays.halfFloats(segment), shape);
+        return new FP16TornadoTensor(HalfFloatArray.wrap(segment), shape);
     }
 
     @Override
