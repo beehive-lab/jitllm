@@ -57,7 +57,7 @@ public final class TornadoTensorLoader {
      * is entitled to change.
      */
     public static MemorySegment withoutArrayHeader(MemorySegment segment) {
-        return segment.asSlice(TornadoNativeArray.ARRAY_HEADER);
+        return segment.asSlice(NativeArrays.HEADER_BYTES);
     }
 
     /**
@@ -67,7 +67,7 @@ public final class TornadoTensorLoader {
      * the existing FP16 GPU kernels already expect.
      */
     public static FP16TornadoTensor convertBF16ToFP16(FloatTensor source, Shape shape) {
-        long headerBytes = TornadoNativeArray.ARRAY_HEADER;
+        long headerBytes = NativeArrays.HEADER_BYTES;
         int numElements = source.size();
 
         MemorySegment nativeSegment =

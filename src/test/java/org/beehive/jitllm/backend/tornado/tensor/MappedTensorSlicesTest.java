@@ -24,7 +24,7 @@ import uk.ac.manchester.tornado.api.types.arrays.TornadoNativeArray;
  */
 public class MappedTensorSlicesTest {
 
-    private static final int HEADER = (int) TornadoNativeArray.ARRAY_HEADER;
+    private static final int HEADER = (int) NativeArrays.HEADER_BYTES;
 
     /** Q8_0 bytes of a row of 64 values: two blocks of a scale and 32 quants. */
     private static final int ROW = 2 * 34;

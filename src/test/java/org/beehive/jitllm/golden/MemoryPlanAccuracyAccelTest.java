@@ -23,6 +23,7 @@ import static org.junit.Assume.assumeTrue;
 import java.nio.file.Path;
 import org.beehive.jitllm.backend.tornado.device.TornadoDevices;
 import org.beehive.jitllm.backend.tornado.memory.TornadoMemoryModel;
+import org.beehive.jitllm.backend.tornado.tensor.NativeArrays;
 import org.beehive.jitllm.golden.GoldenFixture.Fixture;
 import org.beehive.jitllm.model.Model;
 import org.beehive.jitllm.model.loader.ModelLoader;
@@ -287,8 +288,8 @@ public class MemoryPlanAccuracyAccelTest {
                 continue;
             }
             if (o instanceof uk.ac.manchester.tornado.api.types.arrays.TornadoNativeArray na) {
-                if (addresses.add(na.getSegmentWithHeader().address())) {
-                    total += na.getNumBytesOfSegmentWithHeader();
+                if (addresses.add(na.getSegment().address())) {
+                    total += na.getNumBytesOfSegment() + NativeArrays.HEADER_BYTES;
                 }
                 continue;
             }

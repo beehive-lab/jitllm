@@ -163,16 +163,16 @@ public final class TensorSlices {
     private static TornadoTensor mapped(TornadoTensor tensor, long from, long bytes, Shape shape) {
         MappedFileRegions.Region region = MappedFileRegions.of(data(tensor));
         if (region == null
-                || !MappedFileRegions.mappable(region, from, TornadoNativeArray.ARRAY_HEADER)) {
+                || !MappedFileRegions.mappable(region, from, NativeArrays.HEADER_BYTES)) {
             return null;
         }
         MemorySegment segment =
-                MappedFileRegions.map(region, from, bytes, TornadoNativeArray.ARRAY_HEADER);
+                MappedFileRegions.map(region, from, bytes, NativeArrays.HEADER_BYTES);
         return switch (tensor.dataType()) {
-            case F32 -> new FP32TornadoTensor(FloatArray.fromSegmentShallow(segment), shape);
-            case F16 -> new FP16TornadoTensor(HalfFloatArray.fromSegmentShallow(segment), shape);
-            case Q8_0 -> new Q8_0TornadoTensor(ByteArray.fromSegmentShallow(segment), shape);
-            case Q4_0 -> new Q4_0TornadoTensor(ByteArray.fromSegmentShallow(segment), shape);
+            case F32 -> new FP32TornadoTensor(NativeArrays.floats(segment), shape);
+            case F16 -> new FP16TornadoTensor(NativeArrays.halfFloats(segment), shape);
+            case Q8_0 -> new Q8_0TornadoTensor(NativeArrays.bytes(segment), shape);
+            case Q4_0 -> new Q4_0TornadoTensor(NativeArrays.bytes(segment), shape);
             default -> null;
         };
     }

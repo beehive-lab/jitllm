@@ -23,6 +23,7 @@ import static org.junit.Assert.assertThrows;
 
 import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
+import org.beehive.jitllm.backend.tornado.tensor.NativeArrays;
 import org.beehive.jitllm.backend.tornado.tensor.Q4_0TornadoTensor;
 import org.beehive.jitllm.backend.tornado.tensor.TornadoTensor;
 import org.beehive.jitllm.backend.tornado.tensor.TornadoTensorLoader;
@@ -32,7 +33,6 @@ import org.beehive.jitllm.runtime.tensor.DataType;
 import org.beehive.jitllm.runtime.tensor.Shape;
 import org.junit.Test;
 import uk.ac.manchester.tornado.api.types.arrays.ByteArray;
-import uk.ac.manchester.tornado.api.types.arrays.TornadoNativeArray;
 
 /**
  * A device tensor read from a file records the dimensions the file gives it, so that what happens
@@ -50,7 +50,7 @@ public class DeviceTensorShapeTest {
 
     private static GGMLTensorEntry entry(Arena arena, GGMLType type) {
         long dataBytes = type.byteSizeFor(ELEMENTS);
-        long header = TornadoNativeArray.ARRAY_HEADER;
+        long header = NativeArrays.HEADER_BYTES;
         MemorySegment withHeader = arena.allocate(header + dataBytes);
         return new GGMLTensorEntry(withHeader, "blk.0.ffn_up.weight", type, SHAPE, withHeader);
     }

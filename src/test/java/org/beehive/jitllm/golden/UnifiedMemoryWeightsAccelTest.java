@@ -32,6 +32,7 @@ import java.util.List;
 import java.util.Set;
 import org.beehive.jitllm.backend.tornado.TornadoVMMasterPlan;
 import org.beehive.jitllm.backend.tornado.plan.UnifiedMemoryWeights;
+import org.beehive.jitllm.backend.tornado.tensor.NativeArrays;
 import org.beehive.jitllm.backend.tornado.workspace.TornadoWorkspace;
 import org.beehive.jitllm.golden.GoldenFixture.Fixture;
 import org.beehive.jitllm.inference.PromptIngestion;
@@ -69,7 +70,7 @@ public class UnifiedMemoryWeightsAccelTest {
             ByteArray mapped;
             try (FileChannel channel = FileChannel.open(file, READ, WRITE)) {
                 mapped =
-                        ByteArray.fromSegmentShallow(
+                        NativeArrays.bytes(
                                 channel.map(
                                         FileChannel.MapMode.PRIVATE, 0, 1 << 16, Arena.ofAuto()));
             }

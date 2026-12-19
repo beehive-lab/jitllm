@@ -21,6 +21,7 @@ import java.util.HashSet;
 import java.util.Locale;
 import java.util.Set;
 import java.util.function.Supplier;
+import org.beehive.jitllm.backend.tornado.tensor.NativeArrays;
 import org.beehive.jitllm.runtime.backend.BackendId;
 import org.beehive.jitllm.runtime.backend.Device;
 import org.beehive.jitllm.runtime.backend.DeviceCapabilities;
@@ -29,7 +30,6 @@ import org.beehive.jitllm.runtime.backend.DeviceId;
 import uk.ac.manchester.tornado.api.common.TornadoDevice;
 import uk.ac.manchester.tornado.api.enums.TornadoVMBackendType;
 import uk.ac.manchester.tornado.api.runtime.TornadoRuntimeProvider;
-import uk.ac.manchester.tornado.api.types.arrays.TornadoNativeArray;
 
 /**
  * The one place this process asks TornadoVM what it is running on.
@@ -123,7 +123,7 @@ public final class TornadoDevices {
                 DeviceId.of(backendId(type), platformName),
                 platformName,
                 capabilitiesOf(type, platformName, deviceInfo),
-                TornadoNativeArray.ARRAY_HEADER,
+                NativeArrays.HEADER_BYTES,
                 maxWorkGroup,
                 computeUnits,
                 localMemory);
