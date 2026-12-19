@@ -229,7 +229,7 @@ public class DeepSeek2ModelLoader extends AbstractModelLoader<DeepSeek2, DeepSee
             long elements = elementCount(entry);
             return new Q8_0FloatTensor(
                     Math.toIntExact(elements),
-                    Q5_0Widening.toQ8_0(entry.memorySegment(), 0, elements, 0));
+                    Q5_0Widening.toQ8_0(entry.memorySegment(), 0, elements));
         }
         return ModelLoader.loadTensor(entry);
     }

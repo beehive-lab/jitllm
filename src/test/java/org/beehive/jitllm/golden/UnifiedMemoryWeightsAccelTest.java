@@ -69,7 +69,7 @@ public class UnifiedMemoryWeightsAccelTest {
             ByteArray mapped;
             try (FileChannel channel = FileChannel.open(file, READ, WRITE)) {
                 mapped =
-                        ByteArray.fromSegmentShallow(
+                        ByteArray.wrap(
                                 channel.map(
                                         FileChannel.MapMode.PRIVATE, 0, 1 << 16, Arena.ofAuto()));
             }

@@ -61,9 +61,6 @@ public class Q4_KDecodeTest {
                     raw, 0, segment, java.lang.foreign.ValueLayout.JAVA_BYTE, 0, raw.length);
 
             Q4_KFloatTensor host = new Q4_KFloatTensor(elements, segment);
-            // Built element-wise rather than wrapped: a TornadoNativeArray segment carries a
-            // 16-byte header, so wrapping a bare segment would shift every offset by it and this
-            // would be testing the harness rather than the decode.
             ByteArray device = new ByteArray(raw.length);
             for (int i = 0; i < raw.length; i++) {
                 device.set(i, raw[i]);
