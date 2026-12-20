@@ -17,6 +17,8 @@
  */
 package org.beehive.jitllm.backend.tornado.layers.type.fp16.prefill;
 
+import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.stream.IntStream;
@@ -41,6 +43,7 @@ import org.beehive.jitllm.backend.tornado.scheduling.WorkerGridFactory;
 import org.beehive.jitllm.inference.state.State;
 import org.beehive.jitllm.inference.weights.tornado.TornadoWeights;
 import org.beehive.jitllm.model.Configuration;
+import org.beehive.jitllm.program.op.Operation;
 import org.beehive.jitllm.runtime.backend.DeviceCapabilities;
 import org.beehive.jitllm.runtime.backend.DeviceCapability;
 import org.beehive.jitllm.runtime.policy.ExecutionPolicy;
@@ -126,6 +129,9 @@ public class LlamaFP16LayersBatchPrefillMMA implements BatchPrefillTransformerLa
      * LlamaPrefillRegions}).
      */
     private final List<LlamaPrefillRegions.Layer> regions;
+
+    /** Each layer's {@link #familyOperations}, run by {@link #emitFamilyOperations}. */
+    private final List<Region> familyRegions;
 
     /**
      * Runs those operations: the projections on cuBLAS or on the JIT GEMMs ({@link #candidates}).
@@ -238,7 +244,12 @@ public class LlamaFP16LayersBatchPrefillMMA implements BatchPrefillTransformerLa
                         fusedProjections(),
                         true,
                         (role, layer) -> weights.tensor(role, layer).dataType());
-        List<Region> all = LlamaPrefillRegions.all(regions);
+        this.familyRegions = new ArrayList<>(config.numberOfLayers());
+        for (int i = 0; i < config.numberOfLayers(); i++) {
+            familyRegions.add(new Region(i, "family", batchSize, familyOperations(i)));
+        }
+        List<Region> all = new ArrayList<>(LlamaPrefillRegions.all(regions));
+        familyRegions.stream().filter(r -> !r.ops().isEmpty()).forEach(all::add);
         this.plan =
                 WorkPlan.of(
                         primary != null ? primary.plan : null,
@@ -247,8 +258,8 @@ public class LlamaFP16LayersBatchPrefillMMA implements BatchPrefillTransformerLa
                         Target.of(state.executionPolicy()),
                         context,
                         state.workspace.prepacking);
-        this.operands =
-                Operands.of(
+        Map<String, Object> activations =
+                new HashMap<>(
                         Map.ofEntries(
                                 Map.entry("x", state.workspace.wrapXBatch),
                                 Map.entry("attnIn", state.workspace.wrapXbFP16Batch),
@@ -265,9 +276,9 @@ public class LlamaFP16LayersBatchPrefillMMA implements BatchPrefillTransformerLa
                                 Map.entry("up", state.workspace.gateUpResultBatch),
                                 Map.entry("gateUp", state.workspace.gateUpResultBatch),
                                 Map.entry("hidden", state.workspace.wrapHbFP16Batch),
-                                Map.entry("down", state.workspace.w2Out)),
-                        weights::tensor,
-                        all);
+                                Map.entry("down", state.workspace.w2Out)));
+        activations.putAll(familyActivations());
+        this.operands = Operands.of(activations, weights::tensor, all);
         this.layerITGs =
                 IntStream.range(firstLayer, endLayer)
                         .mapToObj(this::createBatchPrefillLayerTaskGraph)
@@ -381,7 +392,9 @@ public class LlamaFP16LayersBatchPrefillMMA implements BatchPrefillTransformerLa
         afterQkvProjection(batchPrefillLayer, layerIndex);
 
         if (useFp16KVCache()) {
-            if (splitHalfRope()) {
+            if (familyRopeAndCache(batchPrefillLayer, layerIndex, kvLayer)) {
+                // The family added its own "batch_rope_kv".
+            } else if (splitHalfRope()) {
                 batchPrefillLayer.task(
                         "batch_rope_kv",
                         Qwen3PagedKvKernels::batchedRopeWithKVCacheQwen3PackedFP16Paged,
@@ -420,7 +433,8 @@ public class LlamaFP16LayersBatchPrefillMMA implements BatchPrefillTransformerLa
             }
 
             if (tcAttention != null) {
-                tcAttention.appendTasks(batchPrefillLayer, context, kvLayer);
+                tcAttention.appendTasks(
+                        batchPrefillLayer, context, kvLayer, "", attentionWindow(layerIndex));
             } else {
                 batchPrefillLayer.task(
                         "batch_attention",
@@ -505,6 +519,7 @@ public class LlamaFP16LayersBatchPrefillMMA implements BatchPrefillTransformerLa
                     qDim);
         }
 
+        beforeAttentionOutputProjection(batchPrefillLayer, layerIndex);
         emit(batchPrefillLayer, regions.get(layerIndex).attentionOutput());
         afterAttentionOutputProjection(batchPrefillLayer, layerIndex);
 
@@ -593,6 +608,42 @@ public class LlamaFP16LayersBatchPrefillMMA implements BatchPrefillTransformerLa
 
     /** Tasks a family runs between the fused QKV GEMM and RoPE, over the packed rows. */
     protected void afterQkvProjection(TaskGraph batchPrefillLayer, int layerIndex) {}
+
+    /**
+     * Operations a family adds to layer {@code layerIndex}, planned with the shared ones and run
+     * where it calls {@link #emitFamilyOperations}. Example: a projection of the attention input
+     * that gates the attention output. Called from the constructor, after the fields above it.
+     */
+    protected List<Operation> familyOperations(int layerIndex) {
+        return List.of();
+    }
+
+    /** The buffers behind the activation names {@link #familyOperations} adds. */
+    protected Map<String, Object> familyActivations() {
+        return Map.of();
+    }
+
+    /** Adds the tasks of {@link #familyOperations} to the layer graph. */
+    protected final void emitFamilyOperations(TaskGraph batchPrefillLayer, int layerIndex) {
+        emit(batchPrefillLayer, familyRegions.get(layerIndex));
+    }
+
+    /**
+     * Adds a family's own {@code batch_rope_kv} over the packed rows and the FP16 cache, and
+     * answers true; or answers false for the shared rotation. Its grid is set by {@link
+     * #addFamilyTaskGrids}.
+     */
+    protected boolean familyRopeAndCache(TaskGraph batchPrefillLayer, int layerIndex, int kvLayer) {
+        return false;
+    }
+
+    /** The positions layer {@code layerIndex} attends to, or 0 for the whole context. */
+    protected int attentionWindow(int layerIndex) {
+        return 0;
+    }
+
+    /** Tasks a family runs on {@code attnOutFP16} before the attention output projection. */
+    protected void beforeAttentionOutputProjection(TaskGraph batchPrefillLayer, int layerIndex) {}
 
     /** Tasks a family runs at the start of a layer, before the attention RMS norm. */
     protected void atLayerStart(TaskGraph batchPrefillLayer, int layerIndex) {}

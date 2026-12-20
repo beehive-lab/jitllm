@@ -304,9 +304,10 @@ public final class SplitKGemm {
     }
 
     /**
-     * {@link #gemm} over Q8_0 weights decoded inside {@link FragmentGemmKernels#gemmQ8}: the rows of
-     * {@code b0}, then {@code b1}, then {@code b2} ({@code n0} and {@code n1} rows), unsplit into
-     * {@code c} or split into the partial products and summed. Unsplit, the grid is the caller's.
+     * {@link #gemm} over Q8_0 weights decoded inside {@link FragmentGemmKernels#gemmQ8}: the rows
+     * of {@code b0}, then {@code b1}, then {@code b2} ({@code n0} and {@code n1} rows), unsplit
+     * into {@code c} or split into the partial products and summed. Unsplit, the grid is the
+     * caller's.
      */
     public void gemmQ8(
             TaskGraph layer,
@@ -374,8 +375,8 @@ public final class SplitKGemm {
      * Whether {@link #gemmTiled} can multiply this shape: unsplit, or split into slices whose depth
      * {@link Qwen35MMAKernels#gemmMMATiledBStaged} steps through.
      */
-    boolean tiled(int m, int n, int k) {
-        if (PrefillFragments.enabled()) {
+    public boolean tiled(int m, int n, int k) {
+        if (nativeGemm || PrefillFragments.enabled()) {
             return false;
         }
         int s = slices(m, n, k);

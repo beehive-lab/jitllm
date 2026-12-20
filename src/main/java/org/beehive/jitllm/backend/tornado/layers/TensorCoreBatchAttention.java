@@ -22,6 +22,7 @@ import org.beehive.jitllm.backend.tornado.device.TornadoDevices;
 import org.beehive.jitllm.backend.tornado.kernels.BatchMmaKernels;
 import org.beehive.jitllm.backend.tornado.kernels.FragmentAttentionKernels;
 import org.beehive.jitllm.backend.tornado.kernels.TensorCoreAttentionKernels;
+import org.beehive.jitllm.backend.tornado.kernels.WindowAttentionKernels;
 import org.beehive.jitllm.backend.tornado.scheduling.WorkerGridFactory;
 import org.beehive.jitllm.backend.tornado.workspace.TornadoWorkspaces;
 import org.beehive.jitllm.inference.state.State;
@@ -59,9 +60,9 @@ import uk.ac.manchester.tornado.api.types.arrays.HalfFloatArray;
  *
  * <p>Where the prefill GEMMs run on matrix fragments ({@link PrefillFragments}), a head 128 wide
  * runs {@link FragmentAttentionKernels#flashHead128} (64 and 96 wide, {@code flashHead64} and
- * {@code flashHead96}) instead, over the keys and values in plain
- * order. Each query head's 64-row block is split over the key blocks into {@link #splits} parts,
- * enough work-groups to fill the device, which {@link FragmentAttentionKernels#combine} merges.
+ * {@code flashHead96}) instead, over the keys and values in plain order. Each query head's 64-row
+ * block is split over the key blocks into {@link #splits} parts, enough work-groups to fill the
+ * device, which {@link FragmentAttentionKernels#combine} merges.
  */
 // @formatter:on
 public final class TensorCoreBatchAttention {
@@ -78,16 +79,16 @@ public final class TensorCoreBatchAttention {
     private static final int MAX_SPLITS = 16;
 
     /**
-     * {@code -Djitllm.prefill.attentionSoftmax=local}: the fragment attention's softmax through local
-     * memory, one lane per row, instead of on the score fragments.
+     * {@code -Djitllm.prefill.attentionSoftmax=local}: the fragment attention's softmax through
+     * local memory, one lane per row, instead of on the score fragments.
      */
     private static final boolean LOCAL_SOFTMAX =
             "local".equals(System.getProperty("jitllm.prefill.attentionSoftmax"));
 
     /**
      * Whether the 128-wide fragment attention reads keys and values from the paged cache directly
-     * instead of gathering them first: on HIP, unless {@code -Djitllm.prefill.pagedAttention=false};
-     * {@code =true} turns it on elsewhere.
+     * instead of gathering them first: on HIP, unless {@code
+     * -Djitllm.prefill.pagedAttention=false}; {@code =true} turns it on elsewhere.
      */
     private static final boolean PAGED_DEFAULT = pagedDefault();
 
@@ -134,7 +135,9 @@ public final class TensorCoreBatchAttention {
     private final FloatArray partialO;
     private final FloatArray partialML;
 
-    /** The FP32 query rows, {@link #queryStride} apart; null for the packed {@code qkvResultBatch}. */
+    /**
+     * The FP32 query rows, {@link #queryStride} apart; null for the packed {@code qkvResultBatch}.
+     */
     private final FloatArray querySource;
 
     private final int queryStride;
@@ -273,13 +276,14 @@ public final class TensorCoreBatchAttention {
     }
 
     /**
-     * Whether a head this wide runs the fragment attention: 128, 96 or 64 wide, on fragments, unless
-     * {@code -Djitllm.prefill.fragmentAttention=false}.
+     * Whether a head this wide runs the fragment attention: 128, 96 or 64 wide, on fragments,
+     * unless {@code -Djitllm.prefill.fragmentAttention=false}.
      */
     private static boolean fragments(int headSize) {
         return (headSize == 128 || headSize == 96 || headSize == 64)
                 && PrefillFragments.enabled()
-                && !"false".equalsIgnoreCase(System.getProperty("jitllm.prefill.fragmentAttention"));
+                && !"false"
+                        .equalsIgnoreCase(System.getProperty("jitllm.prefill.fragmentAttention"));
     }
 
     /** The parts the fragment attention splits each 64-row block's keys into, for {@code rows}. */
@@ -375,13 +379,29 @@ public final class TensorCoreBatchAttention {
 
     /** {@link #appendTasks(TaskGraph, KernelContext, int)} with task ids prefixed by {@code tp}. */
     public void appendTasks(TaskGraph layer, KernelContext context, int kvLayer, String tp) {
+        appendTasks(layer, context, kvLayer, tp, 0);
+    }
+
+    /**
+     * {@link #appendTasks(TaskGraph, KernelContext, int, String)} where each row sees only the
+     * {@code window} positions up to its own, or all of them with 0. A window needs a head 128 wide
+     * and, on matrix fragments, the attention that reads the paged cache.
+     */
+    public void appendTasks(
+            TaskGraph layer, KernelContext context, int kvLayer, String tp, int window) {
+        if (window > 0 && (headSize != 128 || (fragments ? !paged() : !flash))) {
+            throw new UnsupportedOperationException(
+                    "the batched prefill has no sliding-window attention for heads "
+                            + headSize
+                            + " wide on this device");
+        }
         int qkvStride = querySource != null ? queryStride : qDim + 2 * kvDim;
         if (fragments) {
-            appendFragmentTasks(layer, context, kvLayer, tp, qkvStride);
+            appendFragmentTasks(layer, context, kvLayer, tp, qkvStride, window);
             return;
         }
         if (flash) {
-            appendFlashTasks(layer, context, kvLayer, tp, qkvStride);
+            appendFlashTasks(layer, context, kvLayer, tp, qkvStride, window);
             return;
         }
         layer.task(
@@ -493,7 +513,12 @@ public final class TensorCoreBatchAttention {
     }
 
     private void appendFlashTasks(
-            TaskGraph layer, KernelContext context, int kvLayer, String tp, int qkvStride) {
+            TaskGraph layer,
+            KernelContext context,
+            int kvLayer,
+            String tp,
+            int qkvStride,
+            int window) {
         layer.task(
                 tp + "attn_gather",
                 TensorCoreAttentionKernels::gatherPagedKeysTransposed,
@@ -519,6 +544,25 @@ public final class TensorCoreBatchAttention {
                 qDim,
                 qkvStride,
                 rows * qDim);
+        if (window > 0) {
+            layer.task(
+                    tp + "attn_flash",
+                    WindowAttentionKernels::prefillTensorCoreHead128Window,
+                    context,
+                    state.workspace.batchStartPosHolder,
+                    queries,
+                    keys,
+                    valuesT,
+                    output(),
+                    heads,
+                    kvMul,
+                    qDim,
+                    rows / TensorCoreAttentionKernels.FLASH_ROWS,
+                    paddedPositions,
+                    (float) (1.0 / Math.sqrt(headSize)),
+                    window);
+            return;
+        }
         layer.task(
                 tp + "attn_flash",
                 headSize == 64
@@ -541,7 +585,12 @@ public final class TensorCoreBatchAttention {
     }
 
     private void appendFragmentTasks(
-            TaskGraph layer, KernelContext context, int kvLayer, String tp, int qkvStride) {
+            TaskGraph layer,
+            KernelContext context,
+            int kvLayer,
+            String tp,
+            int qkvStride,
+            int window) {
         if (paged()) {
             layer.task(
                     tp + "attn_q16",
@@ -563,27 +612,52 @@ public final class TensorCoreBatchAttention {
                     state.workspace.wrapBlockTable,
                     state.kvBlockCfg,
                     state.kvBlockStride);
-            layer.task(
-                    tp + "attn_flash",
-                    FragmentAttentionKernels::flashHead128Paged,
-                    context,
-                    state.workspace.batchStartPosHolder,
-                    queries,
-                    state.workspace.wrapKeyCacheFP16,
-                    state.workspace.wrapValueCacheFP16,
-                    partialO,
-                    partialML,
-                    heads,
-                    kvMul,
-                    qDim,
-                    rows / FragmentAttentionKernels.ROWS,
-                    splits,
-                    (float) (1.0 / Math.sqrt(headSize)),
-                    kvLayer,
-                    kvDim,
-                    state.workspace.wrapBlockTable,
-                    state.kvBlockCfg,
-                    state.kvBlockStride);
+            if (window > 0) {
+                layer.task(
+                        tp + "attn_flash",
+                        WindowAttentionKernels::prefillFragmentHead128Window,
+                        context,
+                        state.workspace.batchStartPosHolder,
+                        queries,
+                        state.workspace.wrapKeyCacheFP16,
+                        state.workspace.wrapValueCacheFP16,
+                        partialO,
+                        partialML,
+                        heads,
+                        kvMul,
+                        qDim,
+                        rows / FragmentAttentionKernels.ROWS,
+                        splits,
+                        (float) (1.0 / Math.sqrt(headSize)),
+                        kvLayer,
+                        kvDim,
+                        state.workspace.wrapBlockTable,
+                        state.kvBlockCfg,
+                        state.kvBlockStride,
+                        window);
+            } else {
+                layer.task(
+                        tp + "attn_flash",
+                        FragmentAttentionKernels::flashHead128Paged,
+                        context,
+                        state.workspace.batchStartPosHolder,
+                        queries,
+                        state.workspace.wrapKeyCacheFP16,
+                        state.workspace.wrapValueCacheFP16,
+                        partialO,
+                        partialML,
+                        heads,
+                        kvMul,
+                        qDim,
+                        rows / FragmentAttentionKernels.ROWS,
+                        splits,
+                        (float) (1.0 / Math.sqrt(headSize)),
+                        kvLayer,
+                        kvDim,
+                        state.workspace.wrapBlockTable,
+                        state.kvBlockCfg,
+                        state.kvBlockStride);
+            }
             appendCombine(layer, context, tp);
             return;
         }

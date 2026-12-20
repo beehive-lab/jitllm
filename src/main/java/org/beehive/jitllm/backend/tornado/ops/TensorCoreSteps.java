@@ -108,6 +108,8 @@ abstract class TensorCoreSteps implements Instance {
             case ATTENTION_OUTPUT -> "woProj";
             case FFN_GATE, FFN_GATE_UP -> "gateUpProj";
             case FFN_DOWN -> "w2Proj";
+                // A family's own projection goes by its operand's name.
+            case OTHER -> projection.weight().name() + "Proj";
             default ->
                     throw new IllegalArgumentException(
                             "no projection task for " + projection.weight().role());

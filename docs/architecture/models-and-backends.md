@@ -27,8 +27,8 @@ mapped to the nearest family.
 
 Registered architectures today: Llama, Mistral, Qwen2, Qwen2-MoE, Qwen3, DeepSeek-R1-Distill-Qwen,
 Granite, Phi-3, Gemma-4, Devstral, Qwen3.5 / 3.6 / 3.8 (`qwen35`), Qwen3.6 MoE (`qwen35moe`),
-GLM-4.7-Flash (`deepseek2`), LFM2-8B-A1B / LFM2.5-24B-A2B (`lfm2moe`) and gpt-oss-20b /
-gpt-oss-120b (`gpt-oss`).
+GLM-4.7-Flash (`deepseek2`), LFM2-8B-A1B / LFM2.5-24B-A2B (`lfm2moe`), gpt-oss-20b /
+gpt-oss-120b (`gpt-oss`) and Muse Glimmer 1.5 30B (`muse-glimmer`).
 
 `qwen35` needed no recognition case at all — the file declares that architecture, nothing
 else claims the name, and the pass-through branch resolved it. A provider class and one
@@ -63,6 +63,17 @@ E2M1 values sharing an E8M0 exponent), the attention and vocabulary Q8_0. The to
 message the template always writes, the caller's system prompt as the developer message, and
 answers the model writes in an `analysis` channel and then a `final` one, ended by `<|return|>`.
 
+Muse Glimmer (`muse-glimmer`, Meta's `Muse-Glimmer-1.5-30B-GGUF` file) is a dense decoder of 52
+layers with 32 query heads of 128 over 2 key/value heads, so the query (4096) is narrower than the
+residual stream (6656). Three layers of every four attend over the last 2048 positions with RoPE;
+the fourth attends over the whole context with no positional encoding. Attention and the
+feed-forward are each normalized before and after, and the attention output is gated. The logits
+are scaled and then soft-capped at 20. The tokenizer is byte-level BPE under the GPT-4o split. The
+template always writes a system message, and the model addresses each message to a recipient:
+reasoning `to=self`, the answer `to=user`. `-Djitllm.museglimmer.reasoningEffort` selects `low`,
+`medium`, `high` or `xhigh` (the template's default). The text model is supported; its
+separate vision projector and draft model are not. It runs Q4_K.
+
 ### Tool calling per family
 
 Each family's tool rendering follows the chat template embedded in its GGUF. The unit tests
@@ -84,6 +95,7 @@ compare the encoder's output with that template rendered by Jinja2
 | GLM-4.7-Flash (`deepseek2`) | no | `Glm4ChatFormat` implements no tool format |
 | LFM2 / LFM2.5 MoE (`lfm2moe`) | yes | `List of tools: [...]` in the system turn; calls as a Python-style list of keyword calls between `<\|tool_call_start\|>` and `<\|tool_call_end\|>`; `tool` turns. LFM2-8B-A1B wraps the list in `<\|tool_list_start\|>…<\|tool_list_end\|>` and each result in `<\|tool_response_start\|>…<\|tool_response_end\|>` |
 | gpt-oss | no, for now | Harmony declares tools as a TypeScript-like namespace in the developer message and calls them in the `commentary` channel; `HarmonyChatFormat` does not render that yet |
+| Muse Glimmer | no, for now | `MuseGlimmerChatFormat` does not render tool declarations or calls |
 | Mistral v0.3, Devstral | no, for now | the Mistral v0.3 GGUF template has no tools; the upstream one does (`[AVAILABLE_TOOLS]`), but it needs this format's non-tool turns reworked first |
 
 Granite's two dialects are told apart by the file's own template. A Granite file whose template
@@ -218,7 +230,7 @@ batched; greedy text is identical in every row:
 
 On CUDA every family has a batched prefill on the tensor cores: Llama (F16, Q8_0, Q4_0),
 Mistral, Qwen2 / DeepSeek-R1-Distill-Qwen, Qwen3, Phi-3, Granite, Devstral (F16, Q8_0, Q4_K),
-Qwen2-MoE, Gemma 4, Qwen3.5 / 3.6 / 3.8, deepseek2, gpt-oss (in chunks that are a multiple of
+Qwen2-MoE, Gemma 4, Qwen3.5 / 3.6 / 3.8, deepseek2, Muse Glimmer, gpt-oss (in chunks that are a multiple of
 128) and `lfm2moe`, whose experts are grouped by expert and run `GroupedExpertMmaKernels` over
 the weights' integer codes, each group's scale applied in FP32. It is the default,
 in chunks of 512, wherever the family's batched prefill builds on the device; elsewhere the

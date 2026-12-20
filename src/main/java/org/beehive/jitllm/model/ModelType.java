@@ -38,6 +38,7 @@ public enum ModelType {
     GPT_OSS,
     GLM_5_NEXT,
     KIMI_LINEAR,
+    MUSE_GLIMMER,
     UNKNOWN;
 
     public boolean isDeepSeekR1() {
