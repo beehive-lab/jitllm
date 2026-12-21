@@ -42,7 +42,7 @@ Maven:
 ```xml
 <properties>
     <!-- the jitLLM release; -jdk21 on JDK 21 -->
-    <jitllm.version>3.2.0-jdk22plus</jitllm.version>
+    <jitllm.version>3.3.0-jdk22plus</jitllm.version>
 </properties>
 
 <dependencyManagement>
@@ -71,7 +71,7 @@ Gradle:
 ```groovy
 dependencies {
     implementation platform('org.springframework.ai:spring-ai-bom:2.1.0')
-    implementation 'io.github.beehive-lab:jitllm-spring-ai-spring-boot-starter:3.2.0-jdk22plus'
+    implementation 'io.github.beehive-lab:jitllm-spring-ai-spring-boot-starter:3.3.0-jdk22plus'
 }
 ```
 
@@ -84,7 +84,7 @@ TornadoVM's array types. Add `tornado-api` with `runtime` scope as follows.
 <dependency>
     <groupId>io.github.beehive-lab</groupId>
     <artifactId>tornado-api</artifactId>
-    <version>8.3.0-jdk22plus</version> <!-- 8.3.0-jdk21 on JDK 21 -->
+    <version>8.3.1-jdk22plus</version> <!-- 8.3.1-jdk21 on JDK 21 -->
     <scope>runtime</scope>
 </dependency>
 ```

@@ -45,6 +45,37 @@ public final class LongIndexedTensor {
         this.dataType = dataType;
     }
 
+    /** Where the values start in memory. */
+    public long address() {
+        return data.address();
+    }
+
+    /**
+     * Bytes {@code elements} consecutive values take, or -1 when they are not whole blocks of the
+     * representation. Example: 128 values of IQ4_NL, 18 bytes per 32, take 72.
+     */
+    public long byteSize(long elements) {
+        int block =
+                switch (dataType) {
+                    case F32, F16, BF16 -> 1;
+                    case Q5_K -> 256;
+                    default -> 32;
+                };
+        if (elements % block != 0) {
+            return -1;
+        }
+        return elements
+                / block
+                * switch (dataType) {
+                    case F32 -> Float.BYTES;
+                    case F16, BF16 -> Short.BYTES;
+                    case Q5_K -> 176;
+                    case Q8_0 -> 34;
+                    case IQ4_NL -> 18;
+                    default -> throw new UnsupportedOperationException("no block of " + dataType);
+                };
+    }
+
     /** How the values are represented. */
     public DataType dataType() {
         return dataType;

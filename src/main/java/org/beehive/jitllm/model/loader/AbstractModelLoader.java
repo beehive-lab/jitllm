@@ -26,6 +26,7 @@ import java.util.HashMap;
 import java.util.Map;
 import org.beehive.jitllm.auxiliary.Pair;
 import org.beehive.jitllm.backend.tornado.TornadoVMMasterPlan;
+import org.beehive.jitllm.backend.tornado.device.TornadoDevices;
 import org.beehive.jitllm.format.DataTypeMapping;
 import org.beehive.jitllm.format.GGMLTensorEntry;
 import org.beehive.jitllm.format.GGMLType;
@@ -128,6 +129,14 @@ public abstract class AbstractModelLoader<M extends Model, C extends Configurati
     }
 
     /**
+     * Whether this family's weights are mapped read-only where the device reads them in place
+     * ({@code GGUF.loadTensorsTornado}), so they stay the file's own pages.
+     */
+    protected boolean mapsWeightsReadOnly() {
+        return false;
+    }
+
+    /**
      * Template method that defines the model loading workflow. Subclasses should not override this
      * method.
      *
@@ -151,7 +160,11 @@ public abstract class AbstractModelLoader<M extends Model, C extends Configurati
             if (useTornadovm) {
                 tensorEntries =
                         GGUF.loadTensorsTornado(
-                                fileChannel, gguf.getTensorDataOffset(), gguf.getTensorInfos());
+                                fileChannel,
+                                gguf.getTensorDataOffset(),
+                                gguf.getTensorInfos(),
+                                mapsWeightsReadOnly()
+                                        && TornadoDevices.current().readsReadOnlyMappings());
             } else {
                 tensorEntries =
                         GGUF.loadTensorsStandard(

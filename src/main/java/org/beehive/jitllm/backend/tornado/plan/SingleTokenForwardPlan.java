@@ -59,6 +59,7 @@ public class SingleTokenForwardPlan extends ForwardPlan {
         // always was.
         TransformerLayerTaskGraphs layers = components.singleTokenTransformerLayers();
         List<ImmutableTaskGraph> layerGraphs = layers.getFFNLayerImmutableTaskGraphs();
+        layers(layers);
         int N = layerGraphs.size();
 
         List<ImmutableTaskGraph> inference = new ArrayList<>(N + 2);

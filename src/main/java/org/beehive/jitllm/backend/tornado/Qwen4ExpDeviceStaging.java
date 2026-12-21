@@ -17,11 +17,15 @@
  */
 package org.beehive.jitllm.backend.tornado;
 
+import java.lang.foreign.MemorySegment;
 import org.beehive.jitllm.auxiliary.Parallel;
+import org.beehive.jitllm.backend.tornado.plan.UnifiedMemoryWeights;
 import org.beehive.jitllm.inference.state.Qwen4ExpState;
 import org.beehive.jitllm.inference.weights.tornado.Qwen4ExpTornadoWeights;
 import org.beehive.jitllm.model.qwen4exp.Qwen4ExpHyperparameters;
 import org.beehive.jitllm.model.qwen4exp.Qwen4ExpNgrams;
+import org.beehive.jitllm.runtime.memory.MappedWeightFiles;
+import org.beehive.jitllm.runtime.memory.UncachedFiles;
 import org.beehive.jitllm.runtime.tensor.LongIndexedTensor;
 import uk.ac.manchester.tornado.api.types.arrays.FloatArray;
 
@@ -52,7 +56,25 @@ public final class Qwen4ExpDeviceStaging {
         state.workspace.wrapQwen4TokenInfo.set(1, 1);
         if (hp.hasPle()) {
             Qwen4ExpNgrams.rows(hp, state.tokenHistory, token, position, state.pleRows);
-            gather(weights.ple, hp, state.pleRows, state.workspace.wrapPleEmbedding, 0);
+            MappedWeightFiles.Range file = uncachedFile(weights.ple, hp);
+            FloatArray out = state.workspace.wrapPleEmbedding;
+            if (file == null) {
+                gather(weights.ple, hp, state.pleRows, out, 0);
+            } else {
+                // A read per row, at once: 0.4 ms a token, where one after the other, or through
+                // the mapping for rows not in memory, takes about 2 (M4 Pro).
+                Parallel.parallelFor(
+                        0,
+                        state.pleRows.length,
+                        h ->
+                                gatherUncached(
+                                        weights.ple,
+                                        hp,
+                                        file,
+                                        new int[] {state.pleRows[h]},
+                                        out,
+                                        h * hp.pleHeadDim()));
+            }
         }
     }
 
@@ -70,10 +92,19 @@ public final class Qwen4ExpDeviceStaging {
         for (int b = 0; b < chunkSize; b++) {
             state.tokenHistory[startPos + b] = tokens[b];
         }
+        if (state.workspace.wrapIndexDenseRows != null) {
+            // Positions 0 to topK - 1 see at most topK keys, which dense attention covers.
+            int dense = Math.max(0, Math.min(chunkSize, hp.indexerTopK() - startPos));
+            state.workspace.wrapIndexDenseRows.set(0, startPos);
+            state.workspace.wrapIndexDenseRows.set(1, dense);
+            state.workspace.wrapIndexDenseRows.set(2, state.kvSlot);
+        }
         if (!hp.hasPle()) {
             return;
         }
         int width = hp.pleEmbeddingDim();
+        MappedWeightFiles.Range file = uncachedFile(weights.ple, hp);
+        FloatArray out = state.workspace.wrapPleEmbeddingBatch;
         // Rows are independent: each reads the history, complete for the chunk by now, and writes
         // its own slice.
         Parallel.parallelFor(
@@ -82,11 +113,15 @@ public final class Qwen4ExpDeviceStaging {
                 b -> {
                     int[] rows = new int[hp.pleHeads()];
                     Qwen4ExpNgrams.rows(hp, state.tokenHistory, tokens[b], startPos + b, rows);
-                    gather(weights.ple, hp, rows, state.workspace.wrapPleEmbeddingBatch, b * width);
+                    if (file == null) {
+                        gather(weights.ple, hp, rows, out, b * width);
+                    } else {
+                        gatherUncached(weights.ple, hp, file, rows, out, b * width);
+                    }
                 });
     }
 
-    private static void gather(
+    static void gather(
             Qwen4ExpTornadoWeights.Ple ple,
             Qwen4ExpHyperparameters hp,
             int[] rows,
@@ -101,5 +136,42 @@ public final class Qwen4ExpDeviceStaging {
                 out.set(offset + h * headDim + i, table.valueAt(start + i) * scale);
             }
         }
+    }
+
+    /**
+     * {@link #gather} with each row read from the table's file rather than through its mapping,
+     * which would keep a page of the file in memory for every row ({@link UncachedFiles}).
+     */
+    static void gatherUncached(
+            Qwen4ExpTornadoWeights.Ple ple,
+            Qwen4ExpHyperparameters hp,
+            MappedWeightFiles.Range file,
+            int[] rows,
+            FloatArray out,
+            int offset) {
+        float scale = ple.tableScale();
+        int headDim = hp.pleHeadDim();
+        int rowBytes = (int) ple.table().byteSize(headDim);
+        MemorySegment bytes = MemorySegment.ofArray(new byte[rowBytes]);
+        LongIndexedTensor row = new LongIndexedTensor(bytes, ple.table().dataType());
+        for (int h = 0; h < rows.length; h++) {
+            UncachedFiles.read(
+                    file.path(), file.offset() + (long) rows[h] * rowBytes, bytes, 0, rowBytes);
+            for (int i = 0; i < headDim; i++) {
+                out.set(offset + h * headDim + i, row.valueAt(i) * scale);
+            }
+        }
+    }
+
+    /**
+     * The table's file, where its rows are read uncached: on a device whose memory is the host's,
+     * which the weights nearly fill. {@code null} elsewhere, and for a table whose rows are not
+     * whole blocks or that is not mapped from a file.
+     */
+    static MappedWeightFiles.Range uncachedFile(
+            Qwen4ExpTornadoWeights.Ple ple, Qwen4ExpHyperparameters hp) {
+        return UnifiedMemoryWeights.deviceSupports() && ple.table().byteSize(hp.pleHeadDim()) > 0
+                ? MappedWeightFiles.of(ple.table().address())
+                : null;
     }
 }

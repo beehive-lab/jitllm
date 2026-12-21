@@ -71,6 +71,40 @@ public record Qwen4ExpHyperparameters(
         return l < compressRatios.length ? compressRatios[l] : 0;
     }
 
+    /** How many of the first {@code layers} layers choose the positions they attend to. */
+    public int sparseLayers(int layers) {
+        int count = 0;
+        for (int l = 0; l < layers; l++) {
+            count += isSparseAttention(l) ? 1 : 0;
+        }
+        return count;
+    }
+
+    public int largestCompressRatio(int layers) {
+        int ratio = 0;
+        for (int l = 0; l < layers; l++) {
+            ratio = Math.max(ratio, compressRatio(l));
+        }
+        return ratio;
+    }
+
+    /**
+     * Blocks each sparse layer's index holds for {@code context} positions, or 0 when dense
+     * attention is exact over all of them. Example: 8192 positions in blocks of 4, 2049.
+     */
+    public int indexBlocks(int layers, int context) {
+        if (context <= indexerTopK) {
+            return 0;
+        }
+        int blocks = 0;
+        for (int l = 0; l < layers; l++) {
+            if (isSparseAttention(l)) {
+                blocks = Math.max(blocks, context / compressRatio(l) + 1);
+            }
+        }
+        return blocks;
+    }
+
     public boolean hasPle() {
         return pleLayer >= 0;
     }

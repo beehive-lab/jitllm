@@ -32,5 +32,11 @@ public interface TransformerLayerTaskGraphs {
 
     GridScheduler updateGridScheduler(GridScheduler scheduler);
 
+    /**
+     * Host work after layer graph {@code graphIndex} (counted from the first layer graph) ran and
+     * before the next one runs. None by default.
+     */
+    default void afterLayerGraph(int graphIndex) {}
+
     String getLastFFNLayerTaskGraphID();
 }

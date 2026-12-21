@@ -50,9 +50,8 @@ import org.beehive.jitllm.tokenizer.Tokenizer;
  * keys, without the trunk's RMSNorm weights, plus the hyper-connection, indexer and PLE tensors.
  *
  * <p>On the accelerator the fused projections are copied into tensors of their own, the PLE table
- * stays on the host, and the indexer is not loaded: the device graphs attend densely, which is
- * exactly the selection while every complete block fits the budget, and the plan refuses a context
- * past that.
+ * stays on the host, and the indexer is loaded only for a context longer than its top-k: up to
+ * that, every complete block fits the budget and dense attention is exactly the selection.
  *
  * <p>Mirrors llama.cpp's {@code llama_model_qwen4exp::load_arch_hparams} and {@code
  * load_arch_tensors}, including the checks it makes before any weight is read.
@@ -70,11 +69,17 @@ public final class Qwen4ExpModelLoader extends Qwen35MoeModelLoader {
         super(fileChannel, gguf, contextLength, useTornadovm);
     }
 
+    /** Its 19 GiB of weights fit a 24 GiB Mac only as the file's own pages. */
+    @Override
+    protected boolean mapsWeightsReadOnly() {
+        return true;
+    }
+
     @Override
     protected Qwen35Configuration createConfiguration(Map<String, Object> metadata) {
         Qwen35Configuration config = super.createConfiguration(metadata);
         this.hyperparameters = readHyperparameters(metadata, config.numberOfLayers());
-        return config;
+        return config.withDenseAttentionLimit(hyperparameters.indexerTopK());
     }
 
     // @formatter:off
@@ -368,7 +373,77 @@ public final class Qwen4ExpModelLoader extends Qwen35MoeModelLoader {
                                     DataTypeMapping.sourceType(table.ggmlType())),
                             tableScale);
         }
-        return new Qwen4ExpTornadoWeights(trunk, hcAttn, hcFfn, hcHead, ple);
+        Qwen4ExpTornadoWeights.Indexer[] indexer = new Qwen4ExpTornadoWeights.Indexer[layers];
+        if (config.contextLength() > hp.indexerTopK()) {
+            for (int l = 0; l < layers; l++) {
+                if (hp.isSparseAttention(l)) {
+                    String blk = "blk." + l + ".indexer.";
+                    indexer[l] =
+                            new Qwen4ExpTornadoWeights.Indexer(
+                                    floats(tensorEntries, blk + "q_proj.weight"),
+                                    floats(tensorEntries, blk + "k_proj.weight"),
+                                    floats(tensorEntries, blk + "q_norm.weight"),
+                                    floats(tensorEntries, blk + "k_norm.weight"));
+                }
+            }
+        }
+        return new Qwen4ExpTornadoWeights(
+                trunk, hcAttn, hcFfn, hcHead, indexer, ple, residentBytes(tensorEntries, layers));
+    }
+
+    /** A small tensor as device floats, whatever the file stores it in (BF16 for the indexer). */
+    private static TornadoTensor floats(Map<String, GGMLTensorEntry> entries, String name) {
+        FloatTensor source = ModelLoader.loadTensor(entry(entries, name));
+        float[] values = new float[source.size()];
+        for (int i = 0; i < values.length; i++) {
+            values[i] = source.getFloat(i);
+        }
+        return TornadoTensorLoader.fromFloats(values);
+    }
+
+    // @formatter:off
+    /**
+     * The bytes of the tensors the device reads besides the routed experts: what stays mapped
+     * whatever number of layers keeps its experts resident. Leaves out the PLE table (gathered on
+     * the host), the multi-token-prediction block (never run) and each merged projection whose
+     * halves were split out above.
+     */
+    // @formatter:on
+    private static long residentBytes(Map<String, GGMLTensorEntry> entries, int layers) {
+        long bytes = 0;
+        for (GGMLTensorEntry e : entries.values()) {
+            String name = e.name();
+            if (name.contains("_exps.")
+                    || name.equals("per_layer_token_embd.weight")
+                    || (name.startsWith("blk.") && layerOf(name) >= layers)
+                    || isSplitMerged(name, entries)) {
+                continue;
+            }
+            bytes += e.memorySegment().byteSize();
+        }
+        return bytes;
+    }
+
+    private static int layerOf(String name) {
+        int end = name.indexOf('.', 4);
+        return Integer.parseInt(name.substring(4, end));
+    }
+
+    /** Whether {@code name} is a merged projection whose first half is its own entry. */
+    private static boolean isSplitMerged(String name, Map<String, GGMLTensorEntry> entries) {
+        for (String[] pair :
+                new String[][] {
+                    {"attn_qkv_gate", "attn_qkv"},
+                    {"ssm_beta_alpha", "ssm_beta"},
+                    {"hc_attn_down_inject", "hc_attn_down"},
+                    {"hc_ffn_down_inject", "hc_ffn_down"}
+                }) {
+            if (name.endsWith("." + pair[0] + ".weight")
+                    && entries.containsKey(name.replace(pair[0], pair[1]))) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static Qwen4ExpTornadoWeights.HyperConnection deviceHyperConnection(

@@ -82,17 +82,17 @@ No TornadoVM SDK: jitllm, TornadoVM's runtime and the driver for your GPU are or
 <dependency>
     <groupId>io.github.beehive-lab</groupId>
     <artifactId>jitllm</artifactId>
-    <version>3.2.0-jdk22plus</version>
+    <version>3.3.0-jdk22plus</version>
 </dependency>
 <dependency>
     <groupId>io.github.beehive-lab</groupId>
     <artifactId>tornado-runtime</artifactId>
-    <version>8.3.0-jdk22plus</version>
+    <version>8.3.1-jdk22plus</version>
 </dependency>
 <dependency>
     <groupId>io.github.beehive-lab</groupId>
     <artifactId>tornado-drivers-cuda</artifactId>   <!-- or tornado-drivers-metal, tornado-drivers-opencl -->
-    <version>8.3.0-jdk22plus</version>
+    <version>8.3.1-jdk22plus</version>
 </dependency>
 ```
 
@@ -229,7 +229,6 @@ The HIP options, set as JVM properties (for example `JAVA_TOOL_OPTIONS="-Djitllm
 | `-Dtornado.hip.graph.asyncLaunch=true` | off | off | Launch graphs without waiting for them. Needs a TornadoVM with [beehive-lab/TornadoVM#1433](https://github.com/beehive-lab/TornadoVM/pull/1433); TornadoVM 8.3.0 can replay a graph before its input is written. |
 | `-Djitllm.attention.laneWarps=N` | 16 | 16 | Warps per head and split in the 128-wide decode attention kernels (1 to 16). |
 | `-Djitllm.attention.splitKv.count=N` | 8 | 8 | Splits per head in the 256-wide decode attention kernels. |
-| `-Dtornado.hip.payloadAlignment=N` | 256 | 256 | TornadoVM's device-buffer payload alignment in bytes. |
 
 `jitllm bench serve` is a load generator for a running OpenAI-compatible server (`jitllm serve`, vLLM,
 llama.cpp), modelled on `vllm bench serve`: random, fixed or ShareGPT prompts (`--dataset-path`), a
@@ -254,7 +253,7 @@ and Prometheus metrics on `GET /metrics` (vLLM's names under a `jitllm:` prefix;
 <dependency>
     <groupId>io.github.beehive-lab</groupId>
     <artifactId>jitllm</artifactId>
-    <version>3.2.0-jdk21</version>
+    <version>3.3.0-jdk21</version>
 </dependency>
 ```
 
@@ -263,7 +262,7 @@ and Prometheus metrics on `GET /metrics` (vLLM's names under a `jitllm:` prefix;
 <dependency>
     <groupId>io.github.beehive-lab</groupId>
     <artifactId>jitllm</artifactId>
-    <version>3.2.0-jdk22plus</version>
+    <version>3.3.0-jdk22plus</version>
 </dependency>
 ```
 
@@ -271,12 +270,12 @@ and Prometheus metrics on `GET /metrics` (vLLM's names under a `jitllm:` prefix;
 
 **JDK 21**:
 ```groovy
-implementation 'io.github.beehive-lab:jitllm:3.2.0-jdk21'
+implementation 'io.github.beehive-lab:jitllm:3.3.0-jdk21'
 ```
 
 **JDK 22+**:
 ```groovy
-implementation 'io.github.beehive-lab:jitllm:3.2.0-jdk22plus'
+implementation 'io.github.beehive-lab:jitllm:3.3.0-jdk22plus'
 ```
 <!-- DEPENDENCY-SNIPPETS:END -->
 
