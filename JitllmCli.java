@@ -103,11 +103,12 @@ public class JitllmCli {
         if (System.getProperty("tornado.mlx.async") == null && metal) {
             System.setProperty("tornado.mlx.async", "true");
         }
-        // The `jitllm` launcher's defaults. An unset --temperature also reaches the sampler as NaN
-        // in jitllm 1.0.2, which turns every logit into NaN, so it must always be passed.
-        defaultArg(rest, "--temperature", "0.1", "--temp");
-        defaultArg(rest, "--top-p", "0.95");
-        defaultArg(rest, "--stream", "true");
+        // Sampling defaults belong to run/chat. In particular, serve rejects --temperature.
+        if (JitllmApp.entryPoint(rest.toArray(String[]::new)) == JitllmApp.EntryPoint.RUN) {
+            defaultArg(rest, "--temperature", "0.1", "--temp", "-temp");
+            defaultArg(rest, "--top-p", "0.95");
+            defaultArg(rest, "--stream", "true");
+        }
         JitllmApp.main(rest.toArray(String[]::new));
     }
 
