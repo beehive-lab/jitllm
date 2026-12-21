@@ -105,6 +105,8 @@ public final class ModelGeneration {
                     chatFormat.encodeMessage(
                             new ChatFormat.Message(
                                     ChatFormat.Role.SYSTEM, options.systemPrompt())));
+        } else if (model.shouldAddSystemPrompt()) {
+            conversationTokens.addAll(chatFormat.systemTurnWhenAbsent());
         }
 
         int startPosition = 0;
@@ -258,6 +260,8 @@ public final class ModelGeneration {
                     chatFormat.encodeMessage(
                             new ChatFormat.Message(
                                     ChatFormat.Role.SYSTEM, options.systemPrompt())));
+        } else if (model.shouldAddSystemPrompt()) {
+            promptTokens.addAll(chatFormat.systemTurnWhenAbsent());
         }
 
         // Initialize TornadoVM plan once at the beginning if GPU path is enabled
@@ -368,6 +372,8 @@ public final class ModelGeneration {
                     chatFormat.encodeMessage(
                             new ChatFormat.Message(
                                     ChatFormat.Role.SYSTEM, options.systemPrompt())));
+        } else if (model.shouldAddSystemPrompt()) {
+            promptTokens.addAll(chatFormat.systemTurnWhenAbsent());
         }
 
         // Initialize TornadoVM plan once at the beginning if GPU path is enabled

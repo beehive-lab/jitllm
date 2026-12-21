@@ -118,6 +118,7 @@ public class TornadoPlanRegistryTest {
                     "qwen4exp",
                     "glm5next",
                     "kimi-linear",
+                    "muse-glimmer",
                     "nemochonk"
                 }) {
             assertTrue(
@@ -126,7 +127,7 @@ public class TornadoPlanRegistryTest {
                             + " switches are gone",
                     registered.contains(ArchitectureId.of(architecture)));
         }
-        assertEquals("the matrix has nineteen architectures", 19, registered.size());
+        assertEquals("the matrix has twenty architectures", 20, registered.size());
     }
 
     /**

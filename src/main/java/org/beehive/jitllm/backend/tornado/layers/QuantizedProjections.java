@@ -90,6 +90,9 @@ public final class QuantizedProjections {
      */
     private final boolean warpQ4_K;
 
+    /** Whether Q4_K projections run the kernels for wide matrices; see {@link #wide}. */
+    private boolean wide;
+
     /** The grids of the SIMD-group tasks, by {@code graph.task} name; see {@link #addGrids}. */
     private final Map<String, WorkerGrid> grids = new LinkedHashMap<>();
 
@@ -159,6 +162,15 @@ public final class QuantizedProjections {
         this.shuffle32 = shuffle32;
         this.simdgroupQ8_0 = simdgroupQ8_0;
         this.warpQ4_K = warpQ4_K;
+    }
+
+    /**
+     * These projections with the Q4_K kernels for wide matrices: two rows per SIMD group instead of
+     * four on Metal. For a family whose matrices are several thousand weights wide.
+     */
+    public QuantizedProjections wide() {
+        wide = true;
+        return this;
     }
 
     /** Whether {@code w} runs the SIMD-group Q8_0 kernels on the floating-point path. */
@@ -257,9 +269,12 @@ public final class QuantizedProjections {
 
     /** Records the grid of the SIMD-group task {@code name} of {@code graph}, over {@code rows}. */
     private void simdgroupGrid(TaskGraph graph, String name, int rows) {
-        int groups =
-                (rows + TransformerComputeKernelsQ4_K.SIMDGROUP_GROUP_ROWS - 1)
-                        / TransformerComputeKernelsQ4_K.SIMDGROUP_GROUP_ROWS;
+        simdgroupGrid(graph, name, rows, TransformerComputeKernelsQ4_K.SIMDGROUP_GROUP_ROWS);
+    }
+
+    /** {@link #simdgroupGrid(TaskGraph, String, int)} at {@code groupRows} rows per workgroup. */
+    private void simdgroupGrid(TaskGraph graph, String name, int rows, int groupRows) {
+        int groups = (rows + groupRows - 1) / groupRows;
         int threads = 32 * TransformerComputeKernelsQ4_K.SIMDGROUPS;
         grids.put(
                 graph.getTaskGraphName() + "." + name,
@@ -433,14 +448,22 @@ public final class QuantizedProjections {
         if (simdgroup(w)) {
             graph.task(
                     name,
-                    TransformerComputeKernelsQ4_K::matrixVectorQ4_KSimdgroup,
+                    wide
+                            ? TransformerComputeKernelsQ4_K::matrixVectorQ4_KSimdgroupPair
+                            : TransformerComputeKernelsQ4_K::matrixVectorQ4_KSimdgroup,
                     context,
                     x,
                     out,
                     bytes(w),
                     n,
                     d);
-            simdgroupGrid(graph, name, d);
+            simdgroupGrid(
+                    graph,
+                    name,
+                    d,
+                    wide
+                            ? TransformerComputeKernelsQ4_K.PAIR_GROUP_ROWS
+                            : TransformerComputeKernelsQ4_K.SIMDGROUP_GROUP_ROWS);
             return;
         }
         graph.task(
@@ -658,7 +681,9 @@ public final class QuantizedProjections {
         if (simdgroup(w1)) {
             graph.task(
                     name,
-                    TransformerComputeKernelsQ4_K::fusedFFNGateUpSiLUQ4_KSimdgroup,
+                    wide
+                            ? TransformerComputeKernelsQ4_K::fusedFFNGateUpSiLUQ4_KSimdgroupPair
+                            : TransformerComputeKernelsQ4_K::fusedFFNGateUpSiLUQ4_KSimdgroup,
                     context,
                     ws.wrapXb,
                     ws.wrapHb,
@@ -666,7 +691,13 @@ public final class QuantizedProjections {
                     bytes(w3),
                     n,
                     d);
-            simdgroupGrid(graph, name, d);
+            simdgroupGrid(
+                    graph,
+                    name,
+                    d,
+                    wide
+                            ? TransformerComputeKernelsQ4_K.PAIR_GATE_UP_GROUP_ROWS
+                            : TransformerComputeKernelsQ4_K.SIMDGROUP_GROUP_ROWS);
             return;
         }
         DataType type = w1.dataType();

@@ -25,6 +25,7 @@ import uk.ac.manchester.tornado.api.types.arrays.FloatArray;
 import uk.ac.manchester.tornado.api.types.arrays.HalfFloatArray;
 import uk.ac.manchester.tornado.api.types.arrays.IntArray;
 import uk.ac.manchester.tornado.api.types.vectors.Float4;
+import uk.ac.manchester.tornado.api.types.vectors.Half2;
 import uk.ac.manchester.tornado.api.utils.QuantizationUtils;
 
 /**
@@ -121,45 +122,153 @@ public final class TransformerComputeKernelsQ4_K {
     }
 
     /**
+     * The six-bit scale (low byte) and minimum (next byte) of one sub-block, from the header's
+     * three words shifted so that the sub-block's bytes are lowest: sub-blocks 0 to 3 have them
+     * whole in {@code a} and {@code b}, 4 to 7 four bits in {@code c} and two at the top of each.
+     */
+    private static int scaleAndMinimum(int a, int b, int c, int low) {
+        int scale = low * (a & 63) + (1 - low) * ((c & 0xF) | (((a >>> 6) & 3) << 4));
+        int minimum = low * (b & 63) + (1 - low) * (((c >>> 4) & 0xF) | (((b >>> 6) & 3) << 4));
+        return scale | (minimum << 8);
+    }
+
+    /**
      * Decodes a Q4_K weight into FP16 at {@code destOffset} of {@code out}, for a GEMM that reads
-     * FP16 operands. Lane {@code g} decodes elements {@code 4g} to {@code 4g + 3}: one sub-block's,
-     * so {@code d}, {@code dmin} and the sub-block's scale and minimum are decoded once for the
-     * four and their nibbles come from four consecutive bytes. The row width is a multiple of 256,
-     * so element {@code i} lies in super-block {@code i / 256}. Any grid of at least {@code n / 4}
-     * lanes; the rest do nothing.
+     * FP16 operands. Lane {@code g} decodes one 32-bit word of nibbles: the four low ones are four
+     * weights of sub-block {@code 2p}, the four high ones the same four of sub-block {@code 2p +
+     * 1}. The block's header is read as words too, so a lane loads five words for eight weights.
+     * The row width is a multiple of 256, so element {@code i} lies in super-block {@code i / 256}.
+     * Any grid of at least {@code n / 8} lanes; the rest do nothing.
      */
     public static void dequantizeQ4_KToFP16(
             KernelContext context, ByteArray w, HalfFloatArray out, int destOffset, int n) {
         int gid = context.globalIdx;
-        if (gid < n >>> 2) {
-            // decode(...) copied in with every read unconditional: called through the helper, the
-            // CUDA backend cannot lower the FP16 store's HalfFloat allocation (NewInstance).
-            int first = gid << 2;
-            int block = first / QK_K;
-            int blockByteOffset = block * BLOCK_BYTES;
-            int withinBlock = first - block * QK_K;
-            float d = w.getHalfFloat(blockByteOffset).getFloat32();
-            float dmin = w.getHalfFloat(blockByteOffset + 2).getFloat32();
-            int pairIndex = withinBlock / 64;
-            int posInPair = withinBlock - pairIndex * 64;
-            int highNibble = posInPair / 32;
-            int subBlock = pairIndex * 2 + highNibble;
-            // Sub-blocks 0-3 read bytes [j] and [j+4]; 4-7 read [j+4], [j-4] and [j]. Reading all
-            // three stays inside the block: [j-4] for j < 4 lands on d/dmin and is discarded.
-            int scalesBase = blockByteOffset + SCALES_OFFSET;
-            int a = w.get(scalesBase + subBlock) & 0xFF;
-            int b = w.get(scalesBase + subBlock + 4) & 0xFF;
-            int c = w.get(scalesBase + subBlock - 4) & 0xFF;
-            int low = subBlock < 4 ? 1 : 0;
-            int sc = low * (a & 63) + (1 - low) * ((b & 0xF) | ((c >> 6) << 4));
-            int m = low * (b & 63) + (1 - low) * (((b >> 4) & 0xF) | ((a >> 6) << 4));
-            int qBase =
-                    blockByteOffset + QS_OFFSET + pairIndex * 32 + (posInPair - highNibble * 32);
-            int shift = highNibble * 4;
-            for (int j = 0; j < 4; j++) {
-                int q = ((w.get(qBase + j) & 0xFF) >> shift) & 0xF;
-                out.set(destOffset + first + j, new HalfFloat(d * sc * q - dmin * m));
-            }
+        if (gid < n >>> 3) {
+            int word = gid & 31;
+            int pair = word >>> 3;
+            int base = (gid >>> 5) * BLOCK_BYTES;
+            int shift = 16 * (pair & 1);
+            int low = pair < 2 ? 1 : 0;
+            float d = w.getHalfFloat(base).getFloat32();
+            float dmin = w.getHalfFloat(base + 2).getFloat32();
+            int a = w.getInt(base + SCALES_OFFSET) >>> shift;
+            int b = w.getInt(base + SCALES_OFFSET + 4) >>> shift;
+            int c = w.getInt(base + SCALES_OFFSET + 8) >>> shift;
+            int q = w.getInt(base + QS_OFFSET + 4 * word);
+            int h0 = scaleAndMinimum(a, b, c, low);
+            int h1 = scaleAndMinimum(a >>> 8, b >>> 8, c >>> 8, low);
+            float s0 = d * (h0 & 0xFF);
+            float s1 = d * (h1 & 0xFF);
+            float o0 = dmin * (h0 >>> 8);
+            float o1 = dmin * (h1 >>> 8);
+            int at = destOffset + (gid >>> 5) * QK_K + 64 * pair + 4 * (word & 7);
+            out.setHalf2(at, Half2.fromFloats(s0 * (q & 0xF) - o0, s0 * ((q >>> 8) & 0xF) - o0));
+            out.setHalf2(
+                    at + 2,
+                    Half2.fromFloats(s0 * ((q >>> 16) & 0xF) - o0, s0 * ((q >>> 24) & 0xF) - o0));
+            out.setHalf2(
+                    at + 32,
+                    Half2.fromFloats(s1 * ((q >>> 4) & 0xF) - o1, s1 * ((q >>> 12) & 0xF) - o1));
+            out.setHalf2(
+                    at + 34,
+                    Half2.fromFloats(s1 * ((q >>> 20) & 0xF) - o1, s1 * ((q >>> 28) & 0xF) - o1));
+        }
+    }
+
+    /** Rows and depth of one tile of the order {@link #dequantizeQ4_KToFP16TiledPairs} writes. */
+    private static final int TILE_ROWS = 128;
+
+    private static final int TILE_DEPTH = 16;
+
+    // @formatter:off
+    /**
+     * {@link #dequantizeQ4_KToFP16} in the tile order of {@code Qwen35MMAKernels.gemmMMATiledB}:
+     * tiles of 128 rows by 16 of depth, each pair of rows interleaved. A lane decodes one byte, two
+     * nibbles, from each of four words of two neighbouring rows, and stores whole 32-bit pairs.
+     * Sixteen lanes' stores are 64 bytes in a row, so that no store leaves a memory sector part
+     * written; 256 lanes decode one super-block of sixteen rows.
+     *
+     * <p>Example: lane 5 takes rows 2 and 3 of the first tile and their weights 1, 5, 9 and 13,
+     * which go to the tile at depth 0, and 33, 37, 41 and 45, to the one at depth 32. {@code
+     * destOffset} and {@code n} are whole multiples of {@code 128 * k}, {@code k} of 256. Any grid
+     * of at least {@code n / 16} lanes.
+     */
+    // @formatter:on
+    public static void dequantizeQ4_KToFP16TiledPairs(
+            KernelContext context, ByteArray w, HalfFloatArray out, int destOffset, int n, int k) {
+        int gid = context.globalIdx;
+        if (gid < n >>> 4) {
+            int blocks = k / QK_K;
+            int group = gid >>> 8;
+            int band = group / blocks;
+            int superBlock = group - band * blocks;
+            int rowPair = ((band & 7) << 3) | (((gid >>> 4) & 1) << 2) | (gid & 3);
+            int rowBlock = band >>> 3;
+            int bits = 8 * ((gid >>> 2) & 3);
+            int run = (gid >>> 5) & 7;
+            int pair = run >>> 1;
+            int rowBytes = blocks * BLOCK_BYTES;
+            int base = (rowBlock * TILE_ROWS + 2 * rowPair) * rowBytes + superBlock * BLOCK_BYTES;
+            int next = base + rowBytes;
+            int shift = 16 * (pair & 1);
+            int low = pair < 2 ? 1 : 0;
+            float d = w.getHalfFloat(base).getFloat32();
+            float dmin = w.getHalfFloat(base + 2).getFloat32();
+            int a = w.getInt(base + SCALES_OFFSET) >>> shift;
+            int b = w.getInt(base + SCALES_OFFSET + 4) >>> shift;
+            int c = w.getInt(base + SCALES_OFFSET + 8) >>> shift;
+            float e = w.getHalfFloat(next).getFloat32();
+            float emin = w.getHalfFloat(next + 2).getFloat32();
+            int f = w.getInt(next + SCALES_OFFSET) >>> shift;
+            int g = w.getInt(next + SCALES_OFFSET + 4) >>> shift;
+            int h = w.getInt(next + SCALES_OFFSET + 8) >>> shift;
+            int h0 = scaleAndMinimum(a, b, c, low);
+            int h1 = scaleAndMinimum(a >>> 8, b >>> 8, c >>> 8, low);
+            int h2 = scaleAndMinimum(f, g, h, low);
+            int h3 = scaleAndMinimum(f >>> 8, g >>> 8, h >>> 8, low);
+            float s0 = d * (h0 & 0xFF);
+            float o0 = dmin * (h0 >>> 8);
+            float s1 = d * (h1 & 0xFF);
+            float o1 = dmin * (h1 >>> 8);
+            float s2 = e * (h2 & 0xFF);
+            float o2 = emin * (h2 >>> 8);
+            float s3 = e * (h3 & 0xFF);
+            float o3 = emin * (h3 >>> 8);
+            int words = QS_OFFSET + 16 * run;
+            int q0 = w.getInt(base + words) >>> bits;
+            int q1 = w.getInt(base + words + 4) >>> bits;
+            int q2 = w.getInt(base + words + 8) >>> bits;
+            int q3 = w.getInt(base + words + 12) >>> bits;
+            int r0 = w.getInt(next + words) >>> bits;
+            int r1 = w.getInt(next + words + 4) >>> bits;
+            int r2 = w.getInt(next + words + 8) >>> bits;
+            int r3 = w.getInt(next + words + 12) >>> bits;
+            // Runs 2p and 2p + 1 are sixteen of depth each, a tile; the high nibbles are two
+            // tiles on.
+            int tile = rowBlock * (k / TILE_DEPTH) + superBlock * 16 + 4 * pair + (run & 1);
+            int near =
+                    destOffset
+                            + 2
+                                    * (tile * (TILE_ROWS * TILE_DEPTH / 2)
+                                            + (rowPair >>> 2) * 64
+                                            + (gid & 15));
+            int far = near + 2 * TILE_ROWS * TILE_DEPTH;
+            out.setHalf2(near, Half2.fromFloats(s0 * (q0 & 0xF) - o0, s2 * (r0 & 0xF) - o2));
+            out.setHalf2(near + 32, Half2.fromFloats(s0 * (q1 & 0xF) - o0, s2 * (r1 & 0xF) - o2));
+            out.setHalf2(near + 64, Half2.fromFloats(s0 * (q2 & 0xF) - o0, s2 * (r2 & 0xF) - o2));
+            out.setHalf2(near + 96, Half2.fromFloats(s0 * (q3 & 0xF) - o0, s2 * (r3 & 0xF) - o2));
+            out.setHalf2(
+                    far,
+                    Half2.fromFloats(s1 * ((q0 >>> 4) & 0xF) - o1, s3 * ((r0 >>> 4) & 0xF) - o3));
+            out.setHalf2(
+                    far + 32,
+                    Half2.fromFloats(s1 * ((q1 >>> 4) & 0xF) - o1, s3 * ((r1 >>> 4) & 0xF) - o3));
+            out.setHalf2(
+                    far + 64,
+                    Half2.fromFloats(s1 * ((q2 >>> 4) & 0xF) - o1, s3 * ((r2 >>> 4) & 0xF) - o3));
+            out.setHalf2(
+                    far + 96,
+                    Half2.fromFloats(s1 * ((q3 >>> 4) & 0xF) - o1, s3 * ((r3 >>> 4) & 0xF) - o3));
         }
     }
 
@@ -643,24 +752,23 @@ public final class TransformerComputeKernelsQ4_K {
             int high = pair >> 1;
             int j0 = (pair << 1) & 3;
             int sc = base + SCALES_OFFSET;
-            int lo0 = w.get(sc + j0) & 0xFF;
-            int mid0 = w.get(sc + j0 + 4) & 0xFF;
-            int hi0 = w.get(sc + j0 + 8) & 0xFF;
-            int lo1 = w.get(sc + j0 + 1) & 0xFF;
-            int mid1 = w.get(sc + j0 + 5) & 0xFF;
-            int hi1 = w.get(sc + j0 + 9) & 0xFF;
+            int lo = w.getHalfFloat(sc + j0).getHalfFloatValue();
+            int mid = w.getHalfFloat(sc + j0 + 4).getHalfFloatValue();
+            int hi = w.getHalfFloat(sc + j0 + 8).getHalfFloatValue();
+            int lo0 = lo & 0xFF;
+            int mid0 = mid & 0xFF;
+            int hi0 = hi & 0xFF;
+            int lo1 = (lo >>> 8) & 0xFF;
+            int mid1 = (mid >>> 8) & 0xFF;
+            int hi1 = (hi >>> 8) & 0xFF;
             int scale0 = (lo0 & 63) + high * (((hi0 & 15) | ((lo0 >> 6) << 4)) - (lo0 & 63));
             int min0 = (mid0 & 63) + high * (((hi0 >> 4) | ((mid0 >> 6) << 4)) - (mid0 & 63));
             int scale1 = (lo1 & 63) + high * (((hi1 & 15) | ((lo1 >> 6) << 4)) - (lo1 & 63));
             int min1 = (mid1 & 63) + high * (((hi1 >> 4) | ((mid1 >> 6) << 4)) - (mid1 & 63));
 
             int qs = base + QS_OFFSET + pair * 32 + quarter * 8;
-            int word0 =
-                    (w.getHalfFloat(qs).getHalfFloatValue() & 0xFFFF)
-                            | ((w.getHalfFloat(qs + 2).getHalfFloatValue() & 0xFFFF) << 16);
-            int word1 =
-                    (w.getHalfFloat(qs + 4).getHalfFloatValue() & 0xFFFF)
-                            | ((w.getHalfFloat(qs + 6).getHalfFloatValue() & 0xFFFF) << 16);
+            int word0 = w.getInt(qs);
+            int word1 = w.getInt(qs + 4);
             int block0 = superBlock * 8 + pair * 2;
             int block1 = block0 + 1;
             int a0 = block0 * 8 + quarter * 2;
@@ -1622,6 +1730,428 @@ public final class TransformerComputeKernelsQ4_K {
 
     /** Output rows per workgroup of {@link #matrixVectorQ4_KSimdgroup}. */
     public static final int SIMDGROUP_GROUP_ROWS = SIMDGROUP_ROWS * SIMDGROUPS;
+
+    /** Output rows per workgroup of {@link #matrixVectorQ4_KSimdgroupPair}. */
+    public static final int PAIR_GROUP_ROWS = 2 * SIMDGROUPS;
+
+    /** Output rows per workgroup of {@link #fusedFFNGateUpSiLUQ4_KSimdgroupPair}. */
+    public static final int PAIR_GATE_UP_GROUP_ROWS = SIMDGROUPS;
+
+    // @formatter:off
+    /**
+     * {@link #blockDot} with the activations as they are: each run of eight weights is summed in
+     * two parts, the even weights in the low bits of their nibble's place and the odd ones 256
+     * times too large, and the powers of two are divided out of the sums. {@code halves} is where
+     * the lane's pair of header bytes starts, {@code qa} its nibbles.
+     */
+    // @formatter:on
+    private static float blockDotHalves(
+            ByteArray w,
+            int base,
+            int halves,
+            int qa,
+            float a0,
+            float a1,
+            float a2,
+            float a3,
+            float a4,
+            float a5,
+            float a6,
+            float a7,
+            float b0,
+            float b1,
+            float b2,
+            float b3,
+            float b4,
+            float b5,
+            float b6,
+            float b7,
+            float c0,
+            float c1,
+            float c2,
+            float c3,
+            float c4,
+            float c5,
+            float c6,
+            float c7,
+            float d0,
+            float d1,
+            float d2,
+            float d3,
+            float d4,
+            float d5,
+            float d6,
+            float d7,
+            float sa,
+            float sb,
+            float sc,
+            float sd) {
+        float dd = w.getHalfFloat(base).getFloat32();
+        float dmin = w.getHalfFloat(base + 2).getFloat32();
+        int a = w.getHalfFloat(halves).getHalfFloatValue() & 0xFFFF;
+        int b = w.getHalfFloat(halves + 4).getHalfFloatValue() & 0xFFFF;
+        int c = w.getHalfFloat(halves + 8).getHalfFloatValue() & 0xFFFF;
+        int w0 = w.getInt(qa);
+        int w1 = w.getInt(qa + 4);
+        int w2 = w.getInt(qa + 64);
+        int w3 = w.getInt(qa + 68);
+        int q0 = w0 & 0xFFFF;
+        int q1 = w0 >>> 16;
+        int q2 = w1 & 0xFFFF;
+        int q3 = w1 >>> 16;
+        int r0 = w2 & 0xFFFF;
+        int r1 = w2 >>> 16;
+        int r2 = w3 & 0xFFFF;
+        int r3 = w3 >>> 16;
+        float ae = a0 * (q0 & 0xF) + a2 * (q1 & 0xF) + a4 * (q2 & 0xF) + a6 * (q3 & 0xF);
+        float ao = a1 * (q0 & 0xF00) + a3 * (q1 & 0xF00) + a5 * (q2 & 0xF00) + a7 * (q3 & 0xF00);
+        float be = b0 * (q0 & 0xF0) + b2 * (q1 & 0xF0) + b4 * (q2 & 0xF0) + b6 * (q3 & 0xF0);
+        float bo =
+                b1 * (q0 & 0xF000) + b3 * (q1 & 0xF000) + b5 * (q2 & 0xF000) + b7 * (q3 & 0xF000);
+        float ce = c0 * (r0 & 0xF) + c2 * (r1 & 0xF) + c4 * (r2 & 0xF) + c6 * (r3 & 0xF);
+        float co = c1 * (r0 & 0xF00) + c3 * (r1 & 0xF00) + c5 * (r2 & 0xF00) + c7 * (r3 & 0xF00);
+        float de = d0 * (r0 & 0xF0) + d2 * (r1 & 0xF0) + d4 * (r2 & 0xF0) + d6 * (r3 & 0xF0);
+        float dodd =
+                d1 * (r0 & 0xF000) + d3 * (r1 & 0xF000) + d5 * (r2 & 0xF000) + d7 * (r3 & 0xF000);
+        int s0 = a & 63;
+        int s1 = (a >>> 8) & 63;
+        int m0 = b & 63;
+        int m1 = (b >>> 8) & 63;
+        int s4 = (c & 0xF) | ((a >>> 2) & 48);
+        int s5 = ((c >>> 8) & 0xF) | ((a >>> 10) & 48);
+        int m4 = ((c >>> 4) & 0xF) | ((b >>> 2) & 48);
+        int m5 = ((c >>> 12) & 0xF) | ((b >>> 10) & 48);
+        return dd
+                        * ((ae + ao * S1) * s0
+                                + (be + bo * S1) * s1 * 0.0625f
+                                + (ce + co * S1) * s4
+                                + (de + dodd * S1) * s5 * 0.0625f)
+                - dmin * (m0 * sa + m1 * sb + m4 * sc + m5 * sd);
+    }
+
+    /**
+     * {@link #matrixVectorQ4_KSimdgroup} with two rows per SIMD group instead of four. On a wide
+     * matrix it reads the weights faster: 6656 by 19968 on an M4 Pro, 296 against 351 us. Launch
+     * {@link #PAIR_GROUP_ROWS} rows per workgroup of {@code 32 * SIMDGROUPS} threads; {@code d} is
+     * even.
+     */
+    public static void matrixVectorQ4_KSimdgroupPair(
+            KernelContext context, FloatArray x, FloatArray out, ByteArray w, int n, int d) {
+        int lane = context.localIdx & 31;
+        int simdgroup = context.groupIdx * SIMDGROUPS + (context.localIdx >> 5);
+        int blocks = n / QK_K;
+        int rowBytes = blocks * BLOCK_BYTES;
+        int iq = (lane & 7) >> 2;
+        int ir = lane & 3;
+        int row = 2 * simdgroup;
+        if (row < d) {
+            int at0 = row * rowBytes;
+            int at1 = at0 + rowBytes;
+            float sum0 = 0.0f;
+            float sum1 = 0.0f;
+            for (int ib = lane >> 3; ib < blocks; ib += 4) {
+                int xb = ib * QK_K + 64 * iq + 8 * ir;
+                Float4 xa0 = x.getFloat4(xb + 0);
+                Float4 xa1 = x.getFloat4(xb + 4);
+                Float4 xb0 = x.getFloat4(xb + 32);
+                Float4 xb1 = x.getFloat4(xb + 36);
+                Float4 xc0 = x.getFloat4(xb + 128);
+                Float4 xc1 = x.getFloat4(xb + 132);
+                Float4 xd0 = x.getFloat4(xb + 160);
+                Float4 xd1 = x.getFloat4(xb + 164);
+                float a0 = xa0.getX();
+                float a1 = xa0.getY();
+                float a2 = xa0.getZ();
+                float a3 = xa0.getW();
+                float a4 = xa1.getX();
+                float a5 = xa1.getY();
+                float a6 = xa1.getZ();
+                float a7 = xa1.getW();
+                float b0 = xb0.getX();
+                float b1 = xb0.getY();
+                float b2 = xb0.getZ();
+                float b3 = xb0.getW();
+                float b4 = xb1.getX();
+                float b5 = xb1.getY();
+                float b6 = xb1.getZ();
+                float b7 = xb1.getW();
+                float c0 = xc0.getX();
+                float c1 = xc0.getY();
+                float c2 = xc0.getZ();
+                float c3 = xc0.getW();
+                float c4 = xc1.getX();
+                float c5 = xc1.getY();
+                float c6 = xc1.getZ();
+                float c7 = xc1.getW();
+                float d0 = xd0.getX();
+                float d1 = xd0.getY();
+                float d2 = xd0.getZ();
+                float d3 = xd0.getW();
+                float d4 = xd1.getX();
+                float d5 = xd1.getY();
+                float d6 = xd1.getZ();
+                float d7 = xd1.getW();
+                float sa = a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7;
+                float sb = b0 + b1 + b2 + b3 + b4 + b5 + b6 + b7;
+                float sc = c0 + c1 + c2 + c3 + c4 + c5 + c6 + c7;
+                float sd = d0 + d1 + d2 + d3 + d4 + d5 + d6 + d7;
+                sum0 +=
+                        blockDotHalves(
+                                w,
+                                at0 + ib * BLOCK_BYTES,
+                                at0 + ib * BLOCK_BYTES + SCALES_OFFSET + 2 * iq,
+                                at0 + ib * BLOCK_BYTES + QS_OFFSET + 32 * iq + 8 * ir,
+                                a0,
+                                a1,
+                                a2,
+                                a3,
+                                a4,
+                                a5,
+                                a6,
+                                a7,
+                                b0,
+                                b1,
+                                b2,
+                                b3,
+                                b4,
+                                b5,
+                                b6,
+                                b7,
+                                c0,
+                                c1,
+                                c2,
+                                c3,
+                                c4,
+                                c5,
+                                c6,
+                                c7,
+                                d0,
+                                d1,
+                                d2,
+                                d3,
+                                d4,
+                                d5,
+                                d6,
+                                d7,
+                                sa,
+                                sb,
+                                sc,
+                                sd);
+                sum1 +=
+                        blockDotHalves(
+                                w,
+                                at1 + ib * BLOCK_BYTES,
+                                at1 + ib * BLOCK_BYTES + SCALES_OFFSET + 2 * iq,
+                                at1 + ib * BLOCK_BYTES + QS_OFFSET + 32 * iq + 8 * ir,
+                                a0,
+                                a1,
+                                a2,
+                                a3,
+                                a4,
+                                a5,
+                                a6,
+                                a7,
+                                b0,
+                                b1,
+                                b2,
+                                b3,
+                                b4,
+                                b5,
+                                b6,
+                                b7,
+                                c0,
+                                c1,
+                                c2,
+                                c3,
+                                c4,
+                                c5,
+                                c6,
+                                c7,
+                                d0,
+                                d1,
+                                d2,
+                                d3,
+                                d4,
+                                d5,
+                                d6,
+                                d7,
+                                sa,
+                                sb,
+                                sc,
+                                sd);
+            }
+            sum0 = simdSum(context, sum0);
+            sum1 = simdSum(context, sum1);
+            if (lane == 0) {
+                out.set(row, sum0);
+                out.set(row + 1, sum1);
+            }
+        }
+    }
+
+    /**
+     * {@code hb[row] = SiLU(w1[row]·x) * (w3[row]·x)}, one row of each matrix per SIMD group: the
+     * two rows of {@link #matrixVectorQ4_KSimdgroupPair} come one from the gate, one from the up
+     * projection. Launch {@link #PAIR_GATE_UP_GROUP_ROWS} rows per workgroup of {@code 32 *
+     * SIMDGROUPS} threads.
+     */
+    public static void fusedFFNGateUpSiLUQ4_KSimdgroupPair(
+            KernelContext context,
+            FloatArray x,
+            FloatArray hb,
+            ByteArray w1,
+            ByteArray w3,
+            int n,
+            int d) {
+        int lane = context.localIdx & 31;
+        int simdgroup = context.groupIdx * SIMDGROUPS + (context.localIdx >> 5);
+        int blocks = n / QK_K;
+        int rowBytes = blocks * BLOCK_BYTES;
+        int iq = (lane & 7) >> 2;
+        int ir = lane & 3;
+        int row = simdgroup;
+        if (row < d) {
+            int at = row * rowBytes;
+            float gate = 0.0f;
+            float up = 0.0f;
+            for (int ib = lane >> 3; ib < blocks; ib += 4) {
+                int xb = ib * QK_K + 64 * iq + 8 * ir;
+                Float4 xa0 = x.getFloat4(xb + 0);
+                Float4 xa1 = x.getFloat4(xb + 4);
+                Float4 xb0 = x.getFloat4(xb + 32);
+                Float4 xb1 = x.getFloat4(xb + 36);
+                Float4 xc0 = x.getFloat4(xb + 128);
+                Float4 xc1 = x.getFloat4(xb + 132);
+                Float4 xd0 = x.getFloat4(xb + 160);
+                Float4 xd1 = x.getFloat4(xb + 164);
+                float a0 = xa0.getX();
+                float a1 = xa0.getY();
+                float a2 = xa0.getZ();
+                float a3 = xa0.getW();
+                float a4 = xa1.getX();
+                float a5 = xa1.getY();
+                float a6 = xa1.getZ();
+                float a7 = xa1.getW();
+                float b0 = xb0.getX();
+                float b1 = xb0.getY();
+                float b2 = xb0.getZ();
+                float b3 = xb0.getW();
+                float b4 = xb1.getX();
+                float b5 = xb1.getY();
+                float b6 = xb1.getZ();
+                float b7 = xb1.getW();
+                float c0 = xc0.getX();
+                float c1 = xc0.getY();
+                float c2 = xc0.getZ();
+                float c3 = xc0.getW();
+                float c4 = xc1.getX();
+                float c5 = xc1.getY();
+                float c6 = xc1.getZ();
+                float c7 = xc1.getW();
+                float d0 = xd0.getX();
+                float d1 = xd0.getY();
+                float d2 = xd0.getZ();
+                float d3 = xd0.getW();
+                float d4 = xd1.getX();
+                float d5 = xd1.getY();
+                float d6 = xd1.getZ();
+                float d7 = xd1.getW();
+                float sa = a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7;
+                float sb = b0 + b1 + b2 + b3 + b4 + b5 + b6 + b7;
+                float sc = c0 + c1 + c2 + c3 + c4 + c5 + c6 + c7;
+                float sd = d0 + d1 + d2 + d3 + d4 + d5 + d6 + d7;
+                gate +=
+                        blockDotHalves(
+                                w1,
+                                at + ib * BLOCK_BYTES,
+                                at + ib * BLOCK_BYTES + SCALES_OFFSET + 2 * iq,
+                                at + ib * BLOCK_BYTES + QS_OFFSET + 32 * iq + 8 * ir,
+                                a0,
+                                a1,
+                                a2,
+                                a3,
+                                a4,
+                                a5,
+                                a6,
+                                a7,
+                                b0,
+                                b1,
+                                b2,
+                                b3,
+                                b4,
+                                b5,
+                                b6,
+                                b7,
+                                c0,
+                                c1,
+                                c2,
+                                c3,
+                                c4,
+                                c5,
+                                c6,
+                                c7,
+                                d0,
+                                d1,
+                                d2,
+                                d3,
+                                d4,
+                                d5,
+                                d6,
+                                d7,
+                                sa,
+                                sb,
+                                sc,
+                                sd);
+                up +=
+                        blockDotHalves(
+                                w3,
+                                at + ib * BLOCK_BYTES,
+                                at + ib * BLOCK_BYTES + SCALES_OFFSET + 2 * iq,
+                                at + ib * BLOCK_BYTES + QS_OFFSET + 32 * iq + 8 * ir,
+                                a0,
+                                a1,
+                                a2,
+                                a3,
+                                a4,
+                                a5,
+                                a6,
+                                a7,
+                                b0,
+                                b1,
+                                b2,
+                                b3,
+                                b4,
+                                b5,
+                                b6,
+                                b7,
+                                c0,
+                                c1,
+                                c2,
+                                c3,
+                                c4,
+                                c5,
+                                c6,
+                                c7,
+                                d0,
+                                d1,
+                                d2,
+                                d3,
+                                d4,
+                                d5,
+                                d6,
+                                d7,
+                                sa,
+                                sb,
+                                sc,
+                                sd);
+            }
+            gate = simdSum(context, gate);
+            up = simdSum(context, up);
+            if (lane == 0) {
+                storeSwiGlu(hb, row, d, gate, up);
+            }
+        }
+    }
 
     /**
      * {@code output[row] = w[row]·x}, one SIMD group per four rows (Metal).

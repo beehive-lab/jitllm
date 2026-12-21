@@ -124,6 +124,7 @@ public abstract class DequantizingMatMul implements Implementation {
             case FFN_GATE -> "gateDecode";
             case FFN_UP -> "upDecode";
             case FFN_DOWN -> "downDecode";
+            case OTHER -> projection.weight().name() + "Decode";
             default ->
                     throw new IllegalArgumentException(
                             "no decode task for " + projection.weight().role());
@@ -137,7 +138,7 @@ public abstract class DequantizingMatMul implements Implementation {
         private final SplitKGemm splitK;
         private final HalfFloatArray contiguousScratch;
 
-        /** The decode tasks added, by graph-qualified name, with their element counts. */
+        /** The decode tasks added, by graph-qualified name, with the lanes they need. */
         private final Map<String, Integer> decodes = new LinkedHashMap<>();
 
         Tasks(
@@ -165,13 +166,17 @@ public abstract class DequantizingMatMul implements Implementation {
                 WeightBindings bindings) {
             List<MatMul> matMuls = step.matMuls();
             TornadoTensor[] w = weights(step, operands);
+            MatMul first = matMuls.get(0);
+            if (tiled(step, w)) {
+                projectTiled(graph, task, step, operands, w);
+                return first;
+            }
             int offset = 0;
             for (int i = 0; i < w.length; i++) {
                 int n = matMuls.get(i).rows() * matMuls.get(i).columns();
                 decode(graph, decodeTask(matMuls.get(i)), w[i], offset, n);
                 offset += n;
             }
-            MatMul first = matMuls.get(0);
             splitK.gemm(
                     graph,
                     task,
@@ -184,9 +189,60 @@ public abstract class DequantizingMatMul implements Implementation {
             return first;
         }
 
+        /**
+         * Whether the step's weights decode into the tiled GEMM's order: Q4_K as the file has it,
+         * each matrix whole tiles of 128 rows and whole super-blocks deep.
+         */
+        private boolean tiled(Step step, TornadoTensor[] w) {
+            MatMul first = step.matMuls().get(0);
+            for (int i = 0; i < w.length; i++) {
+                if (w[i].dataType() != DataType.Q4_K
+                        || prepacking.prepacked(w[i])
+                        || step.matMuls().get(i).rows() % 128 != 0) {
+                    return false;
+                }
+            }
+            return first.columns() % 256 == 0
+                    && splitK.tiled(first.batchSize(), step.outputWidth(), first.columns());
+        }
+
+        /** {@link #project} with the weights decoded in the tiled GEMM's order. */
+        private void projectTiled(
+                TaskGraph graph, String task, Step step, Operands operands, TornadoTensor[] w) {
+            MatMul first = step.matMuls().get(0);
+            int offset = 0;
+            for (int i = 0; i < w.length; i++) {
+                MatMul matMul = step.matMuls().get(i);
+                int n = matMul.rows() * matMul.columns();
+                String decode = decodeTask(matMul);
+                decodes.put(graph.getTaskGraphName() + "." + decode, n / 16);
+                graph.task(
+                        decode,
+                        TransformerComputeKernelsQ4_K::dequantizeQ4_KToFP16TiledPairs,
+                        context,
+                        w[i].asByteArray(),
+                        contiguousScratch,
+                        offset,
+                        n,
+                        matMul.columns());
+                offset += n;
+            }
+            splitK.gemmTiled(
+                    graph,
+                    task,
+                    (HalfFloatArray) operands.activation(first.input()),
+                    contiguousScratch,
+                    (FloatArray) operands.activation(first.output()),
+                    first.batchSize(),
+                    step.outputWidth(),
+                    first.columns());
+        }
+
         /** Adds the task {@code task} that decodes {@code n} values of {@code w} at {@code at}. */
         private void decode(TaskGraph graph, String task, TornadoTensor w, int at, int n) {
-            decodes.put(graph.getTaskGraphName() + "." + task, n);
+            // The Q4_K decoder writes eight values a lane, the others one to four.
+            boolean words = w.dataType() == DataType.Q4_K && !prepacking.prepacked(w);
+            decodes.put(graph.getTaskGraphName() + "." + task, words ? n / 8 : n);
             if (prepacking.prepacked(w)) {
                 graph.task(
                         task,
@@ -252,7 +308,7 @@ public abstract class DequantizingMatMul implements Implementation {
             splitK.addGrids(scheduler);
         }
 
-        /** One thread per value, 256 per workgroup, rounded up to whole workgroups. */
+        /** At least {@code n} threads, 256 per workgroup, rounded up to whole workgroups. */
         private static WorkerGrid elementwiseAny(int n) {
             return WorkerGridFactory.genericWorker(((n + 255) / 256) * 256, 256);
         }

@@ -16,4 +16,5 @@ org.beehive.jitllm.model.provider.Lfm2Provider
 org.beehive.jitllm.model.provider.GptOssProvider
 org.beehive.jitllm.model.provider.Glm5NextProvider
 org.beehive.jitllm.model.provider.KimiLinearProvider
+org.beehive.jitllm.model.provider.MuseGlimmerProvider
 org.beehive.jitllm.model.provider.NemochonkProvider

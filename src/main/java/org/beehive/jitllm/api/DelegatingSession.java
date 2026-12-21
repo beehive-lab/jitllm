@@ -549,6 +549,8 @@ final class DelegatingSession implements GenerationSession {
                         chatFormat.encodeMessage(
                                 new ChatFormat.Message(
                                         ChatFormat.Role.SYSTEM, request.systemPrompt())));
+            } else if (model.shouldAddSystemPrompt()) {
+                tokens.addAll(chatFormat.systemTurnWhenAbsent());
             }
         }
         tokens.addAll(

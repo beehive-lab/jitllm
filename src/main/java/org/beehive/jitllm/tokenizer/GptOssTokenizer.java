@@ -22,7 +22,7 @@ import java.util.Map;
  */
 public class GptOssTokenizer extends Qwen3Tokenizer {
 
-    private static final String GPT4O_PATTERN =
+    static final String GPT4O_PATTERN =
             "(?U)"
                     + "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+"
                     + "(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?"

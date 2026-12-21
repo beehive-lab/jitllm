@@ -346,7 +346,17 @@ public final class GoldenFixture {
                 "LFM2-8B-A1B-UD-Q4_K_XL.gguf",
                 "Q4_K",
                 "3d802eb863d99a34c41b4f016faa2786d37dcff0bf15b626766d5be0fc20e14a",
-                "lfm2-8b-a1b");
+                "lfm2-8b-a1b"),
+
+        /**
+         * Muse Glimmer 1.5 30B, from {@code meta-models/Muse-Glimmer-1.5-30B-GGUF} at revision
+         * {@code 916bf4e6}. 15.7 GB: Q4_K projections, embedding and output, F32 norms.
+         */
+        MUSE_GLIMMER_1_5_30B_Q4_K(
+                "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+                "Q4_K",
+                "ded20b3bb3e98b9872a53e6e4c59b4b2e4c77d793c9559ac5c534d415addeb91",
+                "muse-glimmer-1.5-30b");
 
         public final String fileName;
         public final String quantization;

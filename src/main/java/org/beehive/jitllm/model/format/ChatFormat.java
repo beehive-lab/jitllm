@@ -70,6 +70,14 @@ public interface ChatFormat {
         return java.util.Optional.empty();
     }
 
+    /**
+     * The system turn a single prompt opens with when the caller gave no system message, or
+     * nothing: for a format whose template writes one regardless.
+     */
+    default List<Integer> systemTurnWhenAbsent() {
+        return List.of();
+    }
+
     default boolean supportsToolCalling() {
         return false;
     }
