@@ -23,8 +23,9 @@ it as a community-maintained integration. Report problems in
   `4.2.0` and Spring AI `2.1.0`.
 - **A GGUF model** (FP16, Q8_0 or Q4_0) of a family jitLLM supports, such as Llama 3, Mistral,
   Qwen 2.5 and 3, Phi-3, IBM Granite, Gemma 4 or DeepSeek-R1-Distill.
-- **For the GPU only:** a [TornadoVM SDK](https://www.tornadovm.org/downloads) for your JDK line
-  and GPU backend, also available through SDKMAN! (`sdk install tornadovm`).
+- **For GPU inference** install the vendor driver and matching libraries. Use the TornadoVM runtime
+  and driver jars from Maven Central as in the [runnable ChatClient example](../examples/local-ai),
+  or a [TornadoVM SDK](https://www.tornadovm.org/downloads) for your JDK and GPU backend.
 
 Like jitLLM itself, each release comes in two JDK lines. Use **one suffix for every jitLLM
 artifact**, and each line brings in the jitLLM of the same line:
@@ -74,10 +75,10 @@ dependencies {
 }
 ```
 
-jitLLM's jar leaves TornadoVM to the TornadoVM SDK, and the `tornado` launcher (or
-`@$TORNADOVM_HOME/tornado-argfile`) puts the SDK on the module path. Even on the CPU, jitLLM uses
-TornadoVM's array types. So when the application runs without the SDK, add `tornado-api` from
-the TornadoVM release jitLLM was built against, with `runtime` scope:
+For GPU inference from Maven Central, use [the runtime and driver dependencies](../examples/local-ai/pom.xml)
+and select the driver for your GPU. These bring in the API transitively. If you use the SDK, its
+launcher supplies these modules. For a CPU-only application without the SDK, jitLLM still needs
+TornadoVM's array types. Add `tornado-api` with `runtime` scope as follows.
 
 ```xml
 <dependency>
@@ -87,8 +88,6 @@ the TornadoVM release jitLLM was built against, with `runtime` scope:
     <scope>runtime</scope>
 </dependency>
 ```
-
-Do not add it when the application runs through TornadoVM, because the SDK already provides it.
 
 The chat model is created when `spring.ai.jitllm.chat.model-path` or
 `spring.ai.jitllm.chat.model-url` is set:
@@ -110,7 +109,7 @@ The prefix is `spring.ai.jitllm.chat`.
 | `spring.ai.jitllm.chat.hugging-face-token` | A Hugging Face access token, for gated or private models. It is sent only to Hugging Face, for an `hf://` `model-url`. | - |
 | `spring.ai.jitllm.chat.thinking` | Whether a model with a reasoning phase, such as Qwen 3, uses it: `default` (the model's own behaviour), `enabled` or `disabled`. A model that cannot represent the control rejects `enabled` and `disabled`. | `default` |
 | `spring.ai.jitllm.chat.model-name` | The model name reported in response metadata. | the model file name |
-| `spring.ai.jitllm.chat.on-gpu` | Run on a GPU through TornadoVM. The JVM must be started through TornadoVM with `-Duse.tornadovm=true`; the backend is whichever one the SDK provides. | `false` |
+| `spring.ai.jitllm.chat.on-gpu` | Run on a GPU through TornadoVM. Start the JVM with `-Duse.tornadovm=true` and a TornadoVM driver. | `false` |
 | `spring.ai.jitllm.chat.context-length` | The context length to allocate, in tokens. `0` uses the model's own. | `0` |
 | `spring.ai.jitllm.chat.max-tokens` | The maximum number of tokens to generate. | `512` |
 | `spring.ai.jitllm.chat.temperature` | The sampling temperature. | `0.1` |
@@ -195,7 +194,12 @@ structured output in particular. Raise `max-tokens` (2048 suits Qwen 3) or disab
 
 ## Running on a GPU
 
-Set `spring.ai.jitllm.chat.on-gpu=true` and start the application through TornadoVM's launcher:
+Set `spring.ai.jitllm.chat.on-gpu=true`. With the runtime and driver on the class path, run
+`examples/local-ai/run spring` from the repository root for a complete example. The [launcher](../examples/local-ai/run)
+shows the JVM options and the [application](../examples/local-ai/spring/src/main/java/demo/Chat.java)
+shows how to obtain the auto-configured `ChatClient.Builder`.
+
+With the SDK, start the application through TornadoVM's launcher.
 
 ```bash
 tornado --jvm="-Duse.tornadovm=true --add-modules jdk.incubator.vector -Dtornado.device.memory=8GB" \
