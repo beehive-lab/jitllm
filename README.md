@@ -53,6 +53,15 @@ Serve it behind an **OpenAI-compatible API**, embed it in **LangChain4j**, **Qua
 
 Every option needs a GGUF model ([Models](#models)) and a GPU with its vendor driver installed.
 
+**Need a model and a working app?** Try [five local examples](examples/local-ai) with JDK 25. From a checkout, the first command below downloads a pinned 610 MiB Qwen3 GGUF, verifies the checksum and runs Spring AI on your GPU. Reuse the same file for LangChain4j, Quarkus, the Java API and OpenAI-compatible serving.
+
+```bash
+examples/local-ai/run spring "Which city is the capital of France?"
+examples/local-ai/run documents
+```
+
+[Watch the Spring AI example](docs/local-ai/spring.mp4) · [Compare latency and GPU memory with llama.cpp and Ollama](examples/local-ai/BENCHMARK.md)
+
 ### 1. JBang
 
 One command with [JBang](https://www.jbang.dev/): it fetches jitllm and TornadoVM from Maven Central. Needs

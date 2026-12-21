@@ -1,0 +1,84 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+case ${1:-} in
+    -h|--help) echo "Usage: ./run model | spring [question] | documents [notes.txt question] | code [Source.java] | quarkus | serve"; exit 0 ;;
+    model|spring|documents|code|quarkus|serve) mode=$1; shift ;;
+    *) echo "Usage: ./run model | spring [question] | documents [notes.txt question] | code [Source.java] | quarkus | serve" >&2; exit 2 ;;
+esac
+if [ "$mode" = documents ] && [ $# -eq 2 ]; then
+    case $1 in /*) ;; *) set -- "$PWD/$1" "$2" ;; esac
+elif [ "$mode" = code ] && [ $# -eq 1 ]; then
+    case $1 in /*) ;; *) set -- "$PWD/$1" ;; esac
+elif [ $# -gt 0 ] && ! { [ "$mode" = spring ] && [ $# -eq 1 ]; }; then
+    echo "Unexpected arguments for $mode. Run ./run for usage." >&2
+    exit 2
+fi
+cd "$here"
+if [ "$mode" != model ] && ! javac -version 2>&1 | grep -Eq '^javac 25([. -]|$)'; then
+    echo "Install JDK 25 and set JAVA_HOME before running the examples." >&2
+    exit 2
+fi
+if [ "$mode" = serve ] && ! command -v jbang >/dev/null; then
+    echo "The HTTP server example requires JBang." >&2
+    exit 2
+fi
+revision=50968a4468ef4233ed78cd7c3de230dd1d61a56b
+sha=e150ed544dfe6016930c026a93913a5e3184181ebfe6ab2223ae01dd0491784c
+file=Qwen3-0.6B-Q8_0.gguf
+# Quarkus LangChain4j 2.0.0 uses this directory layout at build time and runtime.
+cache=.models/unsloth_Qwen3-0.6B-GGUF
+model=$cache/$file
+verify() {
+    if command -v sha256sum >/dev/null; then
+        echo "$sha  $1" | sha256sum -c -
+    else
+        echo "$sha  $1" | shasum -a 256 -c -
+    fi
+}
+mkdir -p "$cache"
+if [ ! -f "$model" ]; then
+    tmp=$(mktemp "$cache/download.XXXXXX")
+    trap 'rm -f "$tmp"' EXIT
+    curl -fSL --retry 3 -o "$tmp" "https://huggingface.co/unsloth/Qwen3-0.6B-GGUF/resolve/$revision/$file"
+    verify "$tmp" >/dev/null
+    mv "$tmp" "$model"
+    trap - EXIT
+else
+    verify "$model" >/dev/null
+fi
+echo "Qwen3 0.6B Q8_0   |   SHA-256 verified"
+touch "$cache/.finished"
+if [ "$mode" = model ]; then exit 0; fi
+
+backend=${BACKEND:-}
+if [ -z "$backend" ]; then
+    if [ "$(uname -s)" = Darwin ] && [ "$(uname -m)" = arm64 ]; then backend=metal
+    elif command -v nvidia-smi >/dev/null && nvidia-smi -L 2>/dev/null | grep -q '^GPU '; then backend=cuda
+    else backend=opencl
+    fi
+fi
+case "$backend" in cuda|opencl|metal) ;; *) echo "Use BACKEND=cuda, metal or opencl" >&2; exit 2 ;; esac
+echo "Running jitLLM on TornadoVM ($backend)"
+if [ "$mode" = serve ]; then
+    exec jbang run -Dtornado.recover.bailout=false ../../JitllmCli.java serve "--$backend" \
+        --host 127.0.0.1 --port 8080 --gpu -m "$model" --ctx-size 2048
+fi
+maven=(../../mvnw -q -B -ntp -f "$mode" "-Dbackend=$backend")
+jvm=(java --add-modules jdk.incubator.vector --enable-native-access=ALL-UNNAMED
+    -Dtornado.recover.bailout=false -Duse.tornadovm=true -Dtornado.device.memory=4GB)
+case "$mode" in
+    quarkus)
+        "${maven[@]}" package
+        exec "${jvm[@]}" -jar quarkus/target/quarkus-app/quarkus-run.jar ;;
+    spring) main=Chat ;;
+    documents)
+        main=Notes
+        if [ $# -eq 0 ]; then set -- documents/notes.txt "Where is the code review?"; fi ;;
+    code)
+        main=Explain
+        if [ $# -eq 0 ]; then set -- code/Sum.java; fi ;;
+esac
+"${maven[@]}" compile dependency:build-classpath -Dmdep.outputFile=target/cp -Dmdep.regenerateFile=true
+exec "${jvm[@]}" -cp "$mode/target/classes:$(cat "$mode/target/cp")" "demo.$main" "$model" "$@"

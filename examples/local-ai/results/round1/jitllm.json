@@ -1,0 +1,147 @@
+{
+  "median": {
+    "input": 663,
+    "output": 65,
+    "answer_first_ms": 27.561,
+    "answer_17_ms": 120.642,
+    "first_ms": 20.736,
+    "total_ms": 125.684,
+    "prompt_per_s": 31828.01,
+    "stream_per_s": 612.301,
+    "gpu_resident_mib": 2644
+  },
+  "warmup": [
+    {
+      "input": 654,
+      "cached": null,
+      "output": 63,
+      "answer_first_ms": 1469.206317,
+      "answer_17_ms": 1571.774265,
+      "first_ms": 1461.331698,
+      "total_ms": 1574.843848,
+      "prompt_per_s": 447.5369971752984,
+      "stream_per_s": 552.4902790894843,
+      "gpu_resident_mib": 2644,
+      "reply": "<think>\n\n</think>\n\n1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, "
+    },
+    {
+      "input": 668,
+      "cached": 3,
+      "output": 65,
+      "answer_first_ms": 78.214169,
+      "answer_17_ms": 175.084396,
+      "first_ms": 71.235709,
+      "total_ms": 180.635043,
+      "prompt_per_s": 9377.319456454066,
+      "stream_per_s": 585.5971198869651,
+      "gpu_resident_mib": 2644,
+      "reply": "<think>\n\n</think>\n\n1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18"
+    },
+    {
+      "input": 655,
+      "cached": 3,
+      "output": 65,
+      "answer_first_ms": 34.697808,
+      "answer_17_ms": 129.431129,
+      "first_ms": 27.85459,
+      "total_ms": 134.529442,
+      "prompt_per_s": 23514.97544928861,
+      "stream_per_s": 600.1494353339311,
+      "gpu_resident_mib": 2644,
+      "reply": "<think>\n\n</think>\n\n1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18"
+    }
+  ],
+  "measurements": [
+    {
+      "input": 666,
+      "cached": 3,
+      "output": 65,
+      "answer_first_ms": 30.180154,
+      "answer_17_ms": 128.156883,
+      "first_ms": 23.373229,
+      "total_ms": 133.689218,
+      "prompt_per_s": 28494.137459569665,
+      "stream_per_s": 580.2490459731047,
+      "gpu_resident_mib": 2644,
+      "reply": "<think>\n\n</think>\n\n1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18"
+    },
+    {
+      "input": 659,
+      "cached": 3,
+      "output": 65,
+      "answer_first_ms": 29.980708,
+      "answer_17_ms": 122.729402,
+      "first_ms": 23.206732,
+      "total_ms": 127.750371,
+      "prompt_per_s": 28396.932407372136,
+      "stream_per_s": 612.3012839565669,
+      "gpu_resident_mib": 2644,
+      "reply": "<think>\n\n</think>\n\n1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18"
+    },
+    {
+      "input": 664,
+      "cached": 3,
+      "output": 65,
+      "answer_first_ms": 27.258649,
+      "answer_17_ms": 120.674924,
+      "first_ms": 20.530294,
+      "total_ms": 125.82882,
+      "prompt_per_s": 32342.449650258295,
+      "stream_per_s": 607.9640516935874,
+      "gpu_resident_mib": 2644,
+      "reply": "<think>\n\n</think>\n\n1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18"
+    },
+    {
+      "input": 663,
+      "cached": 3,
+      "output": 65,
+      "answer_first_ms": 27.561083,
+      "answer_17_ms": 120.642102,
+      "first_ms": 20.84646,
+      "total_ms": 125.683522,
+      "prompt_per_s": 31803.96096027815,
+      "stream_per_s": 610.5678281756045,
+      "gpu_resident_mib": 2644,
+      "reply": "<think>\n\n</think>\n\n1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18"
+    },
+    {
+      "input": 660,
+      "cached": 3,
+      "output": 65,
+      "answer_first_ms": 27.613496,
+      "answer_17_ms": 119.874786,
+      "first_ms": 20.736452,
+      "total_ms": 124.845466,
+      "prompt_per_s": 31828.009921851626,
+      "stream_per_s": 614.8755280087476,
+      "gpu_resident_mib": 2644,
+      "reply": "<think>\n\n</think>\n\n1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18"
+    },
+    {
+      "input": 669,
+      "cached": 3,
+      "output": 65,
+      "answer_first_ms": 26.909656,
+      "answer_17_ms": 119.691564,
+      "first_ms": 20.230349,
+      "total_ms": 124.666543,
+      "prompt_per_s": 33069.12797203845,
+      "stream_per_s": 612.9458864076233,
+      "gpu_resident_mib": 2644,
+      "reply": "<think>\n\n</think>\n\n1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18"
+    },
+    {
+      "input": 656,
+      "cached": 3,
+      "output": 65,
+      "answer_first_ms": 26.702755,
+      "answer_17_ms": 118.810873,
+      "first_ms": 20.029339,
+      "total_ms": 123.851322,
+      "prompt_per_s": 32751.954520316423,
+      "stream_per_s": 616.7831950017123,
+      "gpu_resident_mib": 2644,
+      "reply": "<think>\n\n</think>\n\n1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18"
+    }
+  ]
+}
