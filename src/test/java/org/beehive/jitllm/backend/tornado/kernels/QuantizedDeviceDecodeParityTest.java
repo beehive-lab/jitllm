@@ -138,9 +138,6 @@ public class QuantizedDeviceDecodeParityTest {
     }
 
     private static ByteArray toDevice(byte[] raw) {
-        // Built element-wise rather than wrapped: a TornadoNativeArray segment carries a 16-byte
-        // header, so wrapping a bare segment would shift every offset and this would be testing the
-        // harness rather than the decode.
         ByteArray array = new ByteArray(raw.length);
         for (int i = 0; i < raw.length; i++) {
             array.set(i, raw[i]);

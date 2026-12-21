@@ -27,8 +27,8 @@ import org.beehive.jitllm.api.Experimental;
  * @param logicalBytes the bytes the buffers themselves occupy, counting <b>shared storage once</b>
  * @param multiplicity how many device allocations the backend makes per logical byte — 1 unless a
  *     backend binds the same storage into separate allocation domains
- * @param overheadBytes backend-required additions that are not part of the logical payload:
- *     native-array headers and alignment
+ * @param overheadBytes backend-required additions that are not part of the logical payload, such as
+ *     alignment
  */
 @Experimental
 public record MemoryComponent(
