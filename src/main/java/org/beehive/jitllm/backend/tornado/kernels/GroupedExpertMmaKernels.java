@@ -19,6 +19,7 @@ package org.beehive.jitllm.backend.tornado.kernels;
 
 import uk.ac.manchester.tornado.api.KernelContext;
 import uk.ac.manchester.tornado.api.enums.MMAShape;
+import uk.ac.manchester.tornado.api.math.TornadoMath;
 import uk.ac.manchester.tornado.api.types.HalfFloat;
 import uk.ac.manchester.tornado.api.types.arrays.ByteArray;
 import uk.ac.manchester.tornado.api.types.arrays.FloatArray;
@@ -1838,6 +1839,385 @@ public final class GroupedExpertMmaKernels {
                                         | ((new HalfFloat((float) (v3 >> 24)).getHalfFloatValue()
                                                         & 0xFFFF)
                                                 << 16));
+                s00 = ctx.mma(a0, b0, s00, MMAShape.M16N8K16);
+                s01 = ctx.mma(a0, b1, s01, MMAShape.M16N8K16);
+                s02 = ctx.mma(a0, b2, s02, MMAShape.M16N8K16);
+                s03 = ctx.mma(a0, b3, s03, MMAShape.M16N8K16);
+                s10 = ctx.mma(a1, b0, s10, MMAShape.M16N8K16);
+                s11 = ctx.mma(a1, b1, s11, MMAShape.M16N8K16);
+                s12 = ctx.mma(a1, b2, s12, MMAShape.M16N8K16);
+                s13 = ctx.mma(a1, b3, s13, MMAShape.M16N8K16);
+                // A block's two chunks summed, scaled by the block's scale.
+                if ((c & 1) == 1) {
+                    int g = (c >> 1) * SPLIT_OUTPUTS;
+                    t00_0 += colScale[g + lc0] * s00[0];
+                    t00_1 += colScale[g + lc0 + 1] * s00[1];
+                    t00_2 += colScale[g + lc0] * s00[2];
+                    t00_3 += colScale[g + lc0 + 1] * s00[3];
+                    t01_0 += colScale[g + lc1] * s01[0];
+                    t01_1 += colScale[g + lc1 + 1] * s01[1];
+                    t01_2 += colScale[g + lc1] * s01[2];
+                    t01_3 += colScale[g + lc1 + 1] * s01[3];
+                    t02_0 += colScale[g + lc2] * s02[0];
+                    t02_1 += colScale[g + lc2 + 1] * s02[1];
+                    t02_2 += colScale[g + lc2] * s02[2];
+                    t02_3 += colScale[g + lc2 + 1] * s02[3];
+                    t03_0 += colScale[g + lc3] * s03[0];
+                    t03_1 += colScale[g + lc3 + 1] * s03[1];
+                    t03_2 += colScale[g + lc3] * s03[2];
+                    t03_3 += colScale[g + lc3 + 1] * s03[3];
+                    t10_0 += colScale[g + lc0] * s10[0];
+                    t10_1 += colScale[g + lc0 + 1] * s10[1];
+                    t10_2 += colScale[g + lc0] * s10[2];
+                    t10_3 += colScale[g + lc0 + 1] * s10[3];
+                    t11_0 += colScale[g + lc1] * s11[0];
+                    t11_1 += colScale[g + lc1 + 1] * s11[1];
+                    t11_2 += colScale[g + lc1] * s11[2];
+                    t11_3 += colScale[g + lc1 + 1] * s11[3];
+                    t12_0 += colScale[g + lc2] * s12[0];
+                    t12_1 += colScale[g + lc2 + 1] * s12[1];
+                    t12_2 += colScale[g + lc2] * s12[2];
+                    t12_3 += colScale[g + lc2 + 1] * s12[3];
+                    t13_0 += colScale[g + lc3] * s13[0];
+                    t13_1 += colScale[g + lc3 + 1] * s13[1];
+                    t13_2 += colScale[g + lc3] * s13[2];
+                    t13_3 += colScale[g + lc3 + 1] * s13[3];
+                    s00 = ctx.mmaFragment(0.0f);
+                    s01 = ctx.mmaFragment(0.0f);
+                    s02 = ctx.mmaFragment(0.0f);
+                    s03 = ctx.mmaFragment(0.0f);
+                    s10 = ctx.mmaFragment(0.0f);
+                    s11 = ctx.mmaFragment(0.0f);
+                    s12 = ctx.mmaFragment(0.0f);
+                    s13 = ctx.mmaFragment(0.0f);
+                }
+            }
+            ctx.localBarrier();
+        }
+
+        int col0 = blockCol + lc0;
+        int col1 = blockCol + lc1;
+        int col2 = blockCol + lc2;
+        int col3 = blockCol + lc3;
+        if (r0 < rows) {
+            outputBatch.set((first + r0) * d + col0, t00_0);
+            outputBatch.set((first + r0) * d + col0 + 1, t00_1);
+        }
+        if (r0 + 8 < rows) {
+            outputBatch.set((first + r0 + 8) * d + col0, t00_2);
+            outputBatch.set((first + r0 + 8) * d + col0 + 1, t00_3);
+        }
+        if (r0 < rows) {
+            outputBatch.set((first + r0) * d + col1, t01_0);
+            outputBatch.set((first + r0) * d + col1 + 1, t01_1);
+        }
+        if (r0 + 8 < rows) {
+            outputBatch.set((first + r0 + 8) * d + col1, t01_2);
+            outputBatch.set((first + r0 + 8) * d + col1 + 1, t01_3);
+        }
+        if (r0 < rows) {
+            outputBatch.set((first + r0) * d + col2, t02_0);
+            outputBatch.set((first + r0) * d + col2 + 1, t02_1);
+        }
+        if (r0 + 8 < rows) {
+            outputBatch.set((first + r0 + 8) * d + col2, t02_2);
+            outputBatch.set((first + r0 + 8) * d + col2 + 1, t02_3);
+        }
+        if (r0 < rows) {
+            outputBatch.set((first + r0) * d + col3, t03_0);
+            outputBatch.set((first + r0) * d + col3 + 1, t03_1);
+        }
+        if (r0 + 8 < rows) {
+            outputBatch.set((first + r0 + 8) * d + col3, t03_2);
+            outputBatch.set((first + r0 + 8) * d + col3 + 1, t03_3);
+        }
+        if (r1 < rows) {
+            outputBatch.set((first + r1) * d + col0, t10_0);
+            outputBatch.set((first + r1) * d + col0 + 1, t10_1);
+        }
+        if (r1 + 8 < rows) {
+            outputBatch.set((first + r1 + 8) * d + col0, t10_2);
+            outputBatch.set((first + r1 + 8) * d + col0 + 1, t10_3);
+        }
+        if (r1 < rows) {
+            outputBatch.set((first + r1) * d + col1, t11_0);
+            outputBatch.set((first + r1) * d + col1 + 1, t11_1);
+        }
+        if (r1 + 8 < rows) {
+            outputBatch.set((first + r1 + 8) * d + col1, t11_2);
+            outputBatch.set((first + r1 + 8) * d + col1 + 1, t11_3);
+        }
+        if (r1 < rows) {
+            outputBatch.set((first + r1) * d + col2, t12_0);
+            outputBatch.set((first + r1) * d + col2 + 1, t12_1);
+        }
+        if (r1 + 8 < rows) {
+            outputBatch.set((first + r1 + 8) * d + col2, t12_2);
+            outputBatch.set((first + r1 + 8) * d + col2 + 1, t12_3);
+        }
+        if (r1 < rows) {
+            outputBatch.set((first + r1) * d + col3, t13_0);
+            outputBatch.set((first + r1) * d + col3 + 1, t13_1);
+        }
+        if (r1 + 8 < rows) {
+            outputBatch.set((first + r1 + 8) * d + col3, t13_2);
+            outputBatch.set((first + r1 + 8) * d + col3 + 1, t13_3);
+        }
+    }
+
+    /** Byte {@code at} of {@code w}, read as ints. */
+    private static int byteOf(IntArray w, int at) {
+        return (w.get(at >> 2) >>> ((at & 3) << 3)) & 0xFF;
+    }
+
+    /** The four bytes at {@code at} of {@code w}, read as ints, at any alignment. */
+    private static int mxfp4Word(IntArray w, int at, int last) {
+        int i = at >> 2;
+        return GptOssKernels.funnel(w.get(i), w.get(TornadoMath.min(i + 1, last)), (at & 3) << 3);
+    }
+
+    // @formatter:off
+    /**
+     * The nibbles at bits 0 and 8 of {@code bits}, two E2M1 codes, as two halves in one register
+     * (the first low), each the code's value times {@code 2^-14}. The code's sign becomes the
+     * half's sign, and its exponent and mantissa bits the half's two lowest exponent bits and top
+     * mantissa bit: that is the value exactly, a code with a zero exponent landing on the half's
+     * subnormals. Each multiply places a field of both codes at once; the masks drop the cross
+     * terms.
+     */
+    // @formatter:on
+    private static int fp4PairScaled(int bits) {
+        int magnitude = ((bits & 0x0707) * 0x20200) & 0x0E000E00;
+        int sign = ((bits & 0x0808) * 0x101000) & 0x80008000;
+        return magnitude | sign;
+    }
+
+    /**
+     * An E8M0 block scale, {@code 2^(e - 127)}, times {@code 2^14}: the scale of codes {@link
+     * #fp4PairScaled} decodes. Exact for every exponent below 241, which no weight reaches.
+     */
+    private static float e8m0Scaled(int e) {
+        return Float.intBitsToFloat(TornadoMath.min(e + 14, 254) << 23);
+    }
+
+    // @formatter:off
+    /**
+     * The grouped expert GEMM over MXFP4 experts on tensor cores (CUDA), {@code tiles} as {@code
+     * Qwen35MoeBatchKernels.groupByExpert} writes it: {@link #groupedExpertMmaQ8_0} over 17-byte
+     * blocks of 32 (an E8M0 exponent, then sixteen bytes whose low nibbles are the block's first
+     * sixteen codes and high nibbles the rest) read as ints from the stacked {@code
+     * [experts][d][n]} tensor. Per block, lane {@code L} loads one word of its own column, bytes
+     * {@code 1 + 4 (L % 4)} to {@code 4 + 4 (L % 4)}, at whatever alignment the block leaves it:
+     * its low nibbles are the codes of the block's first 16-deep chunk that the lane multiplies,
+     * its high nibbles those of the second. Each code enters the MMA as its E2M1 value times {@code
+     * 2^-14}, which FP16 holds exactly and a few integer operations place (see {@link
+     * #fp4PairScaled}), and each block's sums are scaled in FP32 by its scale times {@code 2^14}.
+     * Example: {@code nemochonk}'s up projection, 4096 outputs over {@code n = 768}: 16 workgroups
+     * per half and 12 steps. Requires {@code n % 64 == 0} and {@code d % 256 == 0}. Grid: {@link
+     * #splitWorkgroups} workgroups of {@link #THREADS} threads.
+     */
+    // @formatter:on
+    public static void groupedExpertMmaMXFP4(
+            KernelContext ctx,
+            HalfFloatArray input16,
+            FloatArray outputBatch,
+            IntArray w,
+            IntArray tiles,
+            IntArray sortedToken,
+            int gather,
+            int n,
+            int d) {
+        int tid = ctx.localIdx;
+        int lane = tid & 31;
+        int warp = tid >> 5;
+        int colBlocks = d >> 8;
+        int grp = ctx.groupIdx;
+        int tileHalf = grp / colBlocks;
+        int tile = tileHalf >> 1;
+        if (tile >= tiles.get(0)) {
+            return;
+        }
+        int rowStart = (tileHalf & 1) * SPLIT_ROWS;
+        int tileRows = tiles.get(3 + 3 * tile);
+        if (rowStart >= tileRows) {
+            return;
+        }
+        int rows = Math.min(SPLIT_ROWS, tileRows - rowStart);
+        int blockCol = (grp - tileHalf * colBlocks) << 8;
+        int expert = tiles.get(1 + 3 * tile);
+        int first = tiles.get(2 + 3 * tile) + rowStart;
+
+        int[] aTile = ctx.allocateIntLocalArray(2 * SPLIT_INPUT_INTS);
+        float[] colScale = ctx.allocateFloatLocalArray(2 * SPLIT_OUTPUTS);
+        float[] s00 = ctx.mmaFragment(0.0f);
+        float[] s01 = ctx.mmaFragment(0.0f);
+        float[] s02 = ctx.mmaFragment(0.0f);
+        float[] s03 = ctx.mmaFragment(0.0f);
+        float[] s10 = ctx.mmaFragment(0.0f);
+        float[] s11 = ctx.mmaFragment(0.0f);
+        float[] s12 = ctx.mmaFragment(0.0f);
+        float[] s13 = ctx.mmaFragment(0.0f);
+        float t00_0 = 0.0f;
+        float t00_1 = 0.0f;
+        float t00_2 = 0.0f;
+        float t00_3 = 0.0f;
+        float t01_0 = 0.0f;
+        float t01_1 = 0.0f;
+        float t01_2 = 0.0f;
+        float t01_3 = 0.0f;
+        float t02_0 = 0.0f;
+        float t02_1 = 0.0f;
+        float t02_2 = 0.0f;
+        float t02_3 = 0.0f;
+        float t03_0 = 0.0f;
+        float t03_1 = 0.0f;
+        float t03_2 = 0.0f;
+        float t03_3 = 0.0f;
+        float t10_0 = 0.0f;
+        float t10_1 = 0.0f;
+        float t10_2 = 0.0f;
+        float t10_3 = 0.0f;
+        float t11_0 = 0.0f;
+        float t11_1 = 0.0f;
+        float t11_2 = 0.0f;
+        float t11_3 = 0.0f;
+        float t12_0 = 0.0f;
+        float t12_1 = 0.0f;
+        float t12_2 = 0.0f;
+        float t12_3 = 0.0f;
+        float t13_0 = 0.0f;
+        float t13_1 = 0.0f;
+        float t13_2 = 0.0f;
+        float t13_3 = 0.0f;
+        // A: one 16-byte copy per thread and step, row tid / 8, eight halves of a 16-deep chunk.
+        int aRow = tid >> 3;
+        int aChunk = (tid & 7) >> 1;
+        int aHalf = tid & 1;
+        int aSrc =
+                sourceRow(sortedToken, gather, first, Math.min(aRow, rows - 1)) * n
+                        + aChunk * 16
+                        + aHalf * 2;
+        int aDst = aChunk * 256 + aRow * 8 + aHalf * 4;
+        // B: four columns per thread, eight apart; per block, the word at byte 1 + 4 (lane % 4):
+        // its low nibbles are the block's codes 4 (lane % 4) .. + 3, its high nibbles the same
+        // codes of the block's second 16.
+        int bCol = warp * 32 + (lane >> 2);
+        int bByte = 1 + 4 * (lane & 3);
+        int blocksPerRow = n >> 5;
+        int rowStride = blocksPerRow * 17;
+        int wRow = expert * d + blockCol;
+        int last = w.getSize() - 1;
+        // Scales: one column per thread, both blocks of the step.
+        int sRow = (wRow + tid) * blocksPerRow;
+
+        int r0 = lane >> 2;
+        int r1 = r0 + 16;
+        int lc0 = warp * 32 + ((lane & 3) << 1);
+        int lc1 = lc0 + 8;
+        int lc2 = lc0 + 16;
+        int lc3 = lc0 + 24;
+        int q00 = 0;
+        int q01 = 0;
+        int q10 = 0;
+        int q11 = 0;
+        int q20 = 0;
+        int q21 = 0;
+        int q30 = 0;
+        int q31 = 0;
+        float rs0 = 0.0f;
+        float rs1 = 0.0f;
+        ctx.asyncCopyToLocal(aTile, aDst, input16, aSrc);
+        ctx.asyncCopyToLocal(aTile, aDst + 1, input16, aSrc + 4);
+        ctx.asyncCopyToLocal(aTile, aDst + 2, input16, aSrc + 8);
+        ctx.asyncCopyToLocal(aTile, aDst + 3, input16, aSrc + 12);
+        ctx.asyncCopyCommit();
+        {
+            int kBlock = 0;
+            int c0 = (wRow + bCol) * rowStride + kBlock * 17 + bByte;
+            q00 = mxfp4Word(w, c0, last);
+            q01 = mxfp4Word(w, c0 + 17, last);
+            int c1 = c0 + 8 * rowStride;
+            q10 = mxfp4Word(w, c1, last);
+            q11 = mxfp4Word(w, c1 + 17, last);
+            int c2 = c0 + 16 * rowStride;
+            q20 = mxfp4Word(w, c2, last);
+            q21 = mxfp4Word(w, c2 + 17, last);
+            int c3 = c0 + 24 * rowStride;
+            q30 = mxfp4Word(w, c3, last);
+            q31 = mxfp4Word(w, c3 + 17, last);
+            int sBase = (sRow + kBlock) * 17;
+            rs0 = e8m0Scaled(byteOf(w, sBase));
+            rs1 = e8m0Scaled(byteOf(w, sBase + 17));
+        }
+
+        int kSteps = n >> 6;
+        for (int step = 0; step < kSteps; step++) {
+            int kBase = step << 6;
+            int buf = step & 1;
+            // This step's code words; the registers are reloaded for the next step below.
+            int u00 = q00;
+            int u01 = q01;
+            int u10 = q10;
+            int u11 = q11;
+            int u20 = q20;
+            int u21 = q21;
+            int u30 = q30;
+            int u31 = q31;
+            colScale[tid] = rs0;
+            colScale[SPLIT_OUTPUTS + tid] = rs1;
+            ctx.asyncCopyWaitGroup(0);
+            ctx.localBarrier();
+            if (step + 1 < kSteps) {
+                int nextDst = (buf ^ 1) * SPLIT_INPUT_INTS + aDst;
+                int nextSrc = aSrc + kBase + SPLIT_DEPTH;
+                ctx.asyncCopyToLocal(aTile, nextDst, input16, nextSrc);
+                ctx.asyncCopyToLocal(aTile, nextDst + 1, input16, nextSrc + 4);
+                ctx.asyncCopyToLocal(aTile, nextDst + 2, input16, nextSrc + 8);
+                ctx.asyncCopyToLocal(aTile, nextDst + 3, input16, nextSrc + 12);
+                ctx.asyncCopyCommit();
+                {
+                    int kBlock = (kBase + SPLIT_DEPTH) >> 5;
+                    int c0 = (wRow + bCol) * rowStride + kBlock * 17 + bByte;
+                    q00 = mxfp4Word(w, c0, last);
+                    q01 = mxfp4Word(w, c0 + 17, last);
+                    int c1 = c0 + 8 * rowStride;
+                    q10 = mxfp4Word(w, c1, last);
+                    q11 = mxfp4Word(w, c1 + 17, last);
+                    int c2 = c0 + 16 * rowStride;
+                    q20 = mxfp4Word(w, c2, last);
+                    q21 = mxfp4Word(w, c2 + 17, last);
+                    int c3 = c0 + 24 * rowStride;
+                    q30 = mxfp4Word(w, c3, last);
+                    q31 = mxfp4Word(w, c3 + 17, last);
+                    int sBase = (sRow + kBlock) * 17;
+                    rs0 = e8m0Scaled(byteOf(w, sBase));
+                    rs1 = e8m0Scaled(byteOf(w, sBase + 17));
+                }
+            }
+            int aByte = buf * SPLIT_INPUT_INTS * 4;
+            for (int c = 0; c < 4; c++) {
+                HalfFloat[] a0 = ctx.mmaLoadA(aTile, 16, aByte + c * 1024);
+                HalfFloat[] a1 = ctx.mmaLoadA(aTile, 16, aByte + c * 1024 + 512);
+                // Chunk c: block c / 2's word, its low nibbles for an even chunk and its high
+                // nibbles for an odd one; each code becomes its E2M1 value times 2^-14 as a half,
+                // which holds it exactly.
+                int shift = (c & 1) << 2;
+                int v0 = c < 2 ? u00 : u01;
+                int v1 = c < 2 ? u10 : u11;
+                int v2 = c < 2 ? u20 : u21;
+                int v3 = c < 2 ? u30 : u31;
+                HalfFloat[] b0 =
+                        ctx.mmaFragmentB(
+                                fp4PairScaled(v0 >>> shift), fp4PairScaled(v0 >>> (16 + shift)));
+                HalfFloat[] b1 =
+                        ctx.mmaFragmentB(
+                                fp4PairScaled(v1 >>> shift), fp4PairScaled(v1 >>> (16 + shift)));
+                HalfFloat[] b2 =
+                        ctx.mmaFragmentB(
+                                fp4PairScaled(v2 >>> shift), fp4PairScaled(v2 >>> (16 + shift)));
+                HalfFloat[] b3 =
+                        ctx.mmaFragmentB(
+                                fp4PairScaled(v3 >>> shift), fp4PairScaled(v3 >>> (16 + shift)));
                 s00 = ctx.mma(a0, b0, s00, MMAShape.M16N8K16);
                 s01 = ctx.mma(a0, b1, s01, MMAShape.M16N8K16);
                 s02 = ctx.mma(a0, b2, s02, MMAShape.M16N8K16);

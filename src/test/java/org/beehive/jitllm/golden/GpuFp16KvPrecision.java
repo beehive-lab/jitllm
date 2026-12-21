@@ -86,6 +86,18 @@ public final class GpuFp16KvPrecision {
         check(file, fileName, mode, 0.9999, 0.01);
     }
 
+    /** A model its family's tests locate themselves, by path. */
+    public static void check(Path file, Mode mode) throws Exception {
+        check(file, mode, 0.9999, 0.01);
+    }
+
+    /** {@link #check(Path, Mode)} with the family's own bounds. */
+    public static void check(Path file, Mode mode, double minCosine, double maxRelativeL2)
+            throws Exception {
+        assumeTrue("environment absent: " + file, java.nio.file.Files.isRegularFile(file));
+        check(file, file.getFileName().toString(), mode, minCosine, maxRelativeL2);
+    }
+
     // @formatter:off
     /**
      * The batched row of a family whose batched prefill runs on the Metal SIMD-group kernels only:
