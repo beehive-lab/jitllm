@@ -8,6 +8,23 @@ Releases up to and including 1.0.0 of 2026-07-28 are GPULlama3.java releases (ar
 `llama-tornado` and `llamaTornado` launchers are now `jitllm` and `jitllm4j`, and `-Dllama.*`
 properties are now `-Djitllm.*`.
 
+## [3.3.0] - 2026-12-21
+
+### Model Support
+
+- Spring AI: auto-configure a jitLLM EmbeddingModel ([#367](https://github.com/beehive-lab/jitllm/pull/367))
+
+### Other Changes
+
+- [port] Run qwen4exp on Metal, and past 2048 tokens on CUDA and Metal ([#322](https://github.com/beehive-lab/jitllm/pull/322))
+- Generate the full budget on a Qwen session's first turn ([#358](https://github.com/beehive-lab/jitllm/pull/358))
+- Add Muse Glimmer 1.5 30B (muse-glimmer) on CPU, CUDA, HIP and Metal ([#371](https://github.com/beehive-lab/jitllm/pull/371))
+- Fix three continuation bugs: CPU batched prefill, continuation budget, prompt form after a cut turn ([#350](https://github.com/beehive-lab/jitllm/pull/350))
+- Add Mistral 5 Nano (nemochonk) on CPU and CUDA ([#369](https://github.com/beehive-lab/jitllm/pull/369))
+- Depend on TornadoVM release 8.3.1 ([#372](https://github.com/beehive-lab/jitllm/pull/372))
+- Support TornadoVM without the native array header ([#370](https://github.com/beehive-lab/jitllm/pull/370))
+- CI: run native-image and spring-ai-integration on TornadoVM from Maven Central ([#368](https://github.com/beehive-lab/jitllm/pull/368))
+
 ## [3.2.0] - 2026-12-15
 
 ### Model Support

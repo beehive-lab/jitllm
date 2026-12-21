@@ -73,17 +73,17 @@ No TornadoVM SDK: jitllm, TornadoVM's runtime and the driver for your GPU are or
 <dependency>
     <groupId>io.github.beehive-lab</groupId>
     <artifactId>jitllm</artifactId>
-    <version>3.2.0-jdk22plus</version>
+    <version>3.3.0-jdk22plus</version>
 </dependency>
 <dependency>
     <groupId>io.github.beehive-lab</groupId>
     <artifactId>tornado-runtime</artifactId>
-    <version>8.3.0-jdk22plus</version>
+    <version>8.3.1-jdk22plus</version>
 </dependency>
 <dependency>
     <groupId>io.github.beehive-lab</groupId>
     <artifactId>tornado-drivers-cuda</artifactId>   <!-- or tornado-drivers-metal, tornado-drivers-opencl -->
-    <version>8.3.0-jdk22plus</version>
+    <version>8.3.1-jdk22plus</version>
 </dependency>
 ```
 
@@ -244,7 +244,7 @@ and Prometheus metrics on `GET /metrics` (vLLM's names under a `jitllm:` prefix;
 <dependency>
     <groupId>io.github.beehive-lab</groupId>
     <artifactId>jitllm</artifactId>
-    <version>3.2.0-jdk21</version>
+    <version>3.3.0-jdk21</version>
 </dependency>
 ```
 
@@ -253,7 +253,7 @@ and Prometheus metrics on `GET /metrics` (vLLM's names under a `jitllm:` prefix;
 <dependency>
     <groupId>io.github.beehive-lab</groupId>
     <artifactId>jitllm</artifactId>
-    <version>3.2.0-jdk22plus</version>
+    <version>3.3.0-jdk22plus</version>
 </dependency>
 ```
 
@@ -261,12 +261,12 @@ and Prometheus metrics on `GET /metrics` (vLLM's names under a `jitllm:` prefix;
 
 **JDK 21**:
 ```groovy
-implementation 'io.github.beehive-lab:jitllm:3.2.0-jdk21'
+implementation 'io.github.beehive-lab:jitllm:3.3.0-jdk21'
 ```
 
 **JDK 22+**:
 ```groovy
-implementation 'io.github.beehive-lab:jitllm:3.2.0-jdk22plus'
+implementation 'io.github.beehive-lab:jitllm:3.3.0-jdk22plus'
 ```
 <!-- DEPENDENCY-SNIPPETS:END -->
 
