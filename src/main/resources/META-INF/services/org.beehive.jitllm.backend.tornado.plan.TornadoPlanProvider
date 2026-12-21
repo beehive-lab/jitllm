@@ -17,3 +17,4 @@ org.beehive.jitllm.backend.tornado.plan.Qwen4ExpPlanProvider
 org.beehive.jitllm.backend.tornado.plan.Glm5NextPlanProvider
 org.beehive.jitllm.backend.tornado.plan.KimiLinearPlanProvider
 org.beehive.jitllm.backend.tornado.plan.MuseGlimmerPlanProvider
+org.beehive.jitllm.backend.tornado.plan.NemochonkPlanProvider

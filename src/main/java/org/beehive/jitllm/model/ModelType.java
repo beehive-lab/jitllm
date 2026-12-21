@@ -39,6 +39,7 @@ public enum ModelType {
     GLM_5_NEXT,
     KIMI_LINEAR,
     MUSE_GLIMMER,
+    NEMOCHONK,
     UNKNOWN;
 
     public boolean isDeepSeekR1() {

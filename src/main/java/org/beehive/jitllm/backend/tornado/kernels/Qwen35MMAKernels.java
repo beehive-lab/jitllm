@@ -242,7 +242,7 @@ public final class Qwen35MMAKernels {
                 // src[base] | src[base + 1] << 16 — but copied global-to-shared without the
                 // register round-trip. `base` is even (k is a whole number of Q4_0 blocks, and
                 // kBase, half * BK and kk are all even), so the source byte address is
-                // header + 2 * base and four-byte aligned, which is what cp.async requires.
+                // 2 * base and four-byte aligned, which is what cp.async requires.
                 ctx.asyncCopyToLocal(aTile, half * (BM * BK / 2) + j, aFP16, base);
             }
 
@@ -447,7 +447,7 @@ public final class Qwen35MMAKernels {
                 // The same two adjacent halves into the same slot, packed the same way, copied
                 // global-to-shared without the register round-trip. `base` is even -- the dispatch
                 // guard makes k a whole number of blocks, and kBase, half * BK and kk are even --
-                // so the source byte address is header + 2 * base and four-byte aligned.
+                // so the source byte address is 2 * base and four-byte aligned.
                 ctx.asyncCopyToLocal(aTile, half * (BM * BK / 2) + j, aFP16, base);
             }
 
@@ -594,7 +594,7 @@ public final class Qwen35MMAKernels {
                 // The same two adjacent halves into the same slot, packed the same way, copied
                 // global-to-shared without the register round-trip. `base` is even -- the dispatch
                 // guard makes k a whole number of blocks, and kBase, half * BK and kk are even --
-                // so the source byte address is header + 2 * base and four-byte aligned.
+                // so the source byte address is 2 * base and four-byte aligned.
                 ctx.asyncCopyToLocal(aTile, half * (BM * BK / 2) + j, aFP16, base);
             }
 

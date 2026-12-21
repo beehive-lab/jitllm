@@ -119,6 +119,7 @@ public class TornadoPlanRegistryTest {
                     "glm5next",
                     "kimi-linear",
                     "muse-glimmer"
+                    "nemochonk"
                 }) {
             assertTrue(
                     architecture

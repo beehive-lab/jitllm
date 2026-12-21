@@ -93,7 +93,7 @@
         <!-- The TornadoVM release: the dependencies of every build except -Dtornadovm.sdk, and of
                  every release (see prepare-release.yml and bump-tornadovm-version.yml). -->
         <graalvm.sdk.version>25.0.2</graalvm.sdk.version>
-        <tornadovm.release.version>8.3.0</tornadovm.release.version>
+        <tornadovm.release.version>8.3.1</tornadovm.release.version>
         <archunit.version>1.4.2</archunit.version>
         <jdk.version.suffix>-jdk21</jdk.version.suffix>
         <!-- TornadoVM's own JDK suffix for the release coordinates, a separate property from
@@ -441,6 +441,10 @@
             ─────────────────────────────────────────────────────────────────────── -->
         <profile>
             <id>accel-tests</id>
+            <properties>
+                <!-- Raised with -Daccel.device.memory for a model larger than the budget. -->
+                <accel.device.memory>20GB</accel.device.memory>
+            </properties>
             <build>
                 <plugins>
                     <plugin>
@@ -511,7 +515,7 @@
                                     -da:tornado.graal...
                                     -Dtornado.recover.bailout=False
                                     -Djitllm.deviceSample=false
-                                    -Dtornado.device.memory=20GB
+                                    -Dtornado.device.memory=${accel.device.memory}
                                     -Dtornado.cuda.priority=100
                                     -Dtornado.opencl.priority=0</argLine>
                         </configuration>

@@ -373,6 +373,25 @@ aside a device default that would have run.
 
 ## Known limitations
 
+- **`nemochonk` (Mistral 5) is not compared against llama.cpp's logits.** Its host forward pass
+  matches a reference written from the equations to about 1e-6 on a five-block model with every
+  block kind, and the CUDA path matches the host on the real file, one token at a time
+  (`NemochonkCpuGpuParityAccelTest`, FP16 bounds) and with the prompt prefilled in chunks
+  (`NemochonkBatchedPrefillParityAccelTest`, a measured envelope for its FP16-operand GEMMs, the
+  rows bit-identical at chunk widths 7 and 32), every argmax equal; but no real file has been
+  compared against llama.cpp.
+- **`nemochonk` runs on CUDA only, on one device.** Its batched prefill needs tensor cores;
+  without them the prompt is fed one token at a time. There are no OpenCL or Metal layers, no
+  split across devices, and no sequential prefill/decode (`--with-prefill-decode` without a batch
+  size is refused).
+- **`nemochonk` runs with a context of at most 2048.** Beyond 2048 positions its
+  attention is sparse, chosen by an indexer that is not implemented; a longer context is refused
+  with `GPUL-MEM-002`. The multi-token-prediction block in the file is not loaded, and a router
+  bias in logit space (rather than score space) is refused with `GPUL-MOD-001`.
+- **`nemochonk`'s chat format writes the model-settings block before every user turn.** The
+  template writes it once, before the first; a format encodes one message at a time and cannot
+  tell them apart, so a single-turn prompt matches the template and a multi-turn one repeats the
+  block. The reasoning effort is the template's default, `high`.
 - **The memory preflight predicts per tensor, where a loader may decide per model.** Llama
   retains Q4_0 only when every per-layer projection is Q4_0 and materializes all of them
   otherwise, because a fused kernel reading two block layouts would read 18-byte blocks as

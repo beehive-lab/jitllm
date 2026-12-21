@@ -287,8 +287,8 @@ public class MemoryPlanAccuracyAccelTest {
                 continue;
             }
             if (o instanceof uk.ac.manchester.tornado.api.types.arrays.TornadoNativeArray na) {
-                if (addresses.add(na.getSegmentWithHeader().address())) {
-                    total += na.getNumBytesOfSegmentWithHeader();
+                if (addresses.add(na.getSegment().address())) {
+                    total += na.getNumBytesOfSegment();
                 }
                 continue;
             }

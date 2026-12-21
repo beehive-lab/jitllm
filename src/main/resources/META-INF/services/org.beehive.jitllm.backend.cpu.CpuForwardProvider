@@ -17,3 +17,4 @@ org.beehive.jitllm.backend.cpu.GptOssCpuForwardProvider
 org.beehive.jitllm.backend.cpu.Glm5NextCpuForwardProvider
 org.beehive.jitllm.backend.cpu.KimiLinearCpuForwardProvider
 org.beehive.jitllm.backend.cpu.MuseGlimmerCpuForwardProvider
+org.beehive.jitllm.backend.cpu.NemochonkCpuForwardProvider

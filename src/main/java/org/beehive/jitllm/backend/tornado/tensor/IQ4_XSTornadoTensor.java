@@ -54,7 +54,7 @@ public class IQ4_XSTornadoTensor extends TornadoTensor {
     }
 
     public static IQ4_XSTornadoTensor fromTornadoMemorySegment(MemorySegment segment, Shape shape) {
-        return new IQ4_XSTornadoTensor(ByteArray.fromSegmentShallow(segment), shape);
+        return new IQ4_XSTornadoTensor(ByteArray.wrap(segment), shape);
     }
 
     @Override
