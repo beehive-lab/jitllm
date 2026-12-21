@@ -34,14 +34,10 @@
 
 // The `jitllm` launcher's JVM settings.
 //JAVA_OPTIONS --add-modules jdk.incubator.vector
-//JAVA_OPTIONS -Dtornado.tvm.maxbytecodesize=65536
+//JAVA_OPTIONS -Dtornado.tvm.max.bytecode.size=65536
 //JAVA_OPTIONS -Duse.tornadovm=true
-//JAVA_OPTIONS -Dtornado.enable.fastMathOptimizations=true
-//JAVA_OPTIONS -Dtornado.enable.mathOptimizations=false
-//JAVA_OPTIONS -Dtornado.enable.nativeFunctions=true
-//JAVA_OPTIONS -Dtornado.loop.interchange=true
+//JAVA_OPTIONS -Dtornado.enable.math.optimizations=false
 //JAVA_OPTIONS -Dtornado.device.memory=14GB
-//JAVA_OPTIONS -Dtornado.eventpool.maxwaitevents=32000
 //JAVA_OPTIONS -Xmx20g
 
 // Same package as JitllmApp, whose main is package-private.
@@ -99,7 +95,7 @@ public class JitllmCli {
         }
         boolean metal = backend.equals("metal");
         // MLX prefill on Metal: dispatch its library tasks asynchronously, as the `jitllm` launcher
-        // does (safe from the TornadoVM release after 7.3.1; the version above is 8.1.0).
+        // does (supported by the pinned TornadoVM version).
         if (System.getProperty("tornado.mlx.async") == null && metal) {
             System.setProperty("tornado.mlx.async", "true");
         }

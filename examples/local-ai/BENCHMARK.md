@@ -2,13 +2,13 @@
 
 A small model in a local Java process can be useful when the first response matters. This test asks three local servers to read the same list and count from 1 to 100. It times the same visible answer prefix, through the number 17, even when a server returns extra markup.
 
-**On one RTX 4090, jitLLM delivered the first 17 numbers in 120 ms, Ollama in 137 ms and llama.cpp in 157 ms.** Ollama had the highest reported streaming rate. The jitLLM process used roughly twice the resident GPU memory. The results cover a single short, synthetic workload and include server overhead.
+**On one RTX 4090, jitLLM delivered the first 17 numbers in 121 ms, Ollama in 137 ms and llama.cpp in 161 ms.** Ollama had the highest reported streaming rate. The jitLLM process used about 1.8 times the resident GPU memory of either alternative. The results cover a single short, synthetic workload and include server overhead.
 
 | Server | First text event | First answer digit | Through 17 | Input tokens/s to first event | Stream tokens/s | Resident GPU MiB |
 |---|---:|---:|---:|---:|---:|---:|
-| jitLLM 3.2.0 | 20.57 ms | 27.35 ms | 120.30 ms | 32,040 | 612 | 2,644 |
-| llama.cpp f172be756 | 58.00 ms | 58.00 ms | 156.89 ms | 11,510 | 603 | 1,310 |
-| Ollama 0.40.25 | 43.16 ms | 43.16 ms | 137.28 ms | 15,483 | 637 | 1,306 |
+| jitLLM 3.3.0 | 21.46 ms | 28.12 ms | 120.72 ms | 30,937 | 613 | 2,398 |
+| llama.cpp f172be756 | 62.23 ms | 62.23 ms | 161.49 ms | 10,618 | 603 | 1,310 |
+| Ollama 0.40.25 | 42.52 ms | 42.52 ms | 136.69 ms | 15,521 | 639 | 1,306 |
 
 [All raw responses and timings](results) · [Client](compare.py) · [Recompute the table](summary.py)
 
@@ -16,7 +16,7 @@ A small model in a local Java process can be useful when the first response matt
 
 - Each cell is a median over 21 warm requests per server. Three rounds rotated the server order (Java, llama.cpp, Ollama, then rotate left). Each server restarted for each round with three warm-ups and seven measured requests. One server ran at a time, concurrency one. The JSON includes the warm-ups.
 - We used one Linux i9-13900K machine, an RTX 4090, driver 610.57.04, CUDA toolkit 12.6, JDK 25.0.2 and the **same verified GGUF** for all three servers. The client sent temperature zero, 2,048-token context configured on each server, and a 64-token request limit. Measured prompts ranged from 656 to 669 tokens. All three reported three cached tokens on each measured prompt.
-- The clock starts just before the localhost HTTP request. First event means the first nonempty text delta. jitLLM exposed an empty thinking block before the answer and reported 65 output tokens against a requested 64. The other servers reported 64. Time through 17 includes those differences and ends on receipt of the last digit of the shared prefix. All three returned the same prefix on all measured requests.
+- The clock starts just before the localhost HTTP request. First event means the first nonempty text delta. jitLLM exposed an empty thinking block before the answer. All three servers reported 64 output tokens in each measured request. Time through 17 includes those differences and ends on receipt of the last digit of the shared prefix. All three returned the same prefix on all measured requests.
 - Input rate divides reported prompt tokens by time to first text. It includes HTTP overhead and first-token generation. Stream rate divides reported output tokens minus one by the interval between first and last text deltas. These are **client-side proxies** affected by buffering and token accounting. Use the visible answer columns for direct comparison. GPU memory is the sum of compute-process usage reported by `nvidia-smi` after each request on an otherwise idle GPU. It includes reserved memory and may miss allocation peaks.
 - Other models, batch sizes, templates, initialization costs and server tuning can change the ranking. These results do not measure quality, long-context performance or concurrent serving.
 
@@ -24,7 +24,7 @@ A small model in a local Java process can be useful when the first response matt
 
 From this directory run `./run model` and use `model=.models/unsloth_Qwen3-0.6B-GGUF/Qwen3-0.6B-Q8_0.gguf`. Use the same model file throughout and set that shell variable in each server terminal. Run the servers one at a time, wait for readiness, then run the matching Python 3 client in a second terminal. Stop the server before changing engines. Use a new results directory, with `round1`, `round2` and `round3` subdirectories.
 
-**jitLLM** uses the JBang launcher in this checkout and TornadoVM 8.3.0.
+**jitLLM** uses the JBang launcher in this checkout and TornadoVM 8.3.1.
 
 ```bash
 jbang run -Dtornado.recover.bailout=false ../../JitllmCli.java serve --gpu --cuda --host 127.0.0.1 --port 19208 --ctx-size 2048 -m "$model"

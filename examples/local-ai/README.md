@@ -1,6 +1,6 @@
 # Five ways to run the same local model in Java
 
-Ask a question with Spring AI, check a quote with LangChain4j or expose a local endpoint. All five examples use the same Qwen3 0.6B Q8_0 file, jitLLM 3.2.0 and TornadoVM 8.3.0. The GPU runtime comes from Maven Central. The chat and file examples run inside the application JVM.
+Ask a question with Spring AI, check a quote with LangChain4j or expose a local endpoint. All five examples use the same Qwen3 0.6B Q8_0 file, jitLLM 3.3.0 and TornadoVM 8.3.1. The GPU runtime comes from Maven Central. The chat and file examples run inside the application JVM.
 
 From the repository root, with a **JDK 25** on `PATH` and in `JAVA_HOME`, Bash, curl, a GPU and its driver, run
 

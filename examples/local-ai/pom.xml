@@ -8,8 +8,8 @@
   <properties>
     <maven.compiler.release>25</maven.compiler.release>
     <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
-    <jitllm.version>3.2.0-jdk22plus</jitllm.version>
-    <tornado.version>8.3.0-jdk22plus</tornado.version>
+    <jitllm.version>3.3.0-jdk22plus</jitllm.version>
+    <tornado.version>8.3.1-jdk22plus</tornado.version>
     <backend>cuda</backend>
   </properties>
   <dependencies>

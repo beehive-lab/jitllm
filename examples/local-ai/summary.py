@@ -30,6 +30,8 @@ for name in ("jitllm", "llamacpp", "ollama"):
     if prompts != baseline:
         raise ValueError("Input token counts or cached prefixes differ")
     for r in rows:
+        if r["output"] != 64:
+            raise ValueError("Expected 64 completion tokens per measured request")
         plain = r["reply"].replace("<think>", "").replace("</think>", "").strip()
         if not plain.startswith(", ".join(str(x) for x in range(1, 18))):
             raise ValueError("Answers differ before the 17th number")

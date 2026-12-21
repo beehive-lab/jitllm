@@ -16,8 +16,8 @@ elif [ $# -gt 0 ] && ! { [ "$mode" = spring ] && [ $# -eq 1 ]; }; then
     exit 2
 fi
 cd "$here"
-if [ "$mode" != model ] && ! javac -version 2>&1 | grep -Eq '^javac 25([. -]|$)'; then
-    echo "Install JDK 25 and set JAVA_HOME before running the examples." >&2
+if [ "$mode" != model ] && ! javac -version 2>&1 | grep -Eq '^javac (2[5-9]|[3-9][0-9])([. -]|$)'; then
+    echo "Install JDK 25 or newer and set JAVA_HOME before running the examples." >&2
     exit 2
 fi
 if [ "$mode" = serve ] && ! command -v jbang >/dev/null; then
