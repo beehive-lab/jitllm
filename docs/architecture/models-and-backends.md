@@ -28,8 +28,8 @@ mapped to the nearest family.
 Registered architectures today: Llama, Mistral, Qwen2, Qwen2-MoE, Qwen3, DeepSeek-R1-Distill-Qwen,
 Granite, Phi-3, Gemma-4, Devstral, Qwen3.5 / 3.6 / 3.8 (`qwen35`), Qwen3.6 MoE (`qwen35moe`),
 GLM-4.7-Flash (`deepseek2`), LFM2-8B-A1B / LFM2.5-24B-A2B (`lfm2moe`), gpt-oss-20b /
-gpt-oss-120b (`gpt-oss`) and Muse Glimmer 1.5 30B (`muse-glimmer`).
-gpt-oss-120b (`gpt-oss`) and Mistral 5 Nano (`nemochonk`, the CPU and CUDA).
+gpt-oss-120b (`gpt-oss`), Mistral 5 Nano (`nemochonk`, the CPU and CUDA) and Muse Glimmer 1.5 30B
+(`muse-glimmer`).
 
 `qwen35` needed no recognition case at all — the file declares that architecture, nothing
 else claims the name, and the pass-through branch resolved it. A provider class and one
@@ -74,6 +74,7 @@ template always writes a system message, and the model addresses each message to
 reasoning `to=self`, the answer `to=user`. `-Djitllm.museglimmer.reasoningEffort` selects `low`,
 `medium`, `high` or `xhigh` (the template's default). The text model is supported; its
 separate vision projector and draft model are not. It runs Q4_K.
+
 Mistral 5 (`nemochonk`, the `NemoChonk-Nano-95B-A7B` files llama.cpp converts) runs on the CPU
 and on CUDA (`NemochonkPlanProvider`), where the prompt is prefilled in chunks on the tensor cores
 and then decoded one token at a time: the file's BF16 projections are
