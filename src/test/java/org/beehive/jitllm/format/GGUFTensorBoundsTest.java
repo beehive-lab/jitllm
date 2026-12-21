@@ -19,11 +19,13 @@ package org.beehive.jitllm.format;
 
 import static java.nio.file.StandardOpenOption.READ;
 import static java.nio.file.StandardOpenOption.WRITE;
+import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
 import java.io.IOException;
+import java.lang.foreign.ValueLayout;
 import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -44,6 +46,35 @@ public class GGUFTensorBoundsTest {
     public void aTensorPastTheEndIsRefusedAndTheFileKeepsItsSize() throws IOException {
         // 8 Q8_0 blocks of 34 bytes, in a file with 64 bytes of tensor data.
         assertRefused(new GGUFTensorInfo("blk.0.attn_q.weight", new int[] {256}, GGMLType.Q8_0, 0));
+    }
+
+    @Test
+    public void aReadOnlyMappingSharesTheFile() throws IOException {
+        Path file = Files.createTempFile("readonly", ".gguf");
+        try {
+            byte[] bytes = new byte[128];
+            for (int i = 0; i < bytes.length; i++) {
+                bytes[i] = (byte) (i + 1);
+            }
+            Files.write(file, bytes);
+            // One Q8_0 block of 34 bytes at the start of the tensor data.
+            GGUFTensorInfo info =
+                    new GGUFTensorInfo("blk.0.attn_q.weight", new int[] {32}, GGMLType.Q8_0, 0);
+            try (FileChannel channel = FileChannel.open(file, READ, WRITE)) {
+                var entry =
+                        GGUF.loadTensorsTornado(
+                                        channel, 64, Map.of(info.name(), info), true)
+                                .get(info.name());
+                var segment = entry.memorySegment();
+                assertTrue(segment.isReadOnly());
+                assertEquals(34, segment.byteSize());
+                // The first value is the file's byte 64.
+                assertEquals((byte) 65, segment.get(ValueLayout.JAVA_BYTE, 0));
+            }
+            assertArrayEquals(bytes, Files.readAllBytes(file));
+        } finally {
+            Files.delete(file);
+        }
     }
 
     private static void assertRefused(GGUFTensorInfo info) throws IOException {

@@ -88,6 +88,14 @@ public final class UnifiedMemoryWeights {
                 && MlxPrefill.resolve(policy, weights, config).isPresent();
     }
 
+    /**
+     * Whether weights can be mapped read-only and shared, and read in place: on a device that
+     * shares memory with the host, unless declined.
+     */
+    public static boolean readsReadOnlyMappings() {
+        return !"false".equals(System.getProperty(PROPERTY)) && deviceSupports();
+    }
+
     /** Whether the device plans run on shares memory with the host, as TornadoVM sees it. */
     public static boolean deviceSupports() {
         try {

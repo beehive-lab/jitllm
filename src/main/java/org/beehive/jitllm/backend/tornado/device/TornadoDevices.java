@@ -439,5 +439,11 @@ public final class TornadoDevices {
         ResolvedDevice(BackendId backend, String platformName, DeviceCapabilities capabilities) {
             this(DeviceId.of(backend, platformName), platformName, capabilities, 0L, 0, 0L);
         }
+
+        @Override
+        public boolean readsReadOnlyMappings() {
+            return org.beehive.jitllm.backend.tornado.plan.UnifiedMemoryWeights
+                    .readsReadOnlyMappings();
+        }
     }
 }

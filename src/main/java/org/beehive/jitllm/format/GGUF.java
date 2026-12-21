@@ -375,6 +375,21 @@ public final class GGUF {
     public static Map<String, GGMLTensorEntry> loadTensorsTornado(
             FileChannel fileChannel, long tensorDataOffset, Map<String, GGUFTensorInfo> tensorInfos)
             throws IOException {
+        return loadTensorsTornado(fileChannel, tensorDataOffset, tensorInfos, false);
+    }
+
+    /**
+     * {@link #loadTensorsTornado(FileChannel, long, Map)}, each tensor mapped {@link
+     * FileChannel.MapMode#READ_ONLY} when {@code readOnly}: shared with the file and never written.
+     * For a device that reads the mapping in place ({@link
+     * org.beehive.jitllm.runtime.backend.Device#readsReadOnlyMappings}).
+     */
+    public static Map<String, GGMLTensorEntry> loadTensorsTornado(
+            FileChannel fileChannel,
+            long tensorDataOffset,
+            Map<String, GGUFTensorInfo> tensorInfos,
+            boolean readOnly)
+            throws IOException {
 
         Arena arena = Arena.ofAuto();
         Map<String, GGMLTensorEntry> tensorEntries = HashMap.newHashMap(tensorInfos.size());
@@ -409,7 +424,11 @@ public final class GGUF {
                                 + " bytes) runs past the end of the file");
             }
             MemorySegment memorySegment =
-                    channel.map(FileChannel.MapMode.PRIVATE, mappingOffset, sizeInBytes, arena);
+                    channel.map(
+                            readOnly ? FileChannel.MapMode.READ_ONLY : FileChannel.MapMode.PRIVATE,
+                            mappingOffset,
+                            sizeInBytes,
+                            arena);
             // a part of the values can be mapped again on its own (a tensor split's shards)
             MappedFileRegions.record(memorySegment, fileChannel, mappingOffset);
 
