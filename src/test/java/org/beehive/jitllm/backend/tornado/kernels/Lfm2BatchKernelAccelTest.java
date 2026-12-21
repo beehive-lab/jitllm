@@ -29,6 +29,7 @@ import org.beehive.jitllm.inference.op.CpuOperations;
 import org.beehive.jitllm.runtime.tensor.DataType;
 import org.beehive.jitllm.tensor.standard.ArrayFloatTensor;
 import org.beehive.jitllm.tensor.standard.FloatTensor;
+import org.beehive.jitllm.tensor.standard.IQ4_XSFloatTensor;
 import org.beehive.jitllm.tensor.standard.Q4_KFloatTensor;
 import org.beehive.jitllm.tensor.standard.Q5_KFloatTensor;
 import org.beehive.jitllm.tensor.standard.Q6_KFloatTensor;
@@ -100,6 +101,7 @@ public class Lfm2BatchKernelAccelTest {
             case Q4_K -> 144;
             case Q5_K -> 176;
             case Q6_K -> 210;
+            case IQ4_XS -> 136;
             case Q8_0 -> 34;
             default -> throw new IllegalArgumentException(type.toString());
         };
@@ -119,6 +121,8 @@ public class Lfm2BatchKernelAccelTest {
             int base = b * size;
             if (type == DataType.Q8_0) {
                 putHalf(raw, base, 0x1C00 + random.nextInt(0x400));
+            } else if (type == DataType.IQ4_XS) {
+                putHalf(raw, base, 0x2000 + random.nextInt(0x400));
             } else if (type == DataType.Q6_K) {
                 putHalf(raw, base + 208, 0x1C00 + random.nextInt(0x400));
             } else {
@@ -142,6 +146,7 @@ public class Lfm2BatchKernelAccelTest {
             case Q5_K -> new Q5_KFloatTensor(elements, segment);
             case Q6_K -> new Q6_KFloatTensor(elements, segment);
             case Q8_0 -> new Q8_0FloatTensor(elements, segment);
+            case IQ4_XS -> new IQ4_XSFloatTensor(elements, segment);
             default -> throw new IllegalArgumentException(type.toString());
         };
     }
@@ -269,6 +274,12 @@ public class Lfm2BatchKernelAccelTest {
         assertMixtureMatchesHostOnHalfTiles(DataType.Q4_K, DataType.Q5_K);
     }
 
+    /** The IQ4_XS twin: super-block scale, 6-bit sub-block scales and the non-linear table. */
+    @Test
+    public void mixtureHalfTilesIQ4_XS() {
+        assertMixtureMatchesHostOnHalfTiles(DataType.IQ4_XS, DataType.IQ4_XS);
+    }
+
     private void assertMixtureMatchesHostOnHalfTiles(DataType gateType, DataType downType) {
         assumeTrue(
                 "no SIMD-group matrices on this device",
@@ -394,6 +405,8 @@ public class Lfm2BatchKernelAccelTest {
                     switch (type) {
                         case Q4_K -> GroupedExpertSimdgroupKernels::groupedExpertGemmQ4_KHalfTiles;
                         case Q5_K -> GroupedExpertSimdgroupKernels::groupedExpertGemmQ5_KHalfTiles;
+                        case IQ4_XS ->
+                                GroupedExpertSimdgroupKernels::groupedExpertGemmIQ4_XSHalfTiles;
                         default -> GroupedExpertSimdgroupKernels::groupedExpertGemmQ6_KHalfTiles;
                     },
                     context,
