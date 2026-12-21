@@ -40,8 +40,7 @@ import org.beehive.jitllm.runtime.policy.StorageOptions;
  * costs</b>.
  *
  * <p>The neutral layer describes logical buffers and who owns them. Everything Tornado-specific
- * lives here: the native-array header, the per-graph allocation rule, and which execution modes
- * build which graph families.
+ * lives here: the per-graph allocation rule, and which execution modes build which graph families.
  *
  * <h2>Multiplicity is derived, not assumed</h2>
  *
@@ -115,7 +114,7 @@ public final class TornadoMemoryModel {
      * @param weights the model's weight footprint, split per-layer and global
      * @param config the resolved model configuration
      * @param policy the session's execution policy, which selects the graph topology
-     * @param device the resolved device, for its native-array header width
+     * @param device the resolved device, for its backend
      * @param configuredBudgetBytes the backend's configured budget, or 0 when unknown
      */
     public static MemoryPlan predict(
@@ -196,7 +195,6 @@ public final class TornadoMemoryModel {
             KeyValueReservation keyValue,
             java.util.Optional<BatchPrefillWorkspace> prefill,
             long prepackScratchBytes) {
-        long header = device.nativeArrayHeaderBytes();
         int layoutFamilies = layerGraphFamilies(policy, config.numberOfLayers());
         // How many of those families upload the weights, which is what costs memory. A family
         // that consumes another's copy costs graphs and not gigabytes.
@@ -212,7 +210,7 @@ public final class TornadoMemoryModel {
                         BufferClass.WEIGHTS_PER_LAYER,
                         perLayer,
                         families,
-                        (long) weights.perLayerTensors() * header * families));
+                        0L));
         // Global weights include the tied embedding/output pair. Llama-3.2-1B ties them and the two
         // wrappers share ONE segment — verified by segment address — so this counts the storage
         // once, which is what the descriptor set already does.
@@ -222,7 +220,7 @@ public final class TornadoMemoryModel {
                         BufferClass.WEIGHTS_GLOBAL,
                         global,
                         1,
-                        (long) weights.globalTensors() * header));
+                        0L));
 
         // ── key/value cache ──────────────────────────────────────────────────
         // The layers that actually hold key/value entries, which is every layer for every family
@@ -243,7 +241,7 @@ public final class TornadoMemoryModel {
                         BufferClass.KV_CACHE,
                         kvElements * 2L * kvElementBytes,
                         1,
-                        2 * header));
+                        0L));
 
         // ── fixed activation and attention workspace ─────────────────────────
         components.add(
@@ -252,7 +250,7 @@ public final class TornadoMemoryModel {
                         BufferClass.ACTIVATION_WORKSPACE,
                         activationWorkspaceBytes(config),
                         1,
-                        24 * header));
+                        0L));
 
         // ── recurrent state, for a family that keeps one ─────────────────────
         // Zero for every attention-only stack, and 151 MiB for Qwen3.8-27B. It is neither cache
@@ -265,7 +263,7 @@ public final class TornadoMemoryModel {
                             BufferClass.ACTIVATION_WORKSPACE,
                             config.recurrentStateBytes(),
                             1,
-                            2 * header));
+                            0L));
         }
 
         // ── the prepack scratch, for a plan that prepacks its projections ────
@@ -279,7 +277,7 @@ public final class TornadoMemoryModel {
                             BufferClass.ACTIVATION_WORKSPACE,
                             prepackScratchBytes + Integer.BYTES,
                             keyValue.sessions(),
-                            2L * keyValue.sessions() * header));
+                            0L));
         }
 
         // ── batch staging, only when a batched capacity is configured ────────
@@ -292,7 +290,7 @@ public final class TornadoMemoryModel {
                                     + config.additionalBatchWorkspaceBytes(
                                             policy.prefillBatchSize()),
                             1,
-                            11 * header));
+                            0L));
         }
 
         // ── what a native batch-prefill family adds ──────────────────────────
@@ -318,24 +316,20 @@ public final class TornadoMemoryModel {
                             BufferClass.BATCH_STAGING,
                             staging,
                             1,
-                            4 * header));
+                            0L));
         }
 
         // ── control and result carriers ──────────────────────────────────────
         components.add(
                 new MemoryComponent(
-                        "control carriers",
-                        BufferClass.CONTROL,
-                        4L * Integer.BYTES * 8,
-                        1,
-                        4 * header));
+                        "control carriers", BufferClass.CONTROL, 4L * Integer.BYTES * 8, 1, 0L));
         components.add(
                 new MemoryComponent(
                         "logits and sampling",
                         BufferClass.RESULT,
                         (long) config.vocabularySize() * Float.BYTES + Integer.BYTES,
                         1,
-                        2 * header));
+                        0L));
 
         // ── what the family's batched prefill layers add, per session ────────
         // Tensor-core attention operands, split-K partial products and the FP16 projections a
@@ -369,17 +363,17 @@ public final class TornadoMemoryModel {
                             BufferClass.BATCH_STAGING,
                             ws.bytes(resident),
                             keyValue.sessions(),
-                            8L * keyValue.sessions() * header));
+                            0L));
         }
 
         // EXACT only when the topology agrees with its own layout arithmetic. A layout that grew
         // a layer family without saying so downgrades the plan instead of keeping a stale EXACT,
         // and admission does not enforce on anything but EXACT.
         //
-        // The multiplicity model and the per-array header counts above were bisected against
-        // measurement on CUDA only. Nothing has measured whether Metal's unified memory charges
-        // the same quantity, so Metal is capped at CONSERVATIVE rather than claiming EXACT from
-        // CUDA-derived assumptions; every other backend keeps the topology-only rule.
+        // The multiplicity model above was bisected against measurement on CUDA only. Nothing has
+        // measured whether Metal's unified memory charges the same quantity, so Metal is capped at
+        // CONSERVATIVE rather than claiming EXACT from CUDA-derived assumptions; every other
+        // backend keeps the topology-only rule.
         boolean measuredOnThisBackend = device.backend() != BackendId.METAL;
         // A native batch-prefill family is NOT covered by the bisected multiplicity model above.
         // Its two components are sized from direct allocation evidence, but the driver reservation
@@ -411,10 +405,7 @@ public final class TornadoMemoryModel {
                         + "; kv "
                         + (keyValue.fp16() ? "FP16" : "FP32")
                         + keyValueAssumption(keyValue)
-                        + (staging > 0 ? "; native prefill" : "")
-                        + "; native-array header "
-                        + header
-                        + " B");
+                        + (staging > 0 ? "; native prefill" : ""));
     }
 
     private static String keyValueComponentName(KeyValueReservation keyValue) {

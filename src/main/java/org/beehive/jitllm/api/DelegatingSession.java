@@ -410,17 +410,21 @@ final class DelegatingSession implements GenerationSession {
         // it would write past the key/value cache this session was sized for. A prompt that
         // opens with the token the state is seeded with occupies one position less (it is fed
         // once), so it is counted by what is ingested, not by its length; otherwise that position
-        // would become one more generated token than the request asked for. Only a loop that feeds
-        // the seed folds it into the prompt this way: one that does not (the Qwen-style loops)
-        // feeds the whole prompt and charges all of it, so counting one position less there made
-        // a first turn one token short.
+        // would become one more generated token than the request asked for. A continuation on a
+        // loop that feeds the seed has the same shape — the turn's first token is the seed — so it
+        // is counted the same way; counting its whole length generated one token too many. A loop
+        // that does not feed the seed (the Qwen-style loops) feeds the whole prompt and charges all
+        // of it, at the first turn too, so counting one position less there made a first turn one
+        // token short.
         int ingested =
-                start == 0 && feedsSeed
+                !feedsSeed
                         ? promptTokens.size()
-                                - org.beehive.jitllm.inference.PromptIngestion.of(
-                                                runtime.seedToken(), promptTokens, 0)
-                                        .firstIndex()
-                        : promptTokens.size();
+                        : start == 0
+                                ? promptTokens.size()
+                                        - org.beehive.jitllm.inference.PromptIngestion.of(
+                                                        runtime.seedToken(), promptTokens, 0)
+                                                .firstIndex()
+                                : promptTokens.size() - 1;
         int budget = Math.min(start + ingested + request.maxNewTokens(), contextLength);
         List<Integer> responseTokens;
         if (gpu) {
@@ -453,14 +457,19 @@ final class DelegatingSession implements GenerationSession {
 
         int responseStart = position + promptTokens.size();
         position += promptTokens.size() + responseTokens.size();
+        // Before carryUnconsumedToken steps the position back over a token it carries: that token
+        // still filled the context this turn.
+        boolean contextFull = position + seedSlot >= contextLength;
         // Exactly what the key/value cache now holds, so the next conversation can be compared
         // against it. The terminal stop token is not here for the same reason it is not in
         // position: it was removed above.
         encodedContext.append(promptTokens);
         encodedContext.append(responseTokens);
         started = true;
-        if (promptForm) {
-            dropReasoningFromHistory(responseStart, responseTokens);
+        boolean rewound = promptForm && dropReasoningFromHistory(responseStart, responseTokens);
+        // Whatever form this turn had: a prompt-form turn may follow a conversation-form one.
+        if (!rewound) {
+            carryUnconsumedToken(responseTokens);
         }
 
         // The stream drops a held terminal stop token and returns everything else, so the text and
@@ -470,9 +479,7 @@ final class DelegatingSession implements GenerationSession {
         FinishReason reason =
                 hitStopToken
                         ? FinishReason.STOP_TOKEN
-                        : position + seedSlot >= contextLength
-                                ? FinishReason.CONTEXT_FULL
-                                : FinishReason.MAX_TOKENS;
+                        : contextFull ? FinishReason.CONTEXT_FULL : FinishReason.MAX_TOKENS;
         // A stop token still wins: the model had finished. A stop sequence wins too, since the
         // answer had already ended there. Use the loop's observation, not the live flag:
         // events.finish() can cancel from its final callback after decoding has ended.
@@ -561,6 +568,30 @@ final class DelegatingSession implements GenerationSession {
     }
 
     /**
+     * Carries a cut-short turn's last token into the next turn.
+     *
+     * <p>A turn that ends without a stop token (the budget, a stop sequence, a cancellation) ends
+     * with a sampled token the model never consumed, so it is not in the key/value cache, yet the
+     * position counts it. Continuing there would leave its slot unwritten for every later token to
+     * attend to. So the position steps back over it and the next turn feeds it first, as the
+     * conversation form does through {@code EncodedPrefix.keepFor}. A conversation-form turn steps
+     * back too, since the next request may be in the prompt form; a next conversation-form request
+     * ignores the carried token and re-encodes it with the history, so for it the step back only
+     * does early what {@code keepFor} would do. Not called when {@link #dropReasoningFromHistory}
+     * already rewound: the answer it carries is fed whole, its last token included, and stepping
+     * back again would drop a token the model did consume.
+     */
+    private void carryUnconsumedToken(List<Integer> responseTokens) {
+        if (lastTurnComplete || responseTokens.isEmpty()) {
+            return;
+        }
+        position--;
+        encodedContext.truncate(encodedContext.size() - 1);
+        carriedHistory = List.of(responseTokens.getLast());
+        lastTurnComplete = true;
+    }
+
+    /**
      * Keeps only the answer of a reasoning turn in the history the next prompt-form turn sees.
      *
      * <p>A reasoning template renders earlier assistant turns without their reasoning, and the
@@ -572,17 +603,20 @@ final class DelegatingSession implements GenerationSession {
      * began; the answer is fed again with the next turn. One that also carries recurrent state
      * cannot rewind, because that state has already consumed the reasoning, so it is reset and the
      * whole history, answer included, is fed again.
+     *
+     * @return whether the position moved back, which it does whenever there was a reasoning block
+     *     to drop, even when the answer after it is empty
      */
-    private void dropReasoningFromHistory(int responseStart, List<Integer> responseTokens) {
+    private boolean dropReasoningFromHistory(int responseStart, List<Integer> responseTokens) {
         List<Integer> answer = answerOf(responseTokens);
         if (answer == null) {
-            return;
+            return false;
         }
         if (canRewind()) {
             position = responseStart;
             encodedContext.truncate(responseStart);
             carriedHistory = answer;
-            return;
+            return true;
         }
         List<Integer> history = new ArrayList<>(encodedContext.tokens().subList(0, responseStart));
         history.addAll(answer);
@@ -590,6 +624,7 @@ final class DelegatingSession implements GenerationSession {
         encodedContext.clear();
         runtime.reset();
         carriedHistory = history;
+        return true;
     }
 
     /**
@@ -729,6 +764,10 @@ final class DelegatingSession implements GenerationSession {
         position = 0;
         started = false;
         encodedContext.clear();
+        // What a cut-short or reasoning turn left to feed with the next prompt belongs to the
+        // conversation being dropped; fed after a reset it would open the new one.
+        carriedHistory = List.of();
+        lastTurnComplete = true;
         // Only this session's logical state. The lowered runtime deliberately does not reach into
         // the shared workspace here — that would be another session's turn.
         runtime.reset();

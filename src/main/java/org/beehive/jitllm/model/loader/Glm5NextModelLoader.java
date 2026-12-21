@@ -6,7 +6,6 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
-import java.lang.foreign.ValueLayout;
 import java.nio.channels.FileChannel;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -277,8 +276,8 @@ public class Glm5NextModelLoader extends AbstractModelLoader<Glm5Next, Glm5NextC
     /**
      * The entries with each layer's expert tensors also split into stacks of {@link
      * Glm5NextConfiguration#expertChunkSize} experts, named {@code ffn_*_exps.<stack>.weight}. A
-     * stack is a slice of the mapped file; for the device it is mapped again with room for the
-     * native array header in front, as {@link GGUF#loadTensorsTornado} maps a whole tensor.
+     * stack is a slice of the mapped file; for the device it is mapped again on its own, as {@link
+     * GGUF#loadTensorsTornado} maps a whole tensor.
      */
     private Map<String, GGMLTensorEntry> withExpertStacks(
             Map<String, GGMLTensorEntry> entries, Glm5NextConfiguration config, boolean device) {
@@ -292,7 +291,6 @@ public class Glm5NextModelLoader extends AbstractModelLoader<Glm5Next, Glm5NextC
             int[] shape = entry.shape();
             int experts = shape[2];
             long perExpert = byteSize(entry.ggmlType(), new int[] {shape[0], shape[1]});
-            long header = device ? entry.memorySegment().byteSize() - perExpert * experts : 0;
             long fileOffset = gguf.getTensorDataOffset() + gguf.getTensorInfos().get(name).offset();
             String stem = name.substring(0, name.length() - ".weight".length());
             for (int c = 0, start = 0; start < experts; c++, start += config.expertChunkSize()) {
@@ -304,17 +302,13 @@ public class Glm5NextModelLoader extends AbstractModelLoader<Glm5Next, Glm5NextC
                         segment =
                                 fileChannel.map(
                                         FileChannel.MapMode.PRIVATE,
-                                        fileOffset + perExpert * start - header,
-                                        bytes + header,
+                                        fileOffset + perExpert * start,
+                                        bytes,
                                         arena);
                     } catch (IOException e) {
                         throw new UncheckedIOException(e);
                     }
-                    for (long i = 0; i < header; i++) {
-                        segment.set(ValueLayout.JAVA_BYTE, i, (byte) 0);
-                    }
-                    MappedFileRegions.record(
-                            segment.asSlice(header), fileChannel, fileOffset + perExpert * start);
+                    MappedFileRegions.record(segment, fileChannel, fileOffset + perExpert * start);
                 } else {
                     segment = entry.memorySegment().asSlice(perExpert * start, bytes);
                 }

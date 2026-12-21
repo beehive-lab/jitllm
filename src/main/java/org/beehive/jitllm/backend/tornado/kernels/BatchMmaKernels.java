@@ -36,6 +36,12 @@ public final class BatchMmaKernels {
 
     private BatchMmaKernels() {}
 
+    /**
+     * The bit of {@link #gemmMMAStrided}'s {@code boundN} that skips the row tiles past the chunk's
+     * rows.
+     */
+    public static final int BOUND_ROWS = 2;
+
     // @formatter:off
     /**
      * {@link TransformerBatchPrefillKernels#gemmMMA} with leading dimensions and a batch (each
@@ -45,6 +51,10 @@ public final class BatchMmaKernels {
      * B[c]} at {@code z * bBatch + c * ldb}, and {@code C}'s rows are {@code ldc} apart with {@code
      * colOffset = z * cBatchCols}. Requires M % 128 == 0, N % 128 == 0, K % 16 == 0. Worker:
      * WorkerGrid3D((M/128)*256, N/128, batches), local (256,1,1).
+     *
+     * <p>{@code boundN} (bit 0) and {@code boundK} stop N or K at the chunk's last position, start
+     * plus rows, rounded up to whole tiles. {@link #BOUND_ROWS} in {@code boundN} stops M at the
+     * chunk's rows rounded up likewise: the rows past them are left as they were.
      */
     // @formatter:on
     public static void gemmMMAStrided(
@@ -71,9 +81,14 @@ public final class BatchMmaKernels {
         // With a bound set, N or K stops at the chunk's last position rounded up to whole tiles:
         // the positions past it hold nothing the attention reads.
         int filled = ((batchInfo.get(0) + batchInfo.get(1) + 127) / 128) * 128;
-        int limitN = boundN * Math.min(N, filled) + (1 - boundN) * N;
+        int columns = boundN & 1;
+        int rows = (boundN >>> 1) & 1;
+        int limitN = columns * Math.min(N, filled) + (1 - columns) * N;
         int limitK = boundK * Math.min(K, filled) + (1 - boundK) * K;
-        if (BN * ctx.groupIdy >= limitN) {
+        // With the row bound, M stops at the chunk's rows rounded up to whole tiles.
+        int filledRows = ((batchInfo.get(1) + 127) / 128) * 128;
+        int limitM = rows * Math.min(M, filledRows) + (1 - rows) * M;
+        if (BN * ctx.groupIdy >= limitN || BM * ctx.groupIdx >= limitM) {
             return;
         }
         int tid = ctx.localIdx;

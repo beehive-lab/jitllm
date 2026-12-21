@@ -106,9 +106,8 @@ public class PrepackScratchTest {
         long withOne = predict(1, LARGEST_Q4_0_PROJECTION).predictedBudgetBytes();
         long withThree = predict(3, LARGEST_Q4_0_PROJECTION).predictedBudgetBytes();
         long three = predict(3, 0).predictedBudgetBytes();
-        long header = CUDA.nativeArrayHeaderBytes();
 
-        assertEquals(LARGEST_Q4_0_PROJECTION + Integer.BYTES + 2 * header, withOne - one);
-        assertEquals(3 * (LARGEST_Q4_0_PROJECTION + Integer.BYTES + 2 * header), withThree - three);
+        assertEquals(LARGEST_Q4_0_PROJECTION + Integer.BYTES, withOne - one);
+        assertEquals(3 * (LARGEST_Q4_0_PROJECTION + Integer.BYTES), withThree - three);
     }
 }
