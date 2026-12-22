@@ -15,8 +15,8 @@ Determine or ask for:
 - the jitllm checkout (the integration is its `spring-ai/` directory) and, for docs changes, a
   spring-projects/spring-ai checkout (the jitLLM page is a community page there) and a
   mikepapadim/jitllm-spring-ai-examples checkout
-- exact GGUF paths (a small reasoning model such as `Qwen3-0.6B-F16` and a non-reasoning one such
-  as `Llama-3.2-3B-Instruct-Q8_0`)
+- exact GGUF paths (a reasoning model such as `Qwen3-4B-Q8_0`, not `Qwen3-0.6B`, which is
+  unreliable at calling tools, and a non-reasoning one such as `Llama-3.2-3B-Instruct-Q8_0`)
 - the JDK lines (`jdk21`, `jdk22plus`) and backends to validate on: TornadoVM comes from Maven
   Central (`./mvnw package` stages it in `target/tornadovm`); a TornadoVM SDK only to test one
 

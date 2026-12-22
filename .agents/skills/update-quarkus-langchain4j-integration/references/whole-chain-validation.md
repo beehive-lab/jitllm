@@ -7,10 +7,14 @@ This is the verification source of truth. Run all five stages for every claimed 
 ```bash
 export QUARKUS_LANGCHAIN4J_DIR=/path/to/quarkus-langchain4j
 export DEMO_DIR=/path/to/gpullama3-quarkus-langchain4j-demo   # a copy switched to quarkus-langchain4j-jitllm
-export MODEL=/exact/path/to/model.gguf
+export MODEL=/exact/path/to/Qwen3-4B-Q8_0.gguf
 ```
 
-Use an exact tool-capable model path for tool demo runs when needed. Never commit model paths.
+Run every demo on `Qwen3-4B-Q8_0` or a larger Qwen3, not on `Qwen3-0.6B`: it often answers a tool
+question itself instead of calling the tool. The demos take the model from `model-name` and
+`quantization` in their `application.properties`, fixed at build time; set
+`quarkus.langchain4j.jitllm.models-path` in every demo of the copy to use local files, or the
+build downloads them. Never commit model paths.
 
 ## 1. Set up Java and TornadoVM
 
