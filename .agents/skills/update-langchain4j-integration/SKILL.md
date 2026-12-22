@@ -88,11 +88,9 @@ Tool calling does not imply forced/named tool choice or structured-output suppor
 with arguments, without arguments, multiple calls, tool results followed by final answers, and
 sync/streaming callbacks separately.
 
-Judge tool calling on a fixture big enough to call tools. `Qwen3-0.6B` gives false negatives:
-it often answers a tool question itself instead of calling the tool, so a tool test that fails
-on it says nothing about the adapter. Rerun the tool tests on a larger Qwen3, such as
-`Qwen3-4B-Q8_0`, before recording any tool failure (see
-[whole-chain-validation.md](references/whole-chain-validation.md#run-the-tool-tests-on-a-bigger-fixture)).
+Validate on `Qwen3-4B-Q8_0` or a larger Qwen3, never on `Qwen3-0.6B`: it often answers a tool
+question itself instead of calling the tool, so its tool tests fail with no bug present (see
+[whole-chain-validation.md](references/whole-chain-validation.md#the-fixture-is-qwen3-4b)).
 
 ## 3. Validate
 
