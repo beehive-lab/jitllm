@@ -32,6 +32,7 @@ import org.beehive.jitllm.backend.tornado.kernels.Gemma4BatchPrefillSimdgroupAtt
 import org.beehive.jitllm.backend.tornado.kernels.Gemma4BatchPrefillSimdgroupAttentionKernels;
 import org.beehive.jitllm.backend.tornado.kernels.FragmentGemmKernels;
 import org.beehive.jitllm.backend.tornado.kernels.Int8GemmKernels;
+import org.beehive.jitllm.backend.tornado.kernels.MetalGemmAttentionKernels;
 import org.beehive.jitllm.backend.tornado.kernels.MlxPrefillKernels;
 import org.beehive.jitllm.backend.tornado.kernels.TensorCoreAttentionKernels;
 import org.beehive.jitllm.backend.tornado.kernels.TransformerBatchPrefillKernels;
@@ -511,6 +512,28 @@ public class Gemma4BatchPrefillLayers
             probs = TornadoWorkspaces.halfFloats(paddedBatch * headsPerPass * paddedPositions);
             attnF32 = TornadoWorkspaces.floats(paddedBatch * qWidth);
         }
+        if (!gemmAttention && anyMetalGemmAttention()) {
+            if (primary != null) {
+                paddedPositions = primary.paddedPositions;
+                queriesF16 = primary.queriesF16;
+                keysF16 = primary.keysF16;
+                valuesTF16 = primary.valuesTF16;
+                scores = primary.scores;
+                probs = primary.probs;
+                attnF32 = primary.attnF32;
+            } else {
+                // One query head a pass: its scores against every position are 32 MB at 16K.
+                paddedPositions = (config.contextLength() + 127) / 128 * 128;
+                int qWidth = nHead * config.maxHeadDim();
+                queriesF16 = TornadoWorkspaces.halfFloats(paddedBatch * qWidth);
+                keysF16 = TornadoWorkspaces.halfFloats(config.maxKeyValueDim() * paddedPositions);
+                valuesTF16 =
+                        TornadoWorkspaces.halfFloats(config.maxKeyValueDim() * paddedPositions);
+                scores = TornadoWorkspaces.floats(paddedBatch * paddedPositions);
+                probs = TornadoWorkspaces.halfFloats(paddedBatch * paddedPositions);
+                attnF32 = TornadoWorkspaces.floats(paddedBatch * qWidth);
+            }
+        }
         this.int8Qkv = new boolean[layers];
         this.int8Wo = new boolean[layers];
         this.int8GateUp = new boolean[layers];
@@ -604,6 +627,175 @@ public class Gemma4BatchPrefillLayers
                     k,
                     slices);
         }
+    }
+
+    // @formatter:off
+    /**
+     * Whether layer {@code l}'s prefill attention runs on Metal as matrix products: a global layer
+     * over the FP16 cache, where the SIMD-group kernels run. Off unless {@code
+     * -Djitllm.gemma4.gemmGlobalAttention=true}: an experiment against the streaming kernel ({@code
+     * batchedSlidingWindowAttentionKVFP16Head512}).
+     */
+    // @formatter:on
+    private boolean metalGemmAttention(int l) {
+        return simdgroup
+                && fp16KeyValue
+                && !gemmAttention
+                && !config.isSwa(l)
+                && config.headDim(l) % 64 == 0
+                && "true".equals(System.getProperty("jitllm.gemma4.gemmGlobalAttention"));
+    }
+
+    private boolean anyMetalGemmAttention() {
+        for (int l = firstLayer; l < endLayer; l++) {
+            if (metalGemmAttention(l)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** The first layer of this stack whose attention is {@link #metalGemmAttention}. */
+    private int firstMetalGemmAttention() {
+        for (int l = firstLayer; l < endLayer; l++) {
+            if (metalGemmAttention(l)) {
+                return l;
+            }
+        }
+        return -1;
+    }
+
+    /**
+     * Declares the buffers of {@link #metalGemmAttention}: uploaded by the first layer using them.
+     */
+    private void declareMetalGemmAttention(TaskGraph layer, int l) {
+        Object[] buffers = {queriesF16, keysF16, valuesTF16, scores, probs, attnF32};
+        int first = firstMetalGemmAttention();
+        if (first == l) {
+            layer.transferToDevice(DataTransferMode.FIRST_EXECUTION, buffers);
+        } else {
+            layer.consumeFromDevice(family.batchPrefillLayer(first), buffers);
+        }
+    }
+
+    // @formatter:off
+    /**
+     * The chunk's global attention as matrix products on Metal: the layer's cache rows so far
+     * gathered per key/value head (values transposed), the queries in FP16, then for each query
+     * head its scores against every position so far, the causal softmax (this family's attention
+     * scale is one) and the probabilities against the values; the output in FP16 for the output
+     * projection. Both products stop where the prompt has reached.
+     */
+    // @formatter:on
+    private void metalGemmAttention(
+            TaskGraph layer,
+            int hd,
+            int kvMul,
+            int qDim,
+            int kvDim,
+            int stride,
+            int cacheBaseOffset,
+            int window,
+            HalfFloatArray attnOut) {
+        var ws = state.workspace;
+        int npad = paddedPositions;
+        int rowTiles = (paddedBatch + 63) / 64;
+        int threads = MetalGemmAttentionKernels.THREADS;
+        String graph = layer.getTaskGraphName() + ".";
+        layer.task(
+                "attn_gather",
+                TensorCoreAttentionKernels::gatherKeyValues,
+                context,
+                ws.batchStartPosHolder,
+                ws.wrapKeyCacheFP16,
+                ws.wrapValueCacheFP16,
+                keysF16,
+                valuesTF16,
+                cacheBaseOffset,
+                kvDim,
+                hd,
+                npad);
+        projectionGrids.put(graph + "attn_gather", elementwise(npad * kvDim, 256));
+        layer.task(
+                "attn_q16",
+                TensorCoreAttentionKernels::queriesToHalf,
+                context,
+                ws.qkvResultBatch,
+                queriesF16,
+                qDim,
+                stride,
+                paddedBatch * qDim);
+        projectionGrids.put(graph + "attn_q16", elementwise(paddedBatch * qDim, 256));
+        for (int h = 0; h < nHead; h++) {
+            int g = h / kvMul;
+            layer.task(
+                    "attn_scores_" + h,
+                    MetalGemmAttentionKernels::gemmHalfFP16Spanned,
+                    context,
+                    ws.batchStartPosHolder,
+                    queriesF16,
+                    scores,
+                    keysF16,
+                    hd,
+                    npad,
+                    paddedBatch,
+                    npad,
+                    0,
+                    qDim,
+                    h * hd,
+                    hd,
+                    g * npad * hd,
+                    1,
+                    0);
+            projectionGrids.put(
+                    graph + "attn_scores_" + h,
+                    WorkerGridFactory.genericWorker((npad / 64) * rowTiles * threads, threads));
+            layer.task(
+                    "attn_softmax_" + h,
+                    TensorCoreAttentionKernels::windowedSoftmax,
+                    context,
+                    ws.batchStartPosHolder,
+                    scores,
+                    probs,
+                    1,
+                    npad,
+                    1.0f,
+                    window);
+            WorkerGrid1D softmax =
+                    new WorkerGrid1D(paddedBatch * TensorCoreAttentionKernels.SOFTMAX_LANES);
+            softmax.setLocalWork(TensorCoreAttentionKernels.SOFTMAX_LANES, 1, 1);
+            projectionGrids.put(graph + "attn_softmax_" + h, softmax);
+            layer.task(
+                    "attn_values_" + h,
+                    MetalGemmAttentionKernels::gemmHalfFP16Spanned,
+                    context,
+                    ws.batchStartPosHolder,
+                    probs,
+                    attnF32,
+                    valuesTF16,
+                    npad,
+                    hd,
+                    paddedBatch,
+                    qDim,
+                    h * hd,
+                    npad,
+                    0,
+                    npad,
+                    g * hd * npad,
+                    0,
+                    1);
+            projectionGrids.put(
+                    graph + "attn_values_" + h,
+                    WorkerGridFactory.genericWorker((hd / 64) * rowTiles * threads, threads));
+        }
+        layer.task(
+                "attn_out16",
+                MlxPrefillKernels::toHalf,
+                context,
+                attnF32,
+                attnOut,
+                paddedBatch * qDim);
+        projectionGrids.put(graph + "attn_out16", elementwise(paddedBatch * qDim, 256));
     }
 
     /** The most query heads per attention pass whose scores fit in 64 MB, a divisor of all. */
@@ -1665,6 +1857,9 @@ public class Gemma4BatchPrefillLayers
             weights.w3Layered[layerIndex],
             weights.w2Layered[layerIndex]
         };
+        if (metalGemmAttention(layerIndex)) {
+            declareMetalGemmAttention(layer, layerIndex);
+        }
         if (mlx != null) {
             declareMlxBuffers(layer, layerIndex);
             UnifiedMemoryWeights.upload(layer, state.workspace, mlxWeights(layerIndex));
@@ -1806,7 +2001,18 @@ public class Gemma4BatchPrefillLayers
         // On MLX the attention writes straight into the output projection's exact-width operand.
         final HalfFloatArray attnOut =
                 mlx != null ? mlxAttnIn.get(qDim) : state.workspace.attnOutFP16;
-        if (simdgroupAttention(layerIndex)) {
+        if (metalGemmAttention(layerIndex)) {
+            metalGemmAttention(
+                    layer,
+                    headDim,
+                    kvMul,
+                    qDim,
+                    kvDim,
+                    stride,
+                    cacheBaseOffset,
+                    windowSize,
+                    attnOut);
+        } else if (simdgroupAttention(layerIndex)) {
             if (fp16KeyValue) {
                 layer.task(
                         "batch_attention",
@@ -2968,7 +3174,7 @@ public class Gemma4BatchPrefillLayers
             // would leave the rows between the two untouched, and the kernel's own guard — which
             // writes zeros and returns — would never run for them. It matters only when the chunk
             // width is not a multiple of 128, which nothing rounds it to.
-            if (!gemmAttention)
+            if (!gemmAttention && !metalGemmAttention(l))
                 scheduler.addWorkerGrid(
                         p + "batch_attention",
                         simdgroupAttention(l)
