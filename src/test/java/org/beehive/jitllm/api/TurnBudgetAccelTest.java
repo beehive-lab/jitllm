@@ -25,6 +25,8 @@ import java.util.ArrayList;
 import java.util.List;
 import org.beehive.jitllm.golden.GoldenFixture;
 import org.beehive.jitllm.golden.GoldenFixture.Fixture;
+import org.beehive.jitllm.runtime.policy.ExecutionPolicy;
+import org.beehive.jitllm.runtime.policy.ExecutionPolicy.PhaseStrategy;
 import org.junit.Test;
 
 /**
@@ -35,6 +37,11 @@ import org.junit.Test;
  * the state's seed token as one position shorter, because a loop that feeds the seed feeds that
  * token once. The Qwen-style loops do not feed the seed: they feed the whole prompt and charge all
  * of it, so on Qwen3 and Qwen2 the first turn of every session came back one token short.
+ *
+ * <p>The device prefill loop those families share feeds the seed once and still charges the whole
+ * prompt, so on a GPU the same first turn was short there too. The device cases run each way a
+ * prompt is ingested: the family's default, one graph for prompt and decode, and prefill as its own
+ * phase, one token at a time and in chunks. Llama's loop charges what it feeds, and is the control.
  */
 public class TurnBudgetAccelTest {
 
@@ -63,8 +70,75 @@ public class TurnBudgetAccelTest {
         assertPromptTurns(Fixture.QWEN2_5_0_5B_Q8_0);
     }
 
+    @Test
+    public void qwen3EveryDeviceTurnGeneratesWhatItAskedFor() throws Exception {
+        assertDeviceTurns(Fixture.QWEN3_0_6B_Q8_0, null);
+    }
+
+    @Test
+    public void qwen3EverySingleTokenDeviceTurnGeneratesWhatItAskedFor() throws Exception {
+        assertDeviceTurns(Fixture.QWEN3_0_6B_Q8_0, policy(PhaseStrategy.SINGLE_TOKEN, 1));
+    }
+
+    @Test
+    public void qwen3EverySequentialPrefillTurnGeneratesWhatItAskedFor() throws Exception {
+        assertDeviceTurns(Fixture.QWEN3_0_6B_Q8_0, policy(PhaseStrategy.PREFILL_DECODE, 1));
+    }
+
+    @Test
+    public void qwen3EveryBatchedPrefillTurnGeneratesWhatItAskedFor() throws Exception {
+        assertDeviceTurns(Fixture.QWEN3_0_6B_Q8_0, policy(PhaseStrategy.PREFILL_DECODE, 32));
+    }
+
+    @Test
+    public void qwen2EveryDeviceTurnGeneratesWhatItAskedFor() throws Exception {
+        assertDeviceTurns(Fixture.QWEN2_5_0_5B_Q8_0, null);
+    }
+
+    @Test
+    public void llamaEveryDeviceTurnGeneratesWhatItAskedFor() throws Exception {
+        assertDeviceTurns(Fixture.LLAMA_3_2_1B_Q8_0, null);
+    }
+
+    private static ExecutionPolicy policy(PhaseStrategy strategy, int batch) {
+        return ExecutionPolicy.builder().phaseStrategy(strategy).prefillBatchSize(batch).build();
+    }
+
+    private static void assertDeviceTurns(Fixture fixture, ExecutionPolicy policy)
+            throws Exception {
+        String previous = System.getProperty(GPU_PROPERTY);
+        System.setProperty(GPU_PROPERTY, "true");
+        try {
+            assertConversationTurns(fixture, policy);
+            assertPromptTurns(fixture, policy);
+        } finally {
+            restore(previous);
+        }
+    }
+
     private static void assertConversationTurns(Fixture fixture) throws Exception {
-        try (LocalModel model = load(fixture);
+        String previous = System.getProperty(GPU_PROPERTY);
+        System.setProperty(GPU_PROPERTY, "false");
+        try {
+            assertConversationTurns(fixture, null);
+        } finally {
+            restore(previous);
+        }
+    }
+
+    private static void assertPromptTurns(Fixture fixture) throws Exception {
+        String previous = System.getProperty(GPU_PROPERTY);
+        System.setProperty(GPU_PROPERTY, "false");
+        try {
+            assertPromptTurns(fixture, null);
+        } finally {
+            restore(previous);
+        }
+    }
+
+    private static void assertConversationTurns(Fixture fixture, ExecutionPolicy policy)
+            throws Exception {
+        try (LocalModel model = load(fixture, policy);
                 GenerationSession session =
                         ((TextGenerationModel) model)
                                 .newSession(SessionOptions.builder().build())) {
@@ -87,8 +161,9 @@ public class TurnBudgetAccelTest {
         }
     }
 
-    private static void assertPromptTurns(Fixture fixture) throws Exception {
-        try (LocalModel model = load(fixture);
+    private static void assertPromptTurns(Fixture fixture, ExecutionPolicy policy)
+            throws Exception {
+        try (LocalModel model = load(fixture, policy);
                 GenerationSession session =
                         ((TextGenerationModel) model)
                                 .newSession(SessionOptions.builder().build())) {
@@ -116,24 +191,25 @@ public class TurnBudgetAccelTest {
                 result.generatedTokens());
     }
 
-    private static LocalModel load(Fixture fixture) throws Exception {
+    private static LocalModel load(Fixture fixture, ExecutionPolicy policy) throws Exception {
         Path modelPath = GoldenFixture.locate(fixture);
         if (modelPath == null) {
             System.out.println(
                     "[SKIP] environment absent — " + GoldenFixture.absentMessage(fixture));
             assumeTrue("environment absent: fixture " + fixture.fileName, false);
         }
-        String previous = System.getProperty(GPU_PROPERTY);
-        System.setProperty(GPU_PROPERTY, "false");
-        try {
-            return LocalModels.load(
-                    modelPath, ModelOptions.builder().contextLength(CONTEXT).build());
-        } finally {
-            if (previous == null) {
-                System.clearProperty(GPU_PROPERTY);
-            } else {
-                System.setProperty(GPU_PROPERTY, previous);
-            }
+        ModelOptions.Builder options = ModelOptions.builder().contextLength(CONTEXT);
+        if (policy != null) {
+            options.executionPolicy(policy);
+        }
+        return LocalModels.load(modelPath, options.build());
+    }
+
+    private static void restore(String previous) {
+        if (previous == null) {
+            System.clearProperty(GPU_PROPERTY);
+        } else {
+            System.setProperty(GPU_PROPERTY, previous);
         }
     }
 }

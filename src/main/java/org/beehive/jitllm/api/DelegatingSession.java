@@ -415,9 +415,12 @@ final class DelegatingSession implements GenerationSession {
         // is counted the same way; counting its whole length generated one token too many. A loop
         // that does not feed the seed (the Qwen-style loops) feeds the whole prompt and charges all
         // of it, at the first turn too, so counting one position less there made a first turn one
-        // token short.
+        // token short. The device prefill loop of most families feeds the seed once and still
+        // charges the whole prompt, so its first turn is counted whole for the same reason.
+        boolean chargesWholePrompt =
+                start == 0 && runtime.chargesWholePrompt(model, gpu, executionPolicy);
         int ingested =
-                !feedsSeed
+                !feedsSeed || chargesWholePrompt
                         ? promptTokens.size()
                         : start == 0
                                 ? promptTokens.size()

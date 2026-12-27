@@ -172,4 +172,10 @@ public class Phi3 extends AbstractModel {
     public org.beehive.jitllm.runtime.model.ArchitectureId architectureId() {
         return org.beehive.jitllm.runtime.model.ArchitectureId.of("phi3");
     }
+
+    /** The device prefill loop is the shared one that charges the whole prompt. */
+    @Override
+    public boolean prefillChargesWholePrompt() {
+        return true;
+    }
 }

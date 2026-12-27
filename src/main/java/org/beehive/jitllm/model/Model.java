@@ -146,6 +146,18 @@ public interface Model {
                 || org.beehive.jitllm.inference.TokenGenerationLoop.gpuLoopFeedsSeed(this, policy);
     }
 
+    /**
+     * Whether this family ingests a prompt on the device through {@code
+     * TokenGenerationLoop.generateTokensGPUPrefillDecode}, which charges the whole prompt against
+     * the token budget even when the seed is the prompt's own first token and is fed only once.
+     *
+     * <p>A session turning {@code maxNewTokens} into the position bound a loop takes has to add
+     * back exactly what the loop subtracts, or a first turn comes back one token short.
+     */
+    default boolean prefillChargesWholePrompt() {
+        return false;
+    }
+
     default boolean shouldAddBeginOfText() {
         return true;
     }
