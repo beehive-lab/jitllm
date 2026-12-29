@@ -141,30 +141,7 @@ public class Gemma4Tokenizer implements Tokenizer {
         }
 
         // greedily merge the highest-scoring adjacent pair until no more merges apply
-        while (true) {
-            float bestScore = -1e10f;
-            int bestId = -1;
-            int bestIdx = -1;
-
-            for (int i = 0; i < tokens.size() - 1; ++i) {
-                String merged = vocabulary.get(tokens.get(i)) + vocabulary.get(tokens.get(i + 1));
-                int id = vocabulary.getIndex(merged).orElse(-1);
-                if (id != -1 && vocabulary.getScore(id) > bestScore) {
-                    bestScore = vocabulary.getScore(id);
-                    bestId = id;
-                    bestIdx = i;
-                }
-            }
-
-            if (bestIdx == -1) {
-                break;
-            }
-
-            tokens.set(bestIdx, bestId);
-            tokens.remove(bestIdx + 1);
-        }
-
-        return tokens;
+        return ScoredPairMerger.merge(tokens, vocabulary);
     }
 
     @Override
