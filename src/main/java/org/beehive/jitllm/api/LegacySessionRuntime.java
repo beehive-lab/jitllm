@@ -162,6 +162,18 @@ final class LegacySessionRuntime implements SessionRuntime {
     }
 
     @Override
+    public boolean chargesWholePrompt(
+            Model model,
+            boolean gpu,
+            org.beehive.jitllm.runtime.policy.ExecutionPolicy sessionPolicy) {
+        return gpu
+                && (state != null ? state.executionPolicy() : sessionPolicy).phaseStrategy()
+                        == org.beehive.jitllm.runtime.policy.ExecutionPolicy.PhaseStrategy
+                                .PREFILL_DECODE
+                && model.prefillChargesWholePrompt();
+    }
+
+    @Override
     public void beginTurn() {}
 
     @Override

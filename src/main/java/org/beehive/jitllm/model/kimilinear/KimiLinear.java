@@ -150,4 +150,10 @@ public class KimiLinear extends AbstractModel {
     public ArchitectureId architectureId() {
         return ARCHITECTURE;
     }
+
+    /** The device prefill loop is the shared one that charges the whole prompt. */
+    @Override
+    public boolean prefillChargesWholePrompt() {
+        return true;
+    }
 }

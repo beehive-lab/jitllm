@@ -132,6 +132,15 @@ final class LoweredSessionRuntime implements SessionRuntime {
                 model, workspace.executionPolicy());
     }
 
+    /** Never: the shared device loop charges the positions it feeds. */
+    @Override
+    public boolean chargesWholePrompt(
+            org.beehive.jitllm.model.Model model,
+            boolean gpu,
+            org.beehive.jitllm.runtime.policy.ExecutionPolicy sessionPolicy) {
+        return false;
+    }
+
     @Override
     public void beginTurn() {}
 

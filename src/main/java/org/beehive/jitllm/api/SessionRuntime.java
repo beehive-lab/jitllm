@@ -111,6 +111,18 @@ sealed interface SessionRuntime permits LegacySessionRuntime, LoweredSessionRunt
             boolean gpu,
             org.beehive.jitllm.runtime.policy.ExecutionPolicy sessionPolicy);
 
+    /**
+     * Whether the loop this runtime generates with charges the whole prompt against the budget at a
+     * first turn, although it feeds a seed the prompt opens with only once; see {@link
+     * org.beehive.jitllm.model.Model#prefillChargesWholePrompt}.
+     *
+     * @param sessionPolicy the session's policy, for a runtime that has no state to read one from
+     */
+    boolean chargesWholePrompt(
+            org.beehive.jitllm.model.Model model,
+            boolean gpu,
+            org.beehive.jitllm.runtime.policy.ExecutionPolicy sessionPolicy);
+
     /** Returns this session's logical state to its starting point. */
     void reset();
 

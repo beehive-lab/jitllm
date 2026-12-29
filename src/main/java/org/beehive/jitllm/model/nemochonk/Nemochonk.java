@@ -171,4 +171,10 @@ public final class Nemochonk extends AbstractModel {
     public boolean continuationFeedsSeed(boolean gpu, ExecutionPolicy policy) {
         return TokenGenerationLoop.qwen3StyleLoopFeedsSeed(this, gpu, policy);
     }
+
+    /** The device prefill loop is the shared one that charges the whole prompt. */
+    @Override
+    public boolean prefillChargesWholePrompt() {
+        return true;
+    }
 }

@@ -176,4 +176,10 @@ public final class MuseGlimmer extends AbstractModel {
             boolean gpu, org.beehive.jitllm.runtime.policy.ExecutionPolicy policy) {
         return TokenGenerationLoop.qwen3StyleLoopFeedsSeed(this, gpu, policy);
     }
+
+    /** The device prefill loop is the shared one that charges the whole prompt. */
+    @Override
+    public boolean prefillChargesWholePrompt() {
+        return true;
+    }
 }
