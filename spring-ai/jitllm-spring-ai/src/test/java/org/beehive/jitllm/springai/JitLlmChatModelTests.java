@@ -22,8 +22,13 @@ import static org.assertj.core.api.Assertions.assertThatIllegalStateException;
 import io.micrometer.observation.tck.TestObservationRegistry;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.Callable;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import org.beehive.jitllm.api.ChatContent;
 import org.beehive.jitllm.api.ChatRole;
 import org.beehive.jitllm.api.FinishReason;
@@ -37,6 +42,7 @@ import org.beehive.jitllm.api.ModelInfo;
 import org.beehive.jitllm.api.SessionOptions;
 import org.beehive.jitllm.api.TextGenerationModel;
 import org.junit.jupiter.api.Test;
+import org.springframework.ai.chat.client.ChatClient;
 import org.springframework.ai.chat.messages.AssistantMessage;
 import org.springframework.ai.chat.messages.UserMessage;
 import org.springframework.ai.chat.messages.part.ReasoningPart;
@@ -208,6 +214,36 @@ class JitLlmChatModelTests {
         assertThat(last.getResult().getOutput().getText()).isEmpty();
         assertThat(last.getResult().getOutput().getReasoning()).isEmpty();
         assertThat(last.getResult().getMetadata().getFinishReason()).isEqualTo("STOP");
+    }
+
+    /**
+     * ChatClient asks for 256 chunks, and for more when it has used most of them. The generation
+     * blocks the thread it runs on, so that second request has to be heard on another one.
+     */
+    @Test
+    void aLongStreamReachesAChatClientWhileItIsGenerated() {
+        int count = 1_000;
+        String[] tokens = new String[count];
+        Arrays.setAll(tokens, i -> " " + i);
+        this.engine.session.script(
+                result(String.join("", tokens), FinishReason.STOP_TOKEN, List.of()), tokens);
+        CountDownLatch received = new CountDownLatch(count);
+        AtomicLong missing = new AtomicLong(-1);
+        // The last token is out, and the generation goes on until the client has them all.
+        this.engine.session.beforeReturning =
+                () -> {
+                    boolean all = received.await(5, TimeUnit.SECONDS);
+                    missing.set(received.getCount());
+                    return all;
+                };
+
+        ChatClient.create(chatModel(JitLlmChatOptions.builder().build())).prompt("count").stream()
+                .content()
+                .filter(text -> !text.isEmpty())
+                .doOnNext(text -> received.countDown())
+                .blockLast(Duration.ofSeconds(20));
+
+        assertThat(missing).as("chunks not received before the generation ended").hasValue(0);
     }
 
     @Test
@@ -481,6 +517,9 @@ class JitLlmChatModelTests {
 
         private Error failure;
 
+        /** Runs in generate(), after the last token and before it returns. */
+        Callable<?> beforeReturning;
+
         FakeSession(List<String> events) {
             this.events = events;
         }
@@ -524,6 +563,13 @@ class JitLlmChatModelTests {
                     }
                     request.onEvent().accept(new GenerationEvent(0, token));
                     this.tokensEmitted++;
+                }
+            }
+            if (this.beforeReturning != null) {
+                try {
+                    this.beforeReturning.call();
+                } catch (Exception ex) {
+                    throw new IllegalStateException(ex);
                 }
             }
             return this.next;

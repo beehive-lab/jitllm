@@ -223,7 +223,11 @@ public final class JitLlmChatModel implements ChatModel, AutoCloseable {
                             Flux.<ChatResponse>create(
                                             sink -> streamInto(requestPrompt, sink),
                                             FluxSink.OverflowStrategy.BUFFER)
-                                    .subscribeOn(Schedulers.boundedElastic())
+                                    // The generation blocks the thread it runs on until it ends.
+                                    // Requests for more chunks must not wait for that thread, as
+                                    // they would by default: a subscriber that asks for a few at a
+                                    // time, like ChatClient, would get the rest only at the end.
+                                    .subscribeOn(Schedulers.boundedElastic(), false)
                                     .doOnError(observation::error)
                                     .doFinally(signal -> observation.stop())
                                     .contextWrite(
