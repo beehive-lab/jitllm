@@ -72,6 +72,12 @@ BACKEND_PRIORITY: List[Backend] = [Backend.CUDA, Backend.HIP, Backend.OPENCL, Ba
 # release after 7.3.1, which also waits for MLX work before host reads and writes.
 MLX_ASYNC_MIN_TORNADOVM = (7, 3, 2)
 
+# TornadoVM's asynchronous HIP graph launch (-Dtornado.hip.graph.asyncLaunch=true) does not wait
+# for a replayed graph that copies nothing back to the host, so the next one is queued while the
+# GPU still runs. Before 8.3.1 it also skipped the wait for a graph that copies from the host, and
+# the host could overwrite the input a captured copy re-reads on replay; from 8.3.1 it waits.
+HIP_ASYNC_GRAPH_MIN_TORNADOVM = (8, 3, 1)
+
 # Where to find TornadoVM: the copy the build staged from Maven Central, or an SDK.
 SOURCE_CENTRAL = "central"
 SOURCE_SDK = "sdk"
@@ -542,6 +548,14 @@ class LlamaRunner:
                 and "tornado.mlx.async" not in os.environ.get("JAVA_TOOL_OPTIONS", "")
                 and (self.tornadovm_version() or (0, 0, 0)) >= MLX_ASYNC_MIN_TORNADOVM):
             cmd.append("-Dtornado.mlx.async=true")
+
+        # HIP graph replay: launch graphs without waiting where the SDK waits for the ones that
+        # copy from the host. Replay itself is jitllm's choice per GPU, so on a GPU that does not
+        # replay graphs this changes nothing. A value set in JAVA_TOOL_OPTIONS is left alone.
+        if (args.use_gpu and args.backend == Backend.HIP
+                and "tornado.hip.graph.asyncLaunch" not in os.environ.get("JAVA_TOOL_OPTIONS", "")
+                and (self.tornadovm_version() or (0, 0, 0)) >= HIP_ASYNC_GRAPH_MIN_TORNADOVM):
+            cmd.append("-Dtornado.hip.graph.asyncLaunch=true")
 
         module_config: List[str] = []
 
