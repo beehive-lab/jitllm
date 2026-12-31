@@ -1,0 +1,107 @@
+# jitllm
+
+> jitllm is a Java-native transformer inference engine for local GGUF models. Reusable Java inference components are compiled through TornadoVM into execution plans for CPUs and local accelerators (CUDA, OpenCL, Metal), with a stable Java facade and an OpenAI-compatible serving CLI.
+
+TornadoVM is the compiler and runtime, not bundled: add the TornadoVM artifacts from Maven Central or point the launchers at a TornadoVM SDK. The engine targets JDK 21 and JDK 22+ (CI builds the latter on 25), publishing separate `-jdk21` and `-jdk22plus` artifacts.
+
+## Key facts
+
+- Backends: CPU (plain Java, Vector API) and, through TornadoVM, CUDA, OpenCL and Metal.
+- Platforms: Linux on NVIDIA (CUDA and OpenCL), macOS on Apple silicon (Metal).
+- Model format: GGUF in F32, F16, BF16, Q8_0, Q4_0, Q4_1, Q4_K, Q5_K and Q6_K.
+- Model families: Llama, Mistral, Qwen2, Qwen2-MoE, Qwen3, DeepSeek-R1-Distill-Qwen, Granite, Phi-3, Gemma-4, Devstral, Qwen3.5 / 3.6 / 3.8, Qwen3.6 MoE, GLM-4.7-Flash, LFM2 MoE.
+- Default device memory budget: 14 GB, raised with `--gpu-memory 20GB`.
+- License: Apache License 2.0 (code derived from Llama3.java under the MIT License).
+- Current release line: 3.3.0 (`3.3.0-jdk21`, `3.3.0-jdk22plus`).
+
+## Installation and usage
+
+### CLI
+
+```bash
+./jitllm run --gpu -m model.gguf --prompt "Hello"
+```
+
+- `jitllm serve` exposes `/v1/chat/completions`, `/v1/completions` and `/v1/models` with streaming, plus Prometheus metrics on `GET /metrics` (vLLM metric names under a `jitllm:` prefix; `--no-metrics` turns them off). `--continuous-batching N` decodes up to N requests together (experimental).
+- `jitllm bench serve` is a load generator for a running OpenAI-compatible server (`jitllm serve`, vLLM, llama.cpp), modelled on `vllm bench serve`: random, fixed or ShareGPT prompts, Poisson arrivals, throughput and TTFT/TPOT/ITL/E2EL reports, goodput and JSON output.
+- Multi-GPU by layer split, e.g. `./jitllm run --gpu --cuda --devices 0:0,0:1 --tensor-split 41,39 --gpu-memory 21GB -m Llama-3.3-70B-Instruct-Q4_0.gguf -c 2048 --prompt "Why is the sky blue?"`.
+
+### Java
+
+Maven (JDK 21):
+
+```xml
+<dependency>
+    <groupId>io.github.beehive-lab</groupId>
+    <artifactId>jitllm</artifactId>
+    <version>3.3.0-jdk21</version>
+</dependency>
+```
+
+JDK 22+ uses the `3.3.0-jdk22plus` artifact; Gradle: `implementation 'io.github.beehive-lab:jitllm:3.3.0-jdk21'`.
+
+```java
+try (LocalModel model = LocalModels.load(path, ModelOptions.defaults())) {
+    TextGenerationModel text = (TextGenerationModel) model;
+    try (GenerationSession session = text.newSession()) {
+        session.generate(GenerationRequest.builder()
+                .prompt("What is the capital of France?")
+                .maxNewTokens(64)
+                .onEvent(e -> System.out.print(e.text()))
+                .build());
+    }
+}
+```
+
+TornadoVM is not bundled: add `tornado-runtime` and a `tornado-drivers-*` jar from Maven Central, or start the JVM with a TornadoVM argument file (e.g. `@target/tornadovm/metal.argfile` from a source build, or `@$TORNADOVM_HOME/tornado-argfile` from an SDK) and `--add-modules jdk.incubator.vector`.
+
+### Framework integrations
+
+- LangChain4j: `JitLLMChatModel` / `JitLLMStreamingChatModel` — https://docs.langchain4j.dev/integrations/language-models/jitllm
+- Quarkus LangChain4j: inference engine — https://docs.quarkiverse.io/quarkus-langchain4j/dev/jitllm-chat-model.html
+- Spring AI: `io.github.beehive-lab:jitllm-spring-ai-spring-boot-starter` auto-configures a `ChatModel` from `spring.ai.jitllm.chat.*`; see https://github.com/beehive-lab/jitllm/blob/main/spring-ai/README.md
+
+### Building from source
+
+Needs JDK 21 or 22+ and the GPU driver; TornadoVM comes from Maven Central on the JDK line running Maven.
+
+```bash
+git clone https://github.com/beehive-lab/jitllm.git && cd jitllm
+./mvnw clean package -DskipTests
+./jitllm run --gpu -m model.gguf --prompt "Hello"
+```
+
+The build stages TornadoVM in `target/tornadovm` with a JVM argument file per backend. To build against an existing TornadoVM SDK instead (TornadoVM `develop`, or HIP), set `TORNADOVM_HOME` and run `./mvnw clean package -Dtornadovm.sdk` (or pass `--tornadovm-sdk`).
+
+## Documentation
+
+- [README](https://github.com/beehive-lab/jitllm/blob/main/README.md): overview, quick starts, CLI, flags, benchmarks and integrations
+- [Engine documentation index](https://github.com/beehive-lab/jitllm/blob/main/docs/architecture/README.md)
+- [Architecture](https://github.com/beehive-lab/jitllm/blob/main/docs/architecture/architecture.md): layers, dependency direction, principal abstractions, provider discovery
+- [Execution](https://github.com/beehive-lab/jitllm/blob/main/docs/architecture/execution.md): loading, sessions, programs, backend lowering, program caching, execution modes, sampling
+- [API](https://github.com/beehive-lab/jitllm/blob/main/docs/architecture/api.md): stable facade, options, conversations, tools, streaming, lifecycle
+- [Memory and concurrency](https://github.com/beehive-lab/jitllm/blob/main/docs/architecture/memory-and-concurrency.md): ownership, close semantics, KV storage, shared workspaces, what serializes
+- [Models and backends](https://github.com/beehive-lab/jitllm/blob/main/docs/architecture/models-and-backends.md): adding a family, dtypes and materialization, per-backend capabilities and limitations
+- [Multi-GPU](https://github.com/beehive-lab/jitllm/blob/main/docs/architecture/multi-gpu.md): flags, requirements, supported families, pipeline design
+- [Verification](https://github.com/beehive-lab/jitllm/blob/main/docs/architecture/verification.md): gates, numerical references, CI matrix, performance methodology, known limitations
+- [Development](https://github.com/beehive-lab/jitllm/blob/main/docs/architecture/development.md): JDK 21/25 builds, TornadoVM setup, adding a family or capability, release and integrations
+- [Native image and AOT cache](https://github.com/beehive-lab/jitllm/blob/main/docs/native-image.md): GraalVM native image and Leyden AOT cache
+- [Roadmap](https://github.com/beehive-lab/jitllm/blob/main/docs/jitllm-roadmap.md)
+- [CHANGELOG](https://github.com/beehive-lab/jitllm/blob/main/CHANGELOG.md) and [CONTRIBUTING](https://github.com/beehive-lab/jitllm/blob/main/CONTRIBUTING.md)
+
+## More links
+
+- Maven Central: https://central.sonatype.com/artifact/io.github.beehive-lab/jitllm
+- Hugging Face models: https://huggingface.co/beehive-lab
+- DeepWiki: https://deepwiki.com/beehive-lab/jitllm
+- TornadoVM: https://github.com/beehive-lab/TornadoVM
+- JBang: https://www.jbang.dev/
+- Llama3.java (MIT, upstream of parts of the code): https://github.com/mukel/llama3.java
+
+## Design constraints
+
+- Compile once, execute many: compiled programs are never rebuilt per token and invocations allocate nothing.
+- Fixed binding identity: device arrays bound into a captured graph keep their identity for the program's life.
+- Backends own lowering and fusion; materialization is a backend concern.
+- No silent fallback: unsupported devices, lowerings or storage requests are refused.
+- Numerical claims are scored against the CPU, never GPU-versus-GPU alone.
