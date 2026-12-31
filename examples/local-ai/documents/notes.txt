@@ -1,0 +1,3 @@
+The team meets on Thursdays.
+The code review is in Room 42.
+The design workshop is in Room 17.
